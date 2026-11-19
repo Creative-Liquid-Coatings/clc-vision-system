@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Run{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Run</h1><div class="muted small">Live judgement of the active program. Big tile = last inspection; bars show each value against its limits.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-run" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-run.js"></script>{% endblock %}

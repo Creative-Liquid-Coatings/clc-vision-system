@@ -1,0 +1,71 @@
+// Evidence record of one inspection: images with overlays, every check vs limits, timings, traceability.
+import { el, api, badge, fmtTime, fmtNum, fmtSig } from "/static/js/common.js";
+import { empty, errorBox, mount, card, cardHead, table, kv, checkView } from "/static/js/ui.js";
+import { evidenceViewer, highlight } from "/static/js/overlay.js";
+
+const root = document.getElementById("root");
+const id = Number(root.dataset.inspectionId);
+
+function header(r) {
+  const f = r.first_fail_detail;
+  return el("div", { class: "card" },
+    el("div", { class: "row wrap" }, el("span", { class: "tile " + ({ OK: "ok", CHALLENGE_PASS: "ok", NOT_EVALUATED: "ne", TEST: "warn", NONE: "nr" }[r.total_name] || "ng"),
+      style: { fontSize: "30px", padding: "10px 22px" } }, r.total_name.replaceAll("_", " ")),
+      el("div", { class: "grow" }, el("div", { style: { fontWeight: 700, fontSize: "17px" } }, r.headline || ""),
+        f ? el("div", {}, "First fail: ", el("strong", {}, f.name), " - " + (f.message || f.status_name) + (f.reason_code !== null ? " (reason " + f.reason_code + ")" : "")) : null,
+        (f && f.action) || r.action ? el("div", { class: "muted" }, "Action: " + ((f && f.action) || r.action)) : null),
+      el("div", { class: "pill-row" }, r.is_test ? badge("TEST") : null, r.challenge_part ? el("span", { class: "badge s-info" }, "challenge " + r.challenge_part) : null,
+        r.program.signature_matches === false ? el("span", { class: "badge s-fault", title: "The program revision on file no longer has the signature this result ran under" }, "SIGNATURE MISMATCH") : null)));
+}
+
+function checksTable(r) {
+  return table([
+    { label: "Check", cls: "wrap", render: (t) => el("div", {}, el("strong", {}, t.name), el("div", { class: "small muted" }, t.tool_id + " - " + (t.type || "?") + " - camera " + t.camera_role)) },
+    { label: "Status", render: (t) => badge(t.status_name) },
+    { label: "Gating", render: (t) => t.gating ? "yes" : "report only" },
+    { label: "Value vs limits", render: (t) => t.checks.length ? el("div", { style: { minWidth: "220px" } }, t.checks.map(checkView))
+        : el("span", { class: "small" }, Object.entries(t.values || {}).map(([k, v]) => k + " " + (typeof v === "number" ? fmtNum(v) : v)).join(", ") || "-") },
+    { label: "Message / action", cls: "wrap", render: (t) => t.message || t.action ? el("div", {}, t.message, t.action && t.status_name !== "OK" ? el("div", { class: "small muted" }, "Action: " + t.action) : null) : "" },
+    { label: "CP char.", render: (t) => t.cp_char || "" },
+    { label: "ms", cls: "num", render: (t) => t.time_ms === null ? "-" : fmtNum(t.time_ms, 1) },
+  ], r.tools, { empty: empty("This result has no check results.", r.headline) });
+}
+
+function render(r) {
+  const images = r.images.length ? el("div", { class: "grid-2 collapse-md" }, r.images.map((i) => el("div", {},
+    evidenceViewer(i, r.tools),
+    el("div", { class: "row small", style: { marginTop: "6px" } }, el("a", { href: i.image_url, target: "_blank", rel: "noopener" }, "Original PNG"),
+      el("a", { href: i.overlay_url, target: "_blank", rel: "noopener" }, "With overlay (JPEG)"),
+      el("span", { class: "hash", title: "Settings hash" }, i.settings_hash || ""))))) : empty("No evidence images were stored for this inspection.");
+  const timings = Object.entries(r.timings_ms || {}).map(([k, v]) => ({ k, v }));
+  mount(root, el("div", { class: "stack" },
+    header(r),
+    card("Evidence images", images),
+    card(cardHead("Checks", el("span", { class: "small muted" }, "hover a row to highlight it on the images")), checksTable(r)),
+    el("div", { class: "grid-2 collapse-md" },
+      card("Traceability", kv([
+        ["Inspection", r.id], ["Part sequence", r.part_seq],
+        ["Program", "P" + r.program_number + " r" + r.program_revision + (r.program.name ? " - " + r.program.name : "") + (r.program.found ? "" : " (not found)")],
+        ["Signature", el("span", { class: "mono" }, fmtSig(r.program_signature))], ["Variant", r.variant],
+        ["Started", fmtTime(r.started_at)], ["Finished", fmtTime(r.finished_at)], ["Source", r.source],
+        ["Camera serials", Object.entries(r.camera_serials).map(([k, v]) => k + ": " + v).join(", ")],
+        ["Settings hashes", el("span", { class: "hash" }, Object.entries(r.settings_hashes).map(([k, v]) => k + ": " + v).join("  "))],
+        ["Reason code", r.reason_code === null ? "-" : r.reason_code],
+      ])),
+      card("Timings", table([{ label: "Step", render: (x) => x.k }, { label: "ms", cls: "num", render: (x) => x.v === null ? "-" : fmtNum(x.v, 1) }], timings)))));
+  root.querySelectorAll("table.t tbody tr").forEach((tr, i) => {
+    const t = r.tools[i];
+    if (!t) return;
+    tr.addEventListener("mouseenter", () => highlight(root, t.tool_id));
+    tr.addEventListener("mouseleave", () => highlight(root, null));
+  });
+}
+
+async function load() {
+  try { render(await api("GET", "/api/results/" + id, undefined, { quiet: true })); }
+  catch (err) {
+    mount(root, err.status === 404 ? empty("Inspection " + id + " does not exist.", "It may have been archived. Search on the Results page.", el("a", { class: "btn", href: "/results" }, "Results"))
+      : errorBox(err, load));
+  }
+}
+load();

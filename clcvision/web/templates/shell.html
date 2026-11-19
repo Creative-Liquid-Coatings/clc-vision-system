@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}CLC Vision{% endblock %} - {{ station_id }} - CLC Vision</title>
+<link rel="stylesheet" href="/static/css/base.css">
+<link rel="stylesheet" href="/static/css/shell.css">
+{% block head %}{% endblock %}
+</head>
+<body data-page="{{ page }}" data-role="{{ user.role }}" data-user="{{ user.name }}" data-station="{{ station_id }}">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="topbar" role="banner">
+  <span class="brand">CLC Vision<small>{{ station_id }}</small></span>
+  <span id="tb-mode" class="badge s-idle" title="Station mode">MODE</span>
+  <span id="tb-state" class="badge s-idle" title="Station state">CONNECTING</span>
+  <span class="tb-prog" id="tb-prog-wrap" title="Active program and PLC signature">
+    <span id="tb-prog">No program active</span>
+    <span id="tb-sig" class="sig"></span>
+  </span>
+  <span class="spacer"></span>
+  <span id="tb-live" class="lamp" role="status" aria-label="Live updates: connecting" title="Live updates: connecting"></span>
+  <form id="tb-user" class="tb-user" autocomplete="off" aria-label="Current user">
+    <label class="sr-only" for="tb-name">User name</label>
+    <input id="tb-name" name="name" value="{{ user.name }}" maxlength="40" size="10" spellcheck="false">
+    <label class="sr-only" for="tb-role">Role</label>
+    <select id="tb-role" name="role">
+      {% for r in ["operator", "technician", "engineer", "quality", "admin"] %}
+      <option value="{{ r }}"{% if r == user.role %} selected{% endif %}>{{ r }}</option>
+      {% endfor %}
+    </select>
+    <button class="btn tb-btn" type="submit" title="Switch user">Switch</button>
+  </form>
+</header>
+<nav class="nav" aria-label="Main">
+  {% for key, href, label in [
+      ("run", "/run", "Run"), ("programs", "/programs", "Programs"), ("cameras", "/cameras", "Cameras"),
+      ("results", "/results", "Results"), ("challenge", "/challenge", "Challenge"), ("plc", "/plc", "PLC / IO"),
+      ("diagnostics", "/diagnostics", "Diagnostics"), ("library", "/library", "Library"), ("audit", "/audit", "Audit")] %}
+  <a href="{{ href }}"{% if page == key %} class="active" aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav>
+<main class="main" id="main" tabindex="-1">
+  <noscript><div class="banner warn">This screen needs JavaScript to show live data.</div></noscript>
+  {% block content %}{% endblock %}
+  <div class="footer-note">
+    CLC Vision {{ version }} - station {{ station_id }} - signed in as <strong>{{ user.name }}</strong> ({{ user.role }}).
+    Users are not authenticated in this build: the user selector records who is acting, every change is written to the
+    audit trail, but nothing verifies identity. Do not use for regulated release until named log-in is enabled.
+  </div>
+</main>
+<div id="toasts" aria-live="polite"></div>
+<script type="module" src="/static/js/shell.js"></script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

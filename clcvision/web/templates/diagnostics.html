@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Diagnostics{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Diagnostics</h1><div class="muted small">Why is the station not ready? Every condition, its reason and the corrective action.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-diagnostics" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-diagnostics.js"></script>{% endblock %}

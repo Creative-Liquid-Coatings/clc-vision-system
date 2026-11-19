@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Audit trail{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Audit trail</h1><div class="muted small">Hash-chained record of every change: who, when, what.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-audit" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-audit.js"></script>{% endblock %}

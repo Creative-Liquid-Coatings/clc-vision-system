@@ -1,0 +1,64 @@
+// Shell: top bar (mode, state, active program + signature), user switch and the single live event stream.
+// Pages listen for window events "clcv:status" and "clcv:result" instead of opening their own streams.
+import { api, toast, fmtSig, statusClass } from "/static/js/common.js";
+
+const $ = (id) => document.getElementById(id);
+let lastState = null;
+
+function setBadge(node, text, cls) {
+  node.textContent = text;
+  node.className = "badge " + cls;
+}
+
+export function renderTopbar(st) {
+  if (!st) return;
+  const mode = String(st.mode || "unknown").toUpperCase();
+  setBadge($("tb-mode"), mode, mode === "RUN" ? "s-info" : "s-warn");
+  const state = String(st.state || "UNKNOWN").toUpperCase();
+  setBadge($("tb-state"), state.replaceAll("_", " "), statusClass(state));
+  const reasons = (st.not_ready || []).map((r) => r.text).join("; ");
+  $("tb-state").title = reasons ? "Not ready: " + reasons : "Station state";
+  const p = st.active_program;
+  $("tb-prog").textContent = p ? ("P" + p.number + " r" + p.revision + "  " + (p.name || "")) : "No program active";
+  $("tb-sig").textContent = p ? (p.signature !== null && p.signature !== undefined ? fmtSig(p.signature) : (p.signature_hex || "")) : "";
+  if (lastState && lastState !== state && state !== "READY" && state !== "BUSY") {
+    toast("Station " + state.replaceAll("_", " ").toLowerCase() + (reasons ? ": " + reasons : ""), "warn",
+      (st.not_ready && st.not_ready[0] && st.not_ready[0].action) || "");
+  }
+  lastState = state;
+}
+
+function setLive(ok, text) {
+  const l = $("tb-live");
+  l.className = "lamp" + (ok ? " on" : " bad");
+  l.title = text; l.setAttribute("aria-label", text);
+}
+
+function connect() {
+  if (!("EventSource" in window)) { setLive(false, "Live updates not supported by this browser"); return; }
+  const es = new EventSource("/api/events");
+  es.addEventListener("open", () => setLive(true, "Live updates connected"));
+  es.addEventListener("error", () => setLive(false, "Live updates lost: reconnecting..."));
+  es.addEventListener("status", (e) => {
+    const st = JSON.parse(e.data);
+    window.clcvStatus = st;
+    renderTopbar(st);
+    window.dispatchEvent(new CustomEvent("clcv:status", { detail: st }));
+  });
+  es.addEventListener("result", (e) => window.dispatchEvent(new CustomEvent("clcv:result", { detail: JSON.parse(e.data) })));
+  window.addEventListener("pagehide", () => es.close());
+}
+
+$("tb-user").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = $("tb-name").value.trim(), role = $("tb-role").value;
+  try {
+    await api("POST", "/api/me", { name, role });
+    location.reload();
+  } catch (err) { /* api() already showed the reason and action */ }
+});
+$("tb-role").addEventListener("change", () => $("tb-user").requestSubmit());
+
+api("GET", "/api/station/status", undefined, { quiet: true }).then((st) => { window.clcvStatus = st; renderTopbar(st); })
+  .catch(() => setBadge($("tb-state"), "NO STATUS", "s-fault"));
+connect();

@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Challenge parts{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Challenge parts</h1><div class="muted small">Red-rabbit verification of the error-proofing (IATF 16949 clause 10.2.4).</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-challenge" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-challenge.js"></script>{% endblock %}

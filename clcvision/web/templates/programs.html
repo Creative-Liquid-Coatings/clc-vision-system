@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Programs{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Programs</h1><div class="muted small">Inspection programs (recipes): revisions, approval state and the PLC signature each revision runs under.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-programs" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-programs.js"></script>{% endblock %}

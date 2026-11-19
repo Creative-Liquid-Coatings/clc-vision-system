@@ -1,0 +1,9 @@
+{% extends "shell.html" %}
+{% block title %}Not found{% endblock %}
+{% block content %}
+<div class="page-head"><div><h1>Page not found</h1></div></div>
+<div class="empty">
+  <strong>{{ message or "This page does not exist." }}</strong>
+  <div class="small">Use the menu on the left, or go to the <a href="/run">Run screen</a>.</div>
+</div>
+{% endblock %}

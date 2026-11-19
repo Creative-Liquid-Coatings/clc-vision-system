@@ -1,0 +1,137 @@
+// PLC / IO: live assemblies (1 s), heartbeats, handshake logic-analyser trace, virtual PLC panel, fault codes, exports.
+// The panel is built once (inputs keep their values); only the live sections are redrawn on each poll.
+import { el, api, svgEl, fmtNum, toast } from "/static/js/common.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, button, act } from "/static/js/ui.js";
+
+const root = document.getElementById("root");
+const OPERATOR_OK = new Set(["ack", "fault_reset"]);
+let snap = null;
+let faults = [];
+let pollTimer = null;
+const live = { conn: el("div"), inBits: el("div"), inWords: el("div"), outBits: el("div"), outWords: el("div"), trace: el("div", { class: "timeline" }), faults: el("div") };
+
+function bits(list) {
+  if (!list.length) return empty("No bits reported.");
+  return el("div", { class: "bits" }, list.map((b) => el("div", { class: "bit" }, lamp(!!b.value), el("span", {}, b.name),
+    b.dint !== undefined ? el("span", { class: "addr" }, "D" + b.dint + "." + b.bit) : null)));
+}
+
+function words(list) {
+  return table([
+    { label: "DINT", cls: "num", render: (w) => w.dint ?? "" }, { label: "Name", render: (w) => el("strong", {}, w.name) },
+    { label: "Value", cls: "num", render: (w) => el("span", { class: "mono" }, String(w.value)) },
+    { label: "Decoded", cls: "wrap", render: (w) => Array.isArray(w.decoded) ? (w.decoded.length ? w.decoded.join("; ") : "none") : (w.decoded ?? "") },
+  ], list, { empty: empty("No words reported.") });
+}
+
+// Logic-analyser view: one row per signal, step trace over the window that holds the latest transitions.
+function trace(events, nowMs) {
+  if (!events.length) return empty("No handshake activity yet.", "Trigger a part with the virtual PLC below to see Trigger, TriggerAck, Busy, ResultValid and ResultAck.");
+  const recent = events.slice(-48);
+  const t0 = recent[0].t_ms - 20, t1 = Math.max(recent[recent.length - 1].t_ms + 40, t0 + 100);
+  const names = [];
+  for (const e of recent) if (!names.includes(e.signal)) names.push(e.signal);
+  const W = 960, L = 150, R = 12, rowH = 26, top = 18, H = top + names.length * rowH + 8;
+  const x = (t) => L + ((t - t0) / (t1 - t0)) * (W - L - R);
+  const svg = svgEl("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Handshake trace of the last " + recent.length + " transitions" });
+  const step = Math.pow(10, Math.floor(Math.log10((t1 - t0) / 4)));
+  const tick = [1, 2, 5, 10].map((m) => m * step).find((s) => (t1 - t0) / s <= 8) || step * 10;
+  for (let t = Math.ceil(t0 / tick) * tick; t <= t1; t += tick) {
+    svg.appendChild(svgEl("line", { class: "grid", x1: x(t), x2: x(t), y1: top - 4, y2: H - 4 }));
+    svg.appendChild(svgEl("text", { class: "tick", x: x(t) + 2, y: 12 }, fmtNum(t - t0, 0) + " ms"));
+  }
+  names.forEach((name, i) => {
+    const y0 = top + i * rowH, hi = y0 + 5, lo = y0 + rowH - 6;
+    const evs = recent.filter((e) => e.signal === name);
+    let level = evs.length ? 1 - evs[0].value : 0;
+    let d = "M" + L + " " + (level ? hi : lo);
+    for (const e of evs) { d += " H" + x(e.t_ms).toFixed(1) + " V" + (e.value ? hi : lo); level = e.value; }
+    d += " H" + (W - R);
+    svg.appendChild(svgEl("text", { class: "sig-name", x: 6, y: y0 + rowH / 2 + 4 }, name + (evs[0] && evs[0].dir === "out" ? "  (PLC)" : "")));
+    svg.appendChild(svgEl("path", { class: "trace" + (evs[0] && evs[0].dir === "in" ? " in" : ""), d }));
+  });
+  return el("div", {}, svg, el("div", { class: "small muted", style: { marginTop: "4px" } },
+    "Blue = PLC outputs, green = vision inputs. Strict lock-step: TriggerReady stays off until ResultAck."));
+}
+
+function renderLive() {
+  if (!snap) return;
+  const c = snap.connection || {}, hb = snap.heartbeat || {};
+  mount(live.conn, kv([
+    ["Connection", el("span", {}, lamp(c.state === "connected", c.state !== "connected"), " ", c.state || "-", c.transport ? " - " + c.transport : "")],
+    ["Owner", snap.owner || c.owner || "-"], ["RPI", c.rpi_ms ? c.rpi_ms + " ms" : "-"],
+    ["Last packet", c.last_packet_age_ms !== null && c.last_packet_age_ms !== undefined ? c.last_packet_age_ms + " ms ago" : "-"],
+    ["PLC heartbeat", el("span", {}, lamp(hb.plc_ok, !hb.plc_ok), " ", hb.plc_ok ? "alive" : "LOST", hb.plc_age_ms !== undefined ? " - " + fmtNum(hb.plc_age_ms, 0) + " ms" : "", hb.plc_counter !== undefined ? " - count " + hb.plc_counter : "")],
+    ["Vision heartbeat", hb.vision_age_ms !== undefined ? fmtNum(hb.vision_age_ms, 0) + " ms" : "-"],
+    ["Stale after", hb.stale_after_ms ? hb.stale_after_ms + " ms" : "-"],
+    ["Active fault", snap.fault ? el("span", { class: "ng-text" }, snap.fault.code + " " + snap.fault.text) : "none"]]));
+  mount(live.inBits, bits(snap.inputs.bits)); mount(live.inWords, words(snap.inputs.words));
+  mount(live.outBits, bits(snap.outputs.bits)); mount(live.outWords, words(snap.outputs.words));
+  mount(live.trace, trace(snap.timeline || [], snap.now_ms));
+  const active = snap.fault ? snap.fault.code : null;
+  mount(live.faults, table([
+    { label: "Code", cls: "num", render: (f) => el("strong", { class: f.code === active ? "ng-text" : "" }, f.code) },
+    { label: "Severity", render: (f) => el("span", { class: "badge " + (f.severity === "Fault" ? "s-fault" : f.severity === "Warn" ? "s-warn" : "s-info") }, f.severity) },
+    { label: "Text", cls: "wrap", render: (f) => f.code === active ? el("strong", {}, f.text + " (ACTIVE)") : f.text },
+    { label: "Likely cause", cls: "wrap", render: (f) => f.cause }, { label: "Corrective action", cls: "wrap", render: (f) => f.action },
+    { label: "PLC action", cls: "wrap", render: (f) => f.plc_action },
+  ], faults, { empty: empty("No fault table loaded.") }));
+}
+
+async function send(action, params, btn) {
+  const r = await act(btn, () => api("POST", "/api/plc/virtual", { action, params: params || {} }));
+  if (!r) return;
+  if (r.message) toast(r.message, "ok");
+  if (r.snapshot) { snap = r.snapshot; renderLive(); } else poll();
+}
+
+function panel() {
+  const tech = can("technician");
+  const b = (label, action, params, kind) => button(label, (e, btn) => send(action, typeof params === "function" ? params() : params, btn),
+    { kind, disabled: !(tech || OPERATOR_OK.has(action)), why: needRole("technician") });
+  const prog = el("input", { type: "number", min: "1", max: "999", value: "117", style: { width: "80px" }, "aria-label": "Program number" });
+  const part = el("input", { type: "number", min: "0", placeholder: "next", style: { width: "100px" }, "aria-label": "Part sequence number" });
+  return card(cardHead("Virtual PLC", el("span", { class: "small muted" }, "Demo / commissioning stand-in for the line PLC; every action is audited")),
+    el("div", { class: "vpanel" },
+      el("fieldset", {}, el("legend", {}, "PLC"), b("Start", "start"), b("Stop", "stop", null, "danger"), b("Power-up reset", "reset")),
+      el("fieldset", {}, el("legend", {}, "Heartbeat"), b("On", "heartbeat_on"), b("Off", "heartbeat_off", null, "danger")),
+      el("fieldset", {}, el("legend", {}, "Program"), prog, b("Load", "load_program", () => ({ number: Number(prog.value) }))),
+      el("fieldset", {}, el("legend", {}, "Part"), el("label", { class: "f" }, "Part seq.", part),
+        b("Trigger", "trigger", () => (part.value ? { part_seq: Number(part.value) } : {}), "primary"), b("Ack result", "ack")),
+      el("fieldset", {}, el("legend", {}, "Line"), b("Inhibit", "inhibit", { on: true }), b("Enable", "inhibit", { on: false }),
+        b("Test mode on", "test_mode", { on: true }), b("Test mode off", "test_mode", { on: false })),
+      el("fieldset", {}, el("legend", {}, "Faults"), b("Fault reset", "fault_reset"), b("Request challenge", "request_challenge"))));
+}
+
+async function exportsCard() {
+  try {
+    const r = await api("GET", "/api/plc/export", undefined, { quiet: true });
+    return card(cardHead("Downloads", el("span", { class: "small muted" }, "Generated from the interface map: Studio 5000 UDTs, tag list, Modbus map")),
+      table([{ label: "File", render: (f) => el("a", { href: "/api/plc/export/" + encodeURIComponent(f.filename), download: f.filename }, f.filename) },
+        { label: "Size", cls: "num", render: (f) => fmtNum(f.bytes / 1024, 1) + " KB" }], r.files, { empty: empty("No export files are generated.") }));
+  } catch (err) { return card("Downloads", errorBox(err)); }
+}
+
+async function poll() {
+  try {
+    snap = await api("GET", "/api/plc", undefined, { quiet: true });
+    renderLive();
+  } catch (err) { mount(live.conn, errorBox(err)); }
+}
+
+async function start() {
+  try {
+    [snap, faults] = await Promise.all([api("GET", "/api/plc", undefined, { quiet: true }), api("GET", "/api/plc/faults", undefined, { quiet: true }).then((r) => r.items)]);
+  } catch (err) { mount(root, errorBox(err, start)); return; }
+  mount(root, el("div", { class: "stack" },
+    el("div", { class: "grid-2 collapse-md" }, card("Connection and heartbeats", live.conn), panel()),
+    card(cardHead("Handshake trace", el("span", { class: "small muted" }, "last transitions, live")), live.trace),
+    el("div", { class: "grid-2 collapse-md" },
+      card("Inputs: vision > PLC (assembly 100)", live.inBits, el("div", { style: { marginTop: "10px" } }, live.inWords)),
+      card("Outputs: PLC > vision (assembly 150)", live.outBits, el("div", { style: { marginTop: "10px" } }, live.outWords))),
+    card("Fault and warning codes", live.faults), await exportsCard()));
+  renderLive();
+  pollTimer = setInterval(() => { if (document.visibilityState === "visible") poll(); }, 1000);
+}
+window.addEventListener("pagehide", () => clearInterval(pollTimer));
+start();

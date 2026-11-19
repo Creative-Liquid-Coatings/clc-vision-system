@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Results{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Results</h1><div class="muted small">Every inspection with its evidence. Filter, open, or export to CSV.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-results" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-results.js"></script>{% endblock %}

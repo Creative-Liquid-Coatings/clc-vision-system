@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Inspection {{ inspection_id }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Inspection {{ inspection_id }}</h1><div class="muted small"><a href="/results">Results</a> / evidence record</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-result" data-inspection-id="{{ inspection_id }}" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-result.js"></script>{% endblock %}

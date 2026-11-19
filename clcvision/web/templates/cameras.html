@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Cameras{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Cameras</h1><div class="muted small">Drivers, discovered cameras, station bindings, replacement, snapshots, profiles and imaging health.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-cameras" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-cameras.js"></script>{% endblock %}

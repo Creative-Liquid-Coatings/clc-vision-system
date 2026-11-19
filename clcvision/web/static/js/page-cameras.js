@@ -1,0 +1,159 @@
+// Cameras: drivers, network discovery, station bindings with life-cycle transitions, replacement wizard,
+// snapshot preview, profile apply with read-back, and imaging health against the commissioning baseline.
+import { el, api, badge, fmtNum, statusClass, toast } from "/static/js/common.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, stateBadge, button, act, dialog, fmtAge, loading } from "/static/js/ui.js";
+
+const root = document.getElementById("root");
+let ov = null;
+let discovered = null;
+let health = [];
+const TECH = () => can("technician");
+const CAM_STATUS = { ok: ["OK", "ok"], "wrong-subnet": ["WARNING", "wrong subnet"], "in-use": ["BUSY", "in use"], "not-detected": ["FAULT", "not detected"], "weak-identity": ["WARNING", "weak identity"] };
+
+function camStatus(s) {
+  const [cls, text] = CAM_STATUS[s] || ["UNKNOWN", s || "?"];
+  return el("span", { class: "badge " + statusClass(cls) }, text);
+}
+
+function cams() {
+  const bySerial = new Map((ov.cameras || []).map((c) => [c.identity.serial, c]));
+  for (const d of discovered || []) if (!bySerial.has(d.identity.serial)) bySerial.set(d.identity.serial, { ...d, binding: null });
+  return [...bySerial.values()];
+}
+const camOf = (serial) => cams().find((c) => c.identity.serial === serial);
+
+async function transition(b, state, btn) {
+  const reason = prompt("Reason for " + b.role + ": " + b.state + " -> " + state + " (recorded in the audit trail)", "");
+  if (reason === null) return;
+  if (await act(btn, () => api("POST", "/api/cameras/binding-state", { role: b.role, state, reason }), b.role + " is now " + state)) load();
+}
+
+async function snapshot(serial, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch("/api/cameras/snapshot/" + encodeURIComponent(serial) + ".jpg");
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      toast(body.message || ("Snapshot failed (HTTP " + res.status + ")"), "error", body.action || "");
+      return;
+    }
+    const url = URL.createObjectURL(await res.blob());
+    const dlg = dialog("Snapshot - camera " + serial, el("div", {},
+      el("div", { class: "viewer" }, el("img", { src: url, alt: "Snapshot from camera " + serial })),
+      el("div", { style: { marginTop: "8px" } }, kv([["Frame status", stateBadge(res.headers.get("X-Frame-Status") === "OK" ? "OK" : "WARNING")],
+        ["Frame id", res.headers.get("X-Frame-Id")], ["Settings hash", el("span", { class: "hash" }, res.headers.get("X-Settings-Hash") || "-")]]))));
+    dlg.addEventListener("close", () => URL.revokeObjectURL(url));
+  } finally { if (btn) btn.disabled = false; }
+}
+
+async function applyProfile(b, btn) {
+  const r = await act(btn, () => api("POST", "/api/cameras/apply-profile", { role: b.role }));
+  if (!r) return;
+  const rows = Object.keys(r.requested).map((k) => ({ k, req: r.requested[k], rb: r.read_back[k], bad: r.mismatches.some((m) => m.feature === k) }));
+  dialog("Profile applied - " + b.role, el("div", { class: "stack" },
+    el("div", { class: "banner " + (r.ok ? "info" : "ng") }, r.ok ? "Every feature read back as written." :
+      r.mismatches.length + " feature(s) read back differently. The binding must not be verified until this is resolved (re-apply, or replace the camera: fault 2002)."),
+    table([{ label: "Feature", render: (x) => el("strong", {}, x.k) }, { label: "Requested", render: (x) => String(x.req) },
+      { label: "Read back", render: (x) => el("span", { class: x.bad ? "ng-text" : "" }, String(x.rb)) }, { label: "", render: (x) => x.bad ? badge("NG") : badge("OK") }], rows),
+    kv([["Program", "P" + r.program.number + " r" + r.program.revision], ["Settings SHA-256 (read back)", el("span", { class: "hash" }, r.settings_sha256)],
+      ["Profile SHA-256 (requested)", el("span", { class: "hash" }, r.profile_sha256)]])));
+}
+
+function replaceWizard(b) {
+  const bound = new Set(ov.bindings.map((x) => x.serial));
+  const cands = cams().filter((c) => c.identity.strength === "strong" && c.reachable && c.status === "ok" && !bound.has(c.identity.serial));
+  const sel = el("select", { "aria-label": "New camera" }, cands.map((c) => el("option", { value: c.identity.serial },
+    c.identity.serial + "  -  " + c.identity.vendor + " " + c.identity.model + "  -  " + (c.identity.ip || ""))));
+  const steps = el("div", { class: "steps" }, el("span", { class: "on" }, "1  Pick the new camera"), el("span", {}, "2  Accept"), el("span", {}, "3  Re-qualify"));
+  const body = el("div", { class: "stack" }, steps,
+    el("p", {}, "Role ", el("strong", {}, b.role), " is bound to ", el("span", { class: "mono" }, b.serial), " (", b.state, "). ",
+      "The new camera starts PENDING: this role holds production until it is calibrated, challenged and verified."),
+    cands.length ? el("label", { class: "f" }, "New camera (unbound, strong identity, reachable)", sel)
+      : empty("No unbound production camera found.", "Connect the new camera, set its IP in the station subnet, then press Discover."));
+  const accept = button("Accept replacement", async (e, btn) => {
+    const nb = await act(btn, () => api("POST", "/api/cameras/accept-replacement", { role: b.role, serial: sel.value }), "Replacement accepted");
+    if (!nb) return;
+    steps.replaceChildren(el("span", {}, "1  Pick the new camera"), el("span", {}, "2  Accept"), el("span", { class: "on" }, "3  Re-qualify"));
+    body.replaceChildren(steps, el("div", { class: "banner info" }, "Role " + nb.role + " is now bound to " + nb.serial + " and is " + nb.state + "."),
+      el("ol", {}, el("li", {}, "Apply the program's camera profile and check the read-back."), el("li", {}, "Calibrate (scale / checkerboard), then set the binding to CALIBRATED."),
+        el("li", {}, el("a", { href: "/challenge" }, "Run the challenge parts"), ", then set CHALLENGED."), el("li", {}, "Quality verifies: set VERIFIED. Production may pass again.")));
+    btn.remove();
+    load();
+  }, { kind: "primary", disabled: !cands.length || !TECH(), why: needRole("technician") });
+  dialog("Replace camera - " + b.role, body, [accept]);
+}
+
+function bindingsCard() {
+  const req = new Set(ov.required_roles || []);
+  return card(cardHead("Station bindings - " + ov.station, el("span", { class: "small muted" }, "Only VERIFIED bindings may pass production parts")),
+    table([
+      { label: "Role", render: (b) => el("div", {}, el("strong", {}, b.role), req.has(b.role) ? el("div", {}, el("span", { class: "badge s-info" }, "required")) : null) },
+      { label: "Serial", render: (b) => el("span", { class: "mono" }, b.serial) },
+      { label: "Camera", cls: "wrap", render: (b) => { const c = camOf(b.serial); return c ? c.identity.model + (c.reachable ? "" : " (not detected)") : "unknown"; } },
+      { label: "State", render: (b) => stateBadge(b.state) },
+      { label: "Reason", cls: "wrap", render: (b) => el("div", {}, b.reason || "-", el("div", { class: "small muted" }, fmtAge(b.updated_at))) },
+      { label: "Actions", render: (b) => el("div", { class: "row wrap gap-s" },
+          (b.transitions || []).map((s) => button("> " + s, (e, btn) => transition(b, s, btn), { disabled: !TECH(), why: needRole("technician") })),
+          button("Replace...", () => replaceWizard(b), { disabled: !TECH(), why: needRole("technician") }),
+          button("Snapshot", (e, btn) => snapshot(b.serial, btn), { disabled: !TECH(), why: needRole("technician") }),
+          button("Apply profile", (e, btn) => applyProfile(b, btn), { disabled: !TECH() || !req.has(b.role), why: !TECH() ? needRole("technician") : "This role is not used by the active program." })) },
+    ], ov.bindings, { empty: empty("No camera is bound to this station.", "Press Discover, then bind a camera to each role the program uses.") }));
+}
+
+function camerasCard() {
+  const disc = button("Discover", async (e, btn) => {
+    const r = await act(btn, () => api("POST", "/api/cameras/discover"), (x) => x.items.length + " camera(s) found");
+    if (r) { discovered = r.items; render(); }
+  }, { kind: "primary", disabled: !TECH(), why: needRole("technician") });
+  const rows = cams();
+  return card(cardHead("Cameras on the network", disc), table([
+    { label: "Identity", render: (c) => el("span", { class: "badge " + (c.identity.strength === "strong" ? "s-ok" : "s-warn"), title: c.identity.strength === "strong" ? "GenICam serial (+ MAC)" : "No serial: development only, never production" }, c.identity.strength) },
+    { label: "Serial", render: (c) => el("span", { class: "mono" }, c.identity.serial) },
+    { label: "Camera", cls: "wrap", render: (c) => c.identity.vendor + " " + c.identity.model + (c.identity.firmware ? " (" + c.identity.firmware + ")" : "") },
+    { label: "IP / MAC", cls: "wrap", render: (c) => el("span", { class: "small mono" }, (c.identity.ip || "-") + " / " + (c.identity.mac || "-")) },
+    { label: "Driver", render: (c) => c.identity.driver_id },
+    { label: "Status", render: (c) => camStatus(c.status) },
+    { label: "Bound", render: (c) => c.binding ? c.binding.role : el("span", { class: "muted" }, "unbound") },
+    { label: "", render: (c) => button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable" }) },
+  ], rows, { empty: empty("No cameras known yet.", "Press Discover to scan the camera network.") }));
+}
+
+function healthCard() {
+  const rows = [];
+  for (const s of health) {
+    const role = s.binding_key.split("/").pop();
+    const base = (cams().find((c) => c.binding && c.binding.role === role) || {}).baseline || {};
+    const metrics = Object.entries(s.metrics || {});
+    if (!metrics.length) rows.push({ role, k: "-", v: null, b: null, notes: [...s.faults, ...s.warnings], bad: s.faults.length > 0 });
+    metrics.forEach(([k, v], i) => rows.push({ role: i ? "" : role, k, v, b: base[k], notes: i ? [] : [...s.faults, ...s.warnings], bad: s.faults.length > 0, warn: s.warnings.length > 0 }));
+  }
+  return card(cardHead("Imaging health vs baseline", el("span", { class: "small muted" }, "Drift here explains marginal judgements before they become escapes")), table([
+    { label: "Role", render: (r) => el("strong", {}, r.role) }, { label: "Metric", render: (r) => r.k },
+    { label: "Value", cls: "num", render: (r) => r.v === null || r.v === undefined ? "-" : fmtNum(r.v) },
+    { label: "Baseline", cls: "num", render: (r) => r.b === null || r.b === undefined ? "-" : fmtNum(r.b) },
+    { label: "Delta", cls: "num", render: (r) => (r.b && r.v !== null && r.v !== undefined) ? el("span", { class: Math.abs((r.v - r.b) / r.b) > 0.1 ? "warn-text" : "" }, fmtNum(100 * (r.v - r.b) / r.b, 1) + " %") : "-" },
+    { label: "Findings", cls: "wrap", render: (r) => r.notes.length ? el("span", { class: r.bad ? "ng-text" : "warn-text" }, r.notes.join(" ")) : "" },
+  ], rows, { empty: empty("No health samples yet.", "Samples are taken on each bound camera during production.") }));
+}
+
+function driversCard() {
+  return card("Drivers", table([
+    { label: "Driver", render: (d) => el("div", {}, el("strong", {}, d.label), el("div", { class: "small muted mono" }, d.driver_id)) },
+    { label: "Installed", render: (d) => lamp(d.installed, !d.installed) }, { label: "Ready", render: (d) => lamp(d.ready, d.installed && !d.ready) },
+    { label: "Version", render: (d) => d.version }, { label: "Production", render: (d) => d.production ? "yes" : el("span", { class: "warn-text" }, "no (development)") },
+    { label: "Notes", cls: "wrap", render: (d) => d.notes }], ov.drivers, { empty: empty("No camera drivers are registered.") }));
+}
+
+function render() {
+  mount(root, el("div", { class: "stack" }, bindingsCard(), camerasCard(), el("div", { class: "grid-2 collapse-md" }, healthCard(), driversCard())));
+}
+
+async function load() {
+  try {
+    const [o, h] = await Promise.all([api("GET", "/api/cameras", undefined, { quiet: true }), api("GET", "/api/cameras/health", undefined, { quiet: true })]);
+    ov = o; health = h.items || [];
+    render();
+  } catch (err) { mount(root, errorBox(err, load)); }
+}
+mount(root, loading());
+load();

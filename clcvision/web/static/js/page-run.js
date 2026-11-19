@@ -1,0 +1,203 @@
+// Run screen: big judgement tile, evidence with overlays, per-check bars, first-fail action, counters, mode/trigger.
+import { el, api, fmtNum, fmtTime, badge, statusClass, fmtSig } from "/static/js/common.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, checkView, button, act, onLive, fmtAge } from "/static/js/ui.js";
+import { evidenceViewer, highlight } from "/static/js/overlay.js";
+
+const root = document.getElementById("root");
+let data = null;
+let status = null;
+let selRole = null;
+let evKey = "";
+let evNode = null;
+
+const TILE = {
+  OK: ["ok", "OK"], NG: ["ng", "NG"], NOT_EVALUATED: ["ne", "NOT EVALUATED"], TIMEOUT: ["ng", "NG - TIMEOUT"],
+  ABORTED: ["ng", "NG - ABORTED"], TEST: ["warn", "TEST"], CHALLENGE_PASS: ["ok", "CHALLENGE PASS"],
+  CHALLENGE_FAIL: ["ng", "CHALLENGE FAIL"], NONE: ["nr", "NO JUDGEMENT"],
+};
+const SHORT = { OK: "OK", NG: "NG", NOT_EVALUATED: "NE", TIMEOUT: "TO", ABORTED: "AB", TEST: "T", CHALLENGE_PASS: "CP", CHALLENGE_FAIL: "CF", NONE: "-" };
+const ms = (v) => (v === null || v === undefined ? "-" : fmtNum(v, 0) + " ms");
+
+function tile(st, r) {
+  let cls, text, sub;
+  if (st.mode === "run" && !st.ready) {
+    cls = st.state === "FAULT" ? "ne" : "nr"; text = st.state === "FAULT" ? "FAULT" : "NOT READY";
+    sub = (st.not_ready[0] && st.not_ready[0].text) || "See the reasons above";
+  } else if (!r) {
+    cls = "nr"; text = "NO RESULT"; sub = st.mode === "run" ? "Waiting for the PLC trigger" : "Press Trigger (F5)";
+  } else {
+    [cls, text] = TILE[r.total_name] || ["nr", r.total_name];
+    sub = "Inspection " + r.id + " - part " + r.part_seq + (r.cycle_ms !== null ? " - " + ms(r.cycle_ms) : "") +
+      (r.is_test ? " - TEST: never releases a part" : "") + (st.mode !== "run" ? " - " + st.mode.toUpperCase() + " MODE" : "");
+  }
+  return el("div", { class: "tile run-tile " + cls + (text.length > 9 ? " small-text" : ""), role: "status" }, text, el("span", { class: "sub" }, sub));
+}
+
+function banners(st, ch) {
+  const out = [];
+  const reasons = st.not_ready || [];
+  if (reasons.length) {
+    out.push(el("div", { class: "banner " + (st.state === "FAULT" ? "fault" : "warn"), role: "alert" },
+      el("div", { class: "grow" },
+        el("div", { class: "b-title" }, st.state === "FAULT" ? "Station fault: production is held" : "Not ready: the PLC will not trigger this station"),
+        el("ul", {}, reasons.map((r) => el("li", {}, r.text, r.action ? el("span", { class: "act" }, "  >  " + r.action) : null)))),
+      el("a", { class: "btn", href: "/diagnostics" }, "Diagnostics")));
+  }
+  if (ch && ch.error) {
+    out.push(el("div", { class: "banner warn" }, el("div", {}, el("div", { class: "b-title" }, ch.error), ch.action || "")));
+  } else if (ch && ch.state === "DUE_SOON") {
+    out.push(el("div", { class: "banner info" }, el("div", { class: "grow" }, el("div", { class: "b-title" }, "Challenge parts due " + fmtAge(ch.due_at)),
+      "Plan the red-rabbit run before " + fmtTime(ch.due_at) + " to avoid a production stop."), el("a", { class: "btn", href: "/challenge" }, "Challenge")));
+  }
+  return out;
+}
+
+function evidencePanel(r, st) {
+  if (!r) return card("Last inspection", empty("No inspection yet", st.mode === "run" ? "Waiting for the first PLC trigger." : "Press Trigger (F5) to inspect the part in the nest."));
+  const imgs = r.images || [];
+  if (!selRole || !imgs.find((i) => i.role === selRole)) selRole = imgs.length ? imgs[0].role : null;
+  const key = r.id + "/" + selRole;
+  if (key === evKey && evNode) return evNode;
+  const main = imgs.find((i) => i.role === selRole);
+  const others = imgs.filter((i) => i !== main);
+  const head = cardHead(el("h2", {}, "Inspection ", el("a", { href: "/results/" + r.id }, "#" + r.id), badge(r.total_name), r.is_test ? badge("TEST") : null),
+    el("a", { class: "btn", href: "/results/" + r.id }, "Evidence record"));
+  const meta = el("div", { class: "meta-line" },
+    el("span", {}, "Time ", el("b", {}, fmtTime(r.finished_at || r.started_at))),
+    el("span", {}, "Program ", el("b", {}, "P" + r.program_number + " r" + r.program_revision), " ", el("span", { class: "hash" }, fmtSig(r.program_signature))),
+    el("span", {}, "Part ", el("b", {}, r.part_seq)), el("span", {}, "Source ", el("b", {}, r.source || "-")),
+    el("span", {}, "Cycle ", el("b", {}, ms(r.cycle_ms))));
+  evNode = card(head, meta,
+    main ? evidenceViewer(main, r.tools) : empty("No evidence image stored for this inspection."),
+    others.length ? el("div", { class: "viewer-row" }, others.map((i) => {
+      const v = evidenceViewer(i, r.tools, { title: "Show camera " + i.role });
+      v.tabIndex = 0;
+      const pick = () => { selRole = i.role; render(); };
+      v.addEventListener("click", pick);
+      v.addEventListener("keydown", (e) => { if (e.key === "Enter") pick(); });
+      return v;
+    })) : null);
+  evKey = key;
+  return evNode;
+}
+
+function firstFail(r) {
+  if (!r || !r.first_fail_detail && (r.total_name === "OK" || !r.action)) return null;
+  const f = r.first_fail_detail;
+  const ne = r.total_name === "NOT_EVALUATED";
+  return el("div", { class: "firstfail" + (ne ? " ne" : ""), role: "note" },
+    el("div", { class: "ff-title" }, f ? (f.name + ": " + (f.message || f.status_name.replaceAll("_", " "))) : r.headline,
+      f && f.reason_code !== null ? el("span", { class: "muted small" }, "  reason " + f.reason_code) : null),
+    el("div", { class: "ff-act" }, "Action: ", (f && f.action) || r.action || "-"));
+}
+
+function valueText(t) {
+  const v = t.values || {};
+  const bits = Object.entries(v).filter(([k]) => !["x_px", "y_px", "angle_deg"].includes(k)).map(([k, x]) => k + " " + (typeof x === "number" ? fmtNum(x) : x));
+  if (t.status_name === "NOT_EXECUTED" || t.status_name === "ERROR") return t.message || "no value";
+  return bits.join(", ") || "-";
+}
+
+function toolsCard(r) {
+  if (!r) return null;
+  if (!r.tools.length) return card("Checks", empty("This result carries no check results.", r.headline));
+  const rows = r.tools.map((t) => {
+    const bad = !["OK", "REPORT_ONLY", "DISABLED"].includes(t.status_name);
+    const row = el("div", { class: "trow", tabindex: "0", dataset: { tool: t.tool_id } },
+      el("div", {}, badge(t.status_name)),
+      el("div", { class: "tname", title: t.name + " (" + t.type + ")" }, t.name, el("small", {}, t.gating ? (t.cp_char || "") : "report only")),
+      el("div", {}, t.checks.length && !(t.status_name === "NOT_EXECUTED" || t.status_name === "ERROR") ? t.checks.map(checkView) : el("span", { class: "small muted" }, valueText(t))),
+      bad && (t.message || t.action) ? el("div", { class: "tmsg" }, t.message || "", t.action ? el("span", { class: "act" }, "  >  " + t.action) : null) : null);
+    const on = () => { row.classList.add("hl"); highlight(root, t.tool_id); };
+    const off = () => { row.classList.remove("hl"); highlight(root, null); };
+    row.addEventListener("mouseenter", on); row.addEventListener("mouseleave", off);
+    row.addEventListener("focus", on); row.addEventListener("blur", off);
+    return row;
+  });
+  return card(cardHead("Checks", el("span", { class: "small muted" }, "hover a check to highlight it on the image")), el("div", { class: "tools" }, rows));
+}
+
+function counter(label, value) { return el("div", { class: "counter" }, el("div", { class: "n" }, value), el("div", { class: "l" }, label)); }
+
+function countersCard(st, cyc) {
+  const c = st.counters || {};
+  const n = (k) => (c[k] === undefined || c[k] === null ? "-" : c[k]);
+  const cycle = (st.cycle_ms && st.cycle_ms.p50 !== undefined && st.cycle_ms.p50 !== null) ? st.cycle_ms : (cyc || {});
+  const reset = can("technician") ? button("Reset", async (e, b) => {
+    if (!confirm("Reset the production counters? The audit trail records who reset them.")) return;
+    const s = await act(b, () => api("POST", "/api/station/reset-counters"), "Counters reset");
+    if (s) { status = s; render(); }
+  }, { title: "Reset counters (technician)" }) : null;
+  return card(cardHead("Counters", reset),
+    el("div", { class: "counters" }, counter("Total", n("total")), counter("OK", n("ok")), counter("NG", n("ng")), counter("Not eval.", n("not_evaluated")),
+      counter("Yield", c.yield_pct !== null && c.yield_pct !== undefined ? fmtNum(c.yield_pct, 1) + " %" : "-"),
+      counter("Cycle last", ms(cycle.last)), counter("Cycle p50", ms(cycle.p50)), counter("Cycle p95", ms(cycle.p95))),
+    el("div", { class: "small muted", style: { marginTop: "6px" } },
+      "Since " + fmtTime(c.since) + "  -  max " + ms(cycle.max) + " over " + (cycle.n || 0) + " production parts  -  tests " + n("test") + ", challenges " + n("challenge")));
+}
+
+function controlsCard(st) {
+  const tech = can("technician");
+  const seg = el("div", { class: "seg", role: "group", "aria-label": "Station mode" }, ["run", "setup", "simulation"].map((m) => {
+    const b = el("button", { type: "button", "aria-pressed": String(st.mode === m) }, m[0].toUpperCase() + m.slice(1));
+    b.disabled = !tech || st.mode === m;
+    if (!tech) b.title = needRole("technician");
+    b.addEventListener("click", () => setMode(m, b));
+    return b;
+  }));
+  const offline = st.mode === "setup" || st.mode === "simulation";
+  const trig = button("Trigger  (F5)", (e, b) => doTrigger(b), { kind: "primary big", disabled: !(tech && offline),
+    why: !tech ? needRole("technician") : "The software trigger works in Setup or Simulation; in Run mode the PLC triggers." });
+  trig.id = "btn-trigger";
+  const hint = st.mode === "run" ? "Run mode: the PLC triggers. Switch to Setup to test with the software trigger."
+    : "Offline (" + st.mode + "): results are flagged TEST and never release a part.";
+  return card("Station", el("div", { class: "controls" }, seg, trig), el("div", { class: "controls hint", style: { marginTop: "8px" } }, hint));
+}
+
+function historyCard(recent) {
+  if (!recent || !recent.length) return null;
+  return card("Recent inspections", el("div", { class: "history" }, recent.map((r) =>
+    el("a", { href: "/results/" + r.id, class: statusClass(r.total_name), title: "#" + r.id + " " + r.total_name + " - " + fmtTime(r.started_at) }, SHORT[r.total_name] || r.total_name))));
+}
+
+async function setMode(m, b) {
+  if (m !== "run" && status.mode === "run" &&
+      !confirm("Switching to " + m + " takes the station offline: the PLC sees Not Ready and stops triggering. Continue?")) return;
+  const st = await act(b, () => api("POST", "/api/station/mode", { mode: m }), "Mode is now " + m);
+  if (st) { status = st; data.status = st; render(); }
+}
+
+async function doTrigger(b) {
+  const r = await act(b, () => api("POST", "/api/station/trigger", { test: false }));
+  if (r) { data.result = r; render(); }
+}
+
+function render() {
+  if (!data) return;
+  const st = status || data.status;
+  const r = data.result;
+  mount(root, ...banners(st, data.challenge),
+    el("div", { class: "run-grid" },
+      el("div", { class: "stack" }, evidencePanel(r, st), historyCard(data.recent)),
+      el("div", { class: "stack" }, tile(st, r), firstFail(r), toolsCard(r), countersCard(st, data.cycle), controlsCard(st))));
+}
+
+async function load() {
+  try {
+    data = await api("GET", "/api/run", undefined, { quiet: true });
+    status = data.status;
+    render();
+  } catch (err) {
+    mount(root, errorBox(err, load));
+  }
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "F5") return;
+  const b = document.getElementById("btn-trigger");
+  if (b && !b.disabled) { e.preventDefault(); b.click(); }
+});
+onLive("status", (st) => { status = st; if (data) { data.status = st; render(); } });
+onLive("result", () => load());
+setInterval(() => { if (document.visibilityState === "visible") load(); }, 60000);
+load();

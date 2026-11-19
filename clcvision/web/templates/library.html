@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Image library{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Image library</h1><div class="muted small">Images for teaching, replay and regression: legacy imports, uploads, evidence and challenge parts.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-library" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-library.js"></script>{% endblock %}
