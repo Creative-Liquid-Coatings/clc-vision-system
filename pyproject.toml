@@ -1,0 +1,14 @@
+[project]
+name = "clcvision"
+version = "0.1.0"
+description = "CLC Vision System - next-generation inspection runtime (device layer) and web UI"
+requires-python = ">=3.11"
+dependencies = [
+  "numpy", "opencv-python", "fastapi", "uvicorn[standard]", "pydantic>=2", "httpx", "pillow",
+  "scipy", "zxing-cpp", "pymodbus>=3.6", "jinja2", "python-multipart", "pypylon", "genicam", "harvesters==1.4.3",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
