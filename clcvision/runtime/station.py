@@ -411,8 +411,10 @@ class StationServiceImpl:
                 continue
             state = BindingState(b.state)
             if state == BindingState.PENDING:
-                out.append(reason(2003, NR_CAMERA, f"Camera {b.serial} on role '{role}' is pending acceptance "
-                                  "(new or swapped camera)", role=role))
+                # a new or swapped camera is exactly what Test mode is for; only Production needs it accepted
+                if mode == "production":
+                    out.append(reason(2003, NR_CAMERA, f"Camera {b.serial} on role '{role}' is pending acceptance "
+                                      "(new or swapped camera)", role=role))
             elif state == BindingState.FAULT:
                 out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} on role '{role}' is faulted"
                                   + (f": {b.reason}" if b.reason else ""), role=role))

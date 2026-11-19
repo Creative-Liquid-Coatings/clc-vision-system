@@ -153,7 +153,8 @@ function toolsCard(r) {
 function counter(label, value) { return el("div", { class: "counter" }, el("div", { class: "n" }, value), el("div", { class: "l" }, label)); }
 
 function countersCard(st, cyc) {
-  const c = st.counters || {};
+  const test = st.mode !== "production";                 // Test mode: the TEST results are what matters
+  const c = (test ? st.test_counters : st.counters) || {};
   const n = (k) => (c[k] === undefined || c[k] === null ? "-" : c[k]);
   const cycle = (st.cycle_ms && st.cycle_ms.p50 !== undefined && st.cycle_ms.p50 !== null) ? st.cycle_ms : (cyc || {});
   const reset = can("technician") ? button("Reset", async (e, b) => {
@@ -161,12 +162,12 @@ function countersCard(st, cyc) {
     const s = await act(b, () => api("POST", "/api/station/reset-counters"), "Counters reset");
     if (s) { status = s; render(); }
   }, { title: "Reset counters (technician)" }) : null;
-  return card(cardHead("Counters", reset),
+  return card(cardHead(test ? "Test results" : "Counters", reset),
     el("div", { class: "counters" }, counter("Total", n("total")), counter("OK", n("ok")), counter("NG", n("ng")), counter("Not eval.", n("not_evaluated")),
       counter("Yield", c.yield_pct !== null && c.yield_pct !== undefined ? fmtNum(c.yield_pct, 1) + " %" : "-"),
       counter("Cycle last", ms(cycle.last)), counter("Cycle p50", ms(cycle.p50)), counter("Cycle p95", ms(cycle.p95))),
     el("div", { class: "small muted", style: { marginTop: "6px" } },
-      "Since " + fmtTime(c.since) + "  -  max " + ms(cycle.max) + " over " + (cycle.n || 0) + " production parts  -  tests " + n("test") + ", challenges " + n("challenge")));
+      "Since " + fmtTime(c.since) + "  -  max " + ms(cycle.max) + " over " + (cycle.n || 0) + " parts" + (test ? "  -  Test mode: TEST results never count as production" : "  -  test results " + ((st.test_counters || {}).total ?? "-") + ", challenge parts " + ((c.challenge_pass || 0) + (c.challenge_fail || 0)))));
 }
 
 function controlsCard(st) {
