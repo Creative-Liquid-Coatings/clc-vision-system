@@ -15,7 +15,16 @@ function actions(p) {
   if (p.state === "approved") {
     out.push(button("Activate", (e, b) => activate(p, b), { disabled: !can("engineer"), why: needRole("engineer") }));
   }
+  if (p.state !== "active" && p.state !== "retired" && p.tools > 0) {
+    out.push(button("Trial on station", (e, b) => trial(p, b), { disabled: !can("engineer"),
+      why: needRole("engineer"), title: "Run this revision on the real camera in Setup / trial mode (results are TEST)." }));
+  }
   return el("div", { class: "row wrap gap-s" }, out);
+}
+
+async function trial(p, b) {
+  if (!confirm("Trial program " + p.number + " r" + p.revision + " (" + p.state + ") on this station?\nThe station must be in Setup / trial mode. Results are flagged TEST and never release a part; production still needs the approved revision.")) return;
+  if (await act(b, () => api("POST", "/api/station/trial", { number: p.number, revision: p.revision }), "Trial started: P" + p.number + " r" + p.revision + " - see the Run page")) load();
 }
 
 function activeCell(p) {

@@ -35,6 +35,13 @@ function tile(st, r) {
 
 function banners(st, ch) {
   const out = [];
+  if (st.trial) {
+    const t = st.trial;
+    const end = can("technician") ? button("End trial", async (e, b) => { if (await act(b, () => api("DELETE", "/api/station/trial"), "Trial ended")) load(); }) : null;
+    out.push(el("div", { class: "banner info" }, el("div", { class: "grow" },
+      el("div", { class: "b-title" }, "TRIAL: program " + t.number + " r" + t.revision + " (" + t.state + ", not approved) on the real camera"),
+      "Results are flagged TEST and never release a part. Production needs Quality to approve this revision, then activate it."), end));
+  }
   const reasons = st.not_ready || [];
   if (reasons.length) {
     out.push(el("div", { class: "banner " + (st.state === "FAULT" ? "fault" : "warn"), role: "alert" },

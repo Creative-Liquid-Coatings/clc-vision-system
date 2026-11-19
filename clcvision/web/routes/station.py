@@ -24,6 +24,11 @@ class TriggerBody(BaseModel):
     test: bool = False
 
 
+class TrialBody(BaseModel):
+    number: int
+    revision: int
+
+
 @router.get("/station/status")
 def status(request: Request) -> dict[str, Any]:
     return station_view(get_ctx(request).station.status())
@@ -48,6 +53,28 @@ def trigger(body: TriggerBody, request: Request) -> dict[str, Any]:
                            "A technician switches the mode to Setup or Simulation; in Run mode the PLC triggers.")
     result = ctx.station.trigger(source="software", test=body.test)
     return result_view(result, program_or_none(ctx, result.program_number, result.program_revision))
+
+
+@router.post("/station/trial")
+def start_trial(body: TrialBody, request: Request) -> dict[str, Any]:
+    """Setup / trial: run one draft or verified revision on the real cameras before Quality approves it."""
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    fn = getattr(ctx.station, "set_trial", None)
+    if not callable(fn):
+        raise ServiceError("trial_unavailable", "This station does not support trials.", "Update the station runtime.")
+    fn(int(body.number), int(body.revision), user["name"])
+    return station_view(ctx.station.status())
+
+
+@router.delete("/station/trial")
+def end_trial(request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    fn = getattr(ctx.station, "clear_trial", None)
+    if callable(fn):
+        fn(user["name"])
+    return station_view(ctx.station.status())
 
 
 @router.post("/station/reset-counters")

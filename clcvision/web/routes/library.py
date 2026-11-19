@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from ...runtime.services import AppContext, ServiceError
 from ..deps import get_ctx
-from ._common import clean_text, not_found, require_at_least
+from ._common import clean_text, not_found, require_at_least, station_id
 from ._imaging import BytesLRU, encode_jpeg, encode_png, thumbnail
 from ._views import jsonable
 
@@ -24,6 +24,16 @@ THUMBS = BytesLRU(512)
 
 class LabelBody(BaseModel):
     label: Literal["ok", "ng", ""]
+
+
+class CaptureBody(BaseModel):
+    collection: str
+    role: str | None = "main"
+    serial: str | None = None
+    count: int = 1
+    interval_ms: int = 300
+    label: Literal["ok", "ng", ""] = ""
+    note: str = ""
 
 
 def _meta(ctx: AppContext, image_id: str) -> dict[str, Any]:
@@ -94,6 +104,42 @@ def image_png(image_id: str, request: Request) -> Response:
         return FileResponse(path, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
     return Response(encode_png(_load(ctx, image_id)), media_type="image/png",
                     headers={"Cache-Control": "private, max-age=3600"})
+
+
+@router.post("/capture")
+def capture(body: CaptureBody, request: Request) -> dict[str, Any]:
+    """Grab fresh images from a station camera role (or any camera by serial) and keep them losslessly (PNG).
+
+    This is how a new part gets its teach and regression images: put a good part in the nest, capture a few,
+    label them OK; make the defects (remove a clip, wrong colour...), capture, label NG.
+    """
+    import time
+
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    collection = clean_text(body.collection, "collection", max_len=60, required=True)
+    note = clean_text(body.note or "", "note", max_len=200)
+    count = max(1, min(int(body.count or 1), 50))
+    serial = clean_text(body.serial or "", "serial", max_len=80)
+    role = clean_text(body.role or "main", "role", max_len=40)
+    if serial:
+        ctx.fleet.preview(serial)                     # opens and keeps the camera for the following snapshots
+    added: list[Any] = []
+    for i in range(count):
+        if i:
+            time.sleep(max(0, min(int(body.interval_ms or 0), 10_000)) / 1000.0)
+        frame = ctx.fleet.snapshot(serial) if serial else ctx.fleet.grab(station_id(ctx), role, timeout_ms=3000)
+        if frame.image.size == 0:
+            raise ServiceError("capture_failed", f"No image from {serial or 'role ' + role}: "
+                               f"{frame.meta.get('error', frame.status.name)}", frame.meta.get("action") or
+                               "Check the camera on the Cameras page (Live view).")
+        src = frame.camera_serial or serial or role
+        item = ctx.library.add(encode_png(frame.image), f"{collection}_{src}.png", collection, body.label, user["name"])
+        ctx.library.write_meta(item["collection"], {item["filename"]: {
+            "source": "camera", "camera": src, "role": None if serial else role, "frame_id": frame.frame_id,
+            "frame_status": frame.status.name, "note": note}})
+        added.append(jsonable(ctx.library.get(item["id"])))
+    return {"items": added}
 
 
 @router.post("/upload")

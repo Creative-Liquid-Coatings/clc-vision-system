@@ -72,6 +72,27 @@ function uploadForm() {
   return card("Upload", form);
 }
 
+function captureForm() {
+  const tech = can("technician");
+  const list = el("datalist", { id: "lib-cols" }, cols.map((c) => el("option", { value: c.id })));
+  const col = el("input", { type: "text", list: "lib-cols", value: current || "", placeholder: "e.g. part-1-ok", required: true });
+  const role = el("input", { type: "text", value: "main", size: "8" });
+  const count = el("input", { type: "number", min: "1", max: "50", value: "5", style: { width: "5em" } });
+  const label = el("select", {}, el("option", { value: "" }, "no label"), el("option", { value: "ok" }, "OK"), el("option", { value: "ng" }, "NG"));
+  const note = el("input", { type: "text", placeholder: "e.g. clip 3 removed", maxlength: "200" });
+  const go = button("Capture", async (e, b) => {
+    if (!col.value.trim()) { toast("Enter a collection name first.", "warn"); return; }
+    const r = await act(b, () => api("POST", "/api/library/capture", { collection: col.value.trim(), role: role.value.trim() || "main",
+      count: Number(count.value) || 1, interval_ms: 400, label: label.value, note: note.value }), (x) => x.items.length + " image(s) captured into " + col.value.trim());
+    if (r) { current = r.items.length ? r.items[0].collection : current; await loadCollections(); loadImages(); }
+  }, { kind: "primary", disabled: !tech, why: needRole("technician") });
+  return card("Capture from camera", el("div", { class: "col gap-s" }, list,
+    el("label", { class: "f" }, "Collection (new or existing)", col),
+    el("div", { class: "row gap-s wrap" }, el("label", { class: "f" }, "Station role", role), el("label", { class: "f" }, "Images", count)),
+    el("label", { class: "f" }, "Label", label), el("label", { class: "f" }, "Note", note), go,
+    el("div", { class: "small muted" }, "Fresh frames from the camera bound to the role, saved as lossless PNG. Capture several good parts as OK, then make each defect and capture it as NG.")));
+}
+
 async function loadCollections() {
   cols = (await api("GET", "/api/library/collections", undefined, { quiet: true })).items;
   renderCollections();
@@ -89,7 +110,7 @@ async function start() {
     return b;
   }));
   mount(root, el("div", { class: "lib-grid" },
-    el("div", { class: "stack" }, card("Collections", colBox), uploadForm()),
+    el("div", { class: "stack" }, card("Collections", colBox), captureForm(), uploadForm()),
     el("div", { class: "stack" }, el("div", { class: "row wrap" }, seg, el("span", { class: "small muted" }, "Click a thumbnail for the full-resolution PNG.")), grid)));
   loadImages();
 }

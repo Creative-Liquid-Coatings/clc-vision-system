@@ -44,6 +44,7 @@ from .services import ServiceError
 log = logging.getLogger(__name__)
 
 STATION_TOOL_ID = "_station"
+KV_TRIAL = "station.trial_program"   # setup / trial: {number, revision, user, ts, state}
 MODES = ("run", "setup", "simulation")
 DEFAULT_MODE = "setup"          # a fresh install is offline until someone deliberately selects run
 CYCLE_WINDOW = 200
@@ -242,6 +243,7 @@ class StationServiceImpl:
             "counters": _counters_view(self._store.kv_get(KV_COUNTERS)),
             "test_counters": _counters_view(self._store.kv_get(KV_TEST_COUNTERS)),
             "cycle_ms": _cycle_stats(cycle),
+            "trial": self.trial(),
             "last_result": last,
             "challenge": self._challenge_due() if self._challenges is not None else None,
             "ts": iso(self._clock()),
@@ -253,10 +255,59 @@ class StationServiceImpl:
             return None
         sig = p.plc_signature()
         return {"number": p.number, "revision": p.revision, "name": p.name, "state": p.state, "signature": sig,
+                "trial": p.state != "active",
                 "signature_hex": format_signature(sig), "sha256": p.content_sha256(),
                 "max_cycle_ms": p.max_cycle_ms, "roles": [c.role for c in p.cameras], "tools": len(p.tools)}
 
+    def trial(self) -> dict[str, Any] | None:
+        """The revision on trial (setup mode only), or None."""
+        entry = self._store.kv_get(KV_TRIAL)
+        return dict(entry) if entry and self._mode == "setup" else None
+
+    def set_trial(self, number: int, revision: int, user: str) -> dict[str, Any]:
+        """Setup / trial: run one specific revision (draft or verified, not approved yet) on the real cameras.
+
+        This is how a new part is tried before Quality approves it: results are test results (never a released part),
+        the PLC can load the program number in setup mode, and switching to run mode or loading another program ends
+        the trial. Production still needs the approved, active revision.
+        """
+        if self._mode != "setup":
+            raise ServiceError("trial-needs-setup", "A trial runs in Setup / trial mode only.",
+                               "Switch the station to Setup / trial on the Run page first.")
+        prog = self._programs.get(int(number), int(revision))
+        if not any(t.enabled and t.gating for t in prog.tools):
+            raise ServiceError("program-incomplete", f"Program {number} rev {revision} has no enabled gating checks.",
+                               fault(3004).action)
+        entry = {"number": prog.number, "revision": prog.revision, "user": user, "ts": iso(self._clock()),
+                 "state": prog.state, "signature_hex": format_signature(prog.plc_signature())}
+        with self._store.transaction():
+            self._store.kv_set(KV_TRIAL, entry)
+            self._audit.log("station.trial_start", user, entry)
+        self._emit_status()
+        return self.status()
+
+    def clear_trial(self, user: str, why: str = "ended") -> bool:
+        entry = self._store.kv_get(KV_TRIAL)
+        if not entry:
+            return False
+        with self._store.transaction():
+            self._store.kv_set(KV_TRIAL, None)
+            self._audit.log("station.trial_end", user, {**dict(entry), "why": why})
+        self._emit_status()
+        return True
+
     def _resolve_program(self) -> tuple[Program | None, list[Reason]]:
+        trial = self.trial()
+        if trial:
+            try:
+                prog = self._programs.get(int(trial["number"]), int(trial["revision"]))
+            except ServiceError:
+                prog = None
+            if prog is not None:
+                if not any(t.enabled and t.gating for t in prog.tools):
+                    return prog, [reason(3004, NR_PROGRAM, f"Program {prog.number} rev {prog.revision} has no enabled "
+                                         "gating checks")]
+                return prog, []
         number = self._store.kv_get(KV_ACTIVE_PROGRAM)
         if number is None:
             return None, [reason(3001, NR_PROGRAM, "No program is selected for this station",
@@ -431,12 +482,26 @@ class StationServiceImpl:
             with self._store.transaction():
                 self._store.kv_set(KV_MODE, mode)
                 self._audit.log("station.mode", user, {"from": old, "to": mode})
+            if mode != "setup":
+                self.clear_trial(user, f"station switched to {mode} mode")
         self._emit_status()
         return self.status()
 
     def load_program(self, number: int, user: str = "plc") -> Program:
-        """Select the active revision of number for this station (PLC ProgramLoadReq / command 24)."""
+        """Select the active revision of number for this station (PLC ProgramLoadReq / command 24).
+
+        Setup / trial: when number is the program on trial, the trial revision stays selected (the PLC can drive a
+        trial); loading any other number ends the trial."""
         number = int(number)
+        trial = self.trial()
+        if trial and int(trial["number"]) == number:
+            prog = self._programs.get(number, int(trial["revision"]))
+            self._audit.log("station.program_select", user, {"to": number, "revision": prog.revision, "trial": True,
+                                                             "signature_hex": format_signature(prog.plc_signature())})
+            self._emit_status()
+            return prog
+        if trial:
+            self.clear_trial(user, f"program {number} loaded")
         try:
             prog = self._programs.get(number)
         except ServiceError:
