@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import csv
 import io
+import re
+from typing import Any
 from dataclasses import dataclass
 from datetime import datetime
 from xml.sax.saxutils import quoteattr
@@ -296,3 +298,48 @@ def register_map_files() -> dict[str, str]:
 def export_all() -> dict[str, str]:
     return {"UDT_CLCVision_Out.L5X": l5x(UDT_OUT), "UDT_CLCVision_In.L5X": l5x(UDT_IN),
             "tags.csv": tags_csv(), "modbus_map.csv": modbus_csv()}
+
+
+
+# ---------------------------------------------------------------------------------------------- tag names, check map
+_LOGIX_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,39}$")
+
+
+def valid_tag_name(name: str) -> bool:
+    """Studio 5000 rules: letter or underscore first, then letters, digits and single underscores, no trailing
+    underscore, at most 40 characters."""
+    return bool(_LOGIX_NAME.match(name or "")) and "__" not in name and not name.endswith("_")
+
+
+def check_map(program: Any, in_tag: str = "VIS1_In") -> list[dict[str, object]]:
+    """Which check of a program the PLC sees where: check n (program order, 1-based) = Res.CheckStatus[n-1],
+    Res.FailMask bit n-1, Res.CheckValue[n-1] (first 16) and Res.FirstFailCheck = n. Moving a check changes its
+    position; renaming it does not (the HMI text comes from this map)."""
+    rows: list[dict[str, object]] = []
+    for i, t in enumerate(program.tools):
+        n = i + 1
+        sent = i < m.MAX_CHECKS
+        rows.append({
+            "check": n, "tool_id": t.id, "name": t.name or t.id, "type": t.type, "gating": bool(t.gating),
+            "enabled": bool(t.enabled), "camera_role": t.camera_role,
+            "fail_mask_bit": i if sent else None,
+            "check_status_tag": f"{in_tag}.Res.CheckStatus[{i}]" if sent else "",
+            "check_value_tag": f"{in_tag}.Res.CheckValue[{i}]" if i < m.MAX_CHECK_VALUES else "",
+            "first_fail_check": n if sent else None,
+            "note": "" if sent else f"beyond check {m.MAX_CHECKS}: reported in TotalStatus only",
+        })
+    return rows
+
+
+def check_map_csv(program: Any, in_tag: str = "VIS1_In") -> str:
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    w.writerow(["Program", "Revision", "Signature", "Check", "FailMaskBit", "CheckStatusTag", "CheckValueTag",
+                "FirstFailCheck", "ToolId", "Name", "Type", "Gating", "Enabled", "CameraRole", "Note"])
+    sig = f"16#{program.plc_signature() & 0xFFFFFFFF:08X}"
+    for r in check_map(program, in_tag):
+        w.writerow([program.number, program.revision, sig, r["check"], "" if r["fail_mask_bit"] is None else r["fail_mask_bit"],
+                    r["check_status_tag"], r["check_value_tag"], "" if r["first_fail_check"] is None else r["first_fail_check"],
+                    r["tool_id"], r["name"], r["type"], "yes" if r["gating"] else "report only",
+                    "yes" if r["enabled"] else "no", r["camera_role"] or "", r["note"]])
+    return buf.getvalue()

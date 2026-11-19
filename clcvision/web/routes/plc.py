@@ -10,7 +10,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from ...plc.export import register_map_files
+from ...plc.export import check_map, check_map_csv, register_map_files, tags_csv, valid_tag_name
+from ...plc.map import MAX_CHECKS
 from ...runtime.services import ServiceError
 from ..deps import get_ctx
 from ._common import not_found, require_at_least
@@ -113,9 +114,59 @@ def export_list(request: Request) -> dict[str, Any]:
 def export_file(filename: str, request: Request) -> Response:
     """Download one generated file; only names the service produced are served (no path is ever built)."""
     files = _files(request)
+    if filename == "tags.csv":
+        files[filename] = tags_csv(*_tag_names(request))      # always generated, with the PLC project's tag names
     if filename not in files:
         raise not_found(f"No export named '{filename}'.")
     suffix = filename[filename.rfind("."):].lower() if "." in filename else ""
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", filename)
     return Response(files[filename].encode("utf-8"), media_type=MEDIA.get(suffix, "text/plain; charset=utf-8"),
                     headers={"Content-Disposition": f'attachment; filename="{safe}"'})
+
+
+
+# ---------------------------------------------------------------------------------------------- tags and check map
+def _tag_names(request: Request) -> tuple[str, str, str]:
+    q = request.query_params
+    names = (q.get("module") or "Vision", q.get("in_tag") or "VIS1_In", q.get("out_tag") or "VIS1_Out")
+    for v in names:
+        if not valid_tag_name(v):
+            raise ServiceError("bad_tag_name", f"'{v}' is not a valid Studio 5000 tag name.",
+                               "Use letters, digits and single underscores, start with a letter, at most 40 "
+                               "characters (for example Stn20_Vision_In).")
+    return names
+
+
+def _program_for(ctx: Any, number: int, revision: int | None) -> Any:
+    """The revision the PLC would see: the given one, else the one on the station (trial or active), else the
+    program's active revision, else its latest."""
+    if revision is not None:
+        return ctx.programs.get(int(number), int(revision))
+    try:
+        ap = dict((ctx.station.status() or {}).get("active_program") or {})
+    except Exception:  # noqa: BLE001 - station status is only a hint here
+        ap = {}
+    if ap.get("number") == number and ap.get("revision"):
+        return ctx.programs.get(int(number), int(ap["revision"]))
+    return ctx.programs.get(int(number))
+
+
+@router.get("/checks/{number}.csv")
+def checks_csv(number: int, request: Request, revision: int | None = None) -> Response:
+    ctx = get_ctx(request)
+    _module, in_tag, _out = _tag_names(request)
+    prog = _program_for(ctx, number, revision)
+    name = f"checks_P{prog.number}_r{prog.revision}.csv"
+    return Response(check_map_csv(prog, in_tag).encode("utf-8"), media_type=MEDIA[".csv"],
+                    headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+
+@router.get("/checks/{number}")
+def checks(number: int, request: Request, revision: int | None = None) -> dict[str, Any]:
+    """Check map of a program: which Res.CheckStatus index / FailMask bit each check uses."""
+    ctx = get_ctx(request)
+    _module, in_tag, _out = _tag_names(request)
+    prog = _program_for(ctx, number, revision)
+    return {"number": prog.number, "revision": prog.revision, "state": prog.state, "name": prog.name,
+            "signature_hex": f"16#{prog.plc_signature() & 0xFFFFFFFF:08X}", "in_tag": in_tag,
+            "max_checks": MAX_CHECKS, "items": jsonable(check_map(prog, in_tag))}

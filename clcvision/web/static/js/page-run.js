@@ -72,9 +72,9 @@ function nextStep(st) {
   if (!st.active_program) {
     return el("div", { class: "next-step" },
       el("div", { class: "grow" }, el("div", { class: "b-title" }, "Set up a part to start testing"),
-        el("div", {}, "No part program is loaded yet. In Program Studio: pick or capture pictures of a good part, let Auto-detect propose the checks, teach them, then try the program here on the real camera.")),
+        el("div", {}, "No part program is loaded yet. Set up a new part: capture pictures of a good part, let Auto-detect find the features and build the checks, then try the program here on the real camera.")),
       el("div", { class: "row gap-s wrap" },
-        linkBtn("New part program", "/programs/new/studio", "primary", "engineer"),
+        linkBtn("Set up a new part", "/setup", "primary", "engineer"),
         el("a", { class: "btn", href: "/programs" }, "Existing programs"),
         el("a", { class: "btn", href: "/cameras" }, "Cameras")));
   }

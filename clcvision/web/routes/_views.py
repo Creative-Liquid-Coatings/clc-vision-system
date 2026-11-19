@@ -395,7 +395,7 @@ def plc_view(raw: Any) -> dict[str, Any]:
     view.pop("master_info", None)
     view["master"] = {
         "owner": owner or None,
-        "kind": {"modbus": "Modbus TCP master", "virtual": "Virtual PLC (built in)"}.get(str(owner), str(owner))
+        "kind": {"modbus": "Modbus TCP master", "virtual": "PLC test panel (built in)"}.get(str(owner), str(owner))
         if owner else "none",
         "peers": info.get("peers"),
         "endpoint": f"{modbus.get('host')}:{modbus.get('port')}" if modbus.get("running") else None,

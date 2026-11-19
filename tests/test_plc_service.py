@@ -7,7 +7,7 @@ from tests.test_runtime_fakes import Rig, wait_for
 
 @pytest.fixture()
 def svc(tmp_path):
-    rig = Rig(tmp_path, mode="run")
+    rig = Rig(tmp_path, mode="test")          # the PLC test panel works in Test mode only
     s = PlcServiceImpl(rig.settings, rig.station, rig.programs)
     s.start()
     yield rig, s
@@ -29,7 +29,7 @@ def test_threaded_virtual_plc_end_to_end(svc):
     assert wait_for(lambda: s.snapshot()["virtual_plc"]["last_result"] is not None)
     snap = s.snapshot()
     last = snap["virtual_plc"]["last_result"]
-    assert last["part_seq"] == 11 and last["verdict"] == "PASS"
+    assert last["part_seq"] == 11 and last["is_test"] and last["verdict"] == "REJECT"   # Test mode: TEST result
     assert snap["owner"] == "virtual" and snap["connection"] == "virtual"
     assert snap["interface_version"] == "16#0100" and len(snap["timeline"]) <= 50
     assert snap["heartbeat_ages_ms"]["plc"] is not None
@@ -41,6 +41,24 @@ def test_threaded_virtual_plc_end_to_end(svc):
         s.virtual_plc("dance")
     s.virtual_plc("stop")
     assert s.snapshot()["owner"] is None
+
+
+def test_test_panel_is_test_mode_only(tmp_path):
+    rig = Rig(tmp_path, mode="test")
+    s = PlcServiceImpl(rig.settings, rig.station, rig.programs)
+    s.start()
+    try:
+        s.virtual_plc("start")
+        assert wait_for(lambda: s.snapshot()["owner"] == "virtual")
+        rig.station.set_mode("production", "eng")
+        assert wait_for(lambda: s.snapshot()["owner"] is None)       # stopped by itself: the line PLC can connect
+        with pytest.raises(ServiceError) as e:
+            s.virtual_plc("start")
+        assert e.value.code == "test-panel-production"
+        s.virtual_plc("stop")                                          # always allowed
+    finally:
+        s.stop()
+        rig.close()
 
 
 def test_tables_and_export(svc):

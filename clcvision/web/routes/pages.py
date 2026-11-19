@@ -23,6 +23,7 @@ def _page(template: str, page: str, title: str):
 for _path, _template, _page_key, _title in (
     ("/run", "run.html", "run", "Run"),
     ("/programs", "programs.html", "programs", "Programs"),
+    ("/setup", "setup.html", "setup", "Set up a new part"),
     ("/cameras", "cameras.html", "cameras", "Cameras"),
     ("/results", "results.html", "results", "Results"),
     ("/challenge", "challenge.html", "challenge", "Challenge parts"),

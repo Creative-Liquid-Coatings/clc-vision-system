@@ -68,10 +68,11 @@ async function activate(p, b) {
 }
 
 function header() {
-  const add = can("engineer") ? el("a", { class: "btn primary", href: "/programs/new/studio" }, "New part program")
-    : button("New part program", () => {}, { kind: "primary", disabled: true, why: needRole("engineer") });
+  const add = can("engineer") ? el("a", { class: "btn primary", href: "/setup" }, "Set up a new part")
+    : button("Set up a new part", () => {}, { kind: "primary", disabled: true, why: needRole("engineer") });
+  const empty = can("engineer") ? el("a", { class: "btn", href: "/programs/new/studio", title: "Start from an empty program in Program Studio" }, "Empty program") : null;
   return el("div", { class: "row gap-s wrap page-head" },
-    el("div", { class: "grow muted" }, "Draft > verified > approved by Quality > active in production. In Test mode any draft or verified revision can be tried on the real camera (Trial on station)."), add);
+    el("div", { class: "grow muted" }, "Draft > verified > approved by Quality > active in production. In Test mode any draft or verified revision can be tried on the real camera (Trial on station)."), empty, add);
 }
 
 function render() {

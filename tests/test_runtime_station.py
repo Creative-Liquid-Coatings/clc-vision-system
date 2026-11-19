@@ -255,3 +255,17 @@ def test_an_older_stored_mode_is_migrated_on_start(tmp_path):
     finally:
         station.close()
         rig.store.close()
+
+
+def test_a_failed_plc_program_load_keeps_the_trial(tmp_path):
+    from tests.test_runtime_fakes import make_program
+    rig = Rig(tmp_path, mode="test")
+    draft = rig.programs.save_draft(make_program(8), "eng")
+    rig.station.set_trial(8, draft.revision, "eng")
+    with pytest.raises(ServiceError):
+        rig.station.load_program(999, "plc")                  # missing program: 3001, the trial stays
+    assert rig.station.trial()["number"] == 8
+    assert rig.station.load_program(8, "plc").revision == draft.revision and rig.station.trial() is not None
+    rig.station.load_program(7, "plc")                        # an approved program really loads: trial ends
+    assert rig.station.trial() is None
+    rig.close()

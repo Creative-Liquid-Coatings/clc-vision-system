@@ -536,8 +536,6 @@ class StationServiceImpl:
                                                              "signature_hex": format_signature(prog.plc_signature())})
             self._emit_status()
             return prog
-        if trial:
-            self.clear_trial(user, f"program {number} loaded")
         try:
             prog = self._programs.get(number)
         except ServiceError:
@@ -552,6 +550,8 @@ class StationServiceImpl:
         if not any(t.enabled and t.gating for t in prog.tools):
             raise ServiceError("program-incomplete", f"Program {number} has no enabled gating checks.",
                                fault(3004).action)
+        if trial:                      # only a program that really loads ends the trial; a failed load keeps it
+            self.clear_trial(user, f"program {number} loaded")
         previous = self._store.kv_get(KV_ACTIVE_PROGRAM)
         with self._store.transaction():
             self._store.kv_set(KV_ACTIVE_PROGRAM, number)

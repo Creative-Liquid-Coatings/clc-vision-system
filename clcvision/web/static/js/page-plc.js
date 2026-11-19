@@ -28,7 +28,7 @@ function words(list) {
 
 // Logic-analyser view: one row per signal, step trace over the window that holds the latest transitions.
 function trace(events, nowMs) {
-  if (!events.length) return empty("No handshake activity yet.", "Trigger a part with the virtual PLC below to see Trigger, TriggerAck, Busy, ResultValid and ResultAck.");
+  if (!events.length) return empty("No handshake activity yet.", "Trigger a part with the PLC test panel below to see Trigger, TriggerAck, Busy, ResultValid and ResultAck.");
   const recent = events.slice(-48);
   const t0 = recent[0].t_ms - 20, t1 = Math.max(recent[recent.length - 1].t_ms + 40, t0 + 100);
   const names = [];
@@ -68,7 +68,7 @@ function renderMaster() {
   const head = owner
     ? el("div", {}, lamp(ok, !ok), " ", el("strong", {}, m.kind), " owns the output assembly",
       ok ? "" : el("strong", { class: "ng-text" }, " - heartbeat lost"))
-    : el("div", {}, lamp(false, false), " ", el("strong", {}, "No PLC master"), " - outputs read as 0. Start the virtual PLC or connect a Modbus master.");
+    : el("div", {}, lamp(false, false), " ", el("strong", {}, "No PLC master"), " - outputs read as 0. Start the PLC test panel below (Test mode) or connect the line PLC over Modbus TCP.");
   mount(live.master, el("div", {}, head, el("div", { class: "grid-2 collapse-md", style: { marginTop: "8px" } },
     kv([["Owner", owner || "none"],
       ["Client address", owner === "virtual" ? "inside the app" : peers],
@@ -81,6 +81,7 @@ function renderMaster() {
 function renderLive() {
   if (!snap) return;
   renderMaster();
+  panelState();
   const c = snap.connection || {}, hb = snap.heartbeat || {};
   mount(live.conn, kv([
     ["Connection", el("span", {}, lamp(c.state === "connected", c.state !== "connected"), " ", c.state || "-", c.transport ? " - " + c.transport : "")],
@@ -110,14 +111,36 @@ async function send(action, params, btn) {
   if (r.snapshot) { snap = r.snapshot; renderLive(); } else poll();
 }
 
+// Buttons of the PLC test panel that follow its state (stopped: only Start; Production: only Stop).
+const vbtns = [];
+function panelState() {
+  if (!snap) return;
+  const prod = String((window.clcvStatus && window.clcvStatus.mode) || "") === "production";
+  const v = snap.virtual_plc || {};
+  const running = v.running !== undefined ? !!v.running : !!(snap.master && snap.master.owner === "virtual");
+  for (const [action, x] of vbtns) {
+    const off = prod ? action !== "stop" : action === "start" ? running : action === "stop" ? !running : !running;
+    x.disabled = off;
+    x.title = off ? (prod ? "Test mode only: the line PLC drives the station in Production." : action === "start" ? "Already running." : "Press Start first.") : "";
+  }
+  if (live.vstate) mount(live.vstate, prod ? el("div", { class: "banner info" }, "Production mode: the PLC test panel is off. The line PLC drives the station.")
+    : running ? el("div", {}, lamp(true, false), " Running: it owns the PLC outputs and sends the PLC heartbeat.")
+    : el("div", {}, lamp(false, false), " Stopped. Press Start to drive the station the way the line PLC would (results are TEST)."));
+}
+
 function panel() {
   const tech = can("technician");
-  const b = (label, action, params, kind) => button(label, (e, btn) => send(action, typeof params === "function" ? params() : params, btn),
-    { kind, disabled: !(tech || OPERATOR_OK.has(action)), why: needRole("technician") });
+  live.vstate = live.vstate || el("div", { class: "vstate", style: { marginBottom: "8px" } });
+  const b = (label, action, params, kind) => {
+    const x = button(label, (e, btn) => send(action, typeof params === "function" ? params() : params, btn),
+      { kind, disabled: !(tech || OPERATOR_OK.has(action)), why: needRole("technician") });
+    if (!x.classList.contains("locked") && !x.disabled) vbtns.push([action, x]);
+    return x;
+  };
   const prog = el("input", { type: "number", min: "1", max: "999", value: String((window.clcvStatus && window.clcvStatus.active_program && window.clcvStatus.active_program.number) || 1), style: { width: "80px" }, "aria-label": "Program number" });
   const part = el("input", { type: "number", min: "0", placeholder: "next", style: { width: "100px" }, "aria-label": "Part sequence number" });
-  return card(cardHead("Virtual PLC", el("span", { class: "small muted" }, "Demo / commissioning stand-in for the line PLC; every action is audited")),
-    live.note, el("div", { class: "vpanel" },
+  return card(cardHead("PLC test panel", el("span", { class: "small muted" }, "Test mode only: a stand-in for the line PLC for commissioning; every action is audited")),
+    live.vstate, live.note, el("div", { class: "vpanel" },
       el("fieldset", {}, el("legend", {}, "PLC"), b("Start", "start"), b("Stop", "stop", null, "danger"), b("Power-up reset", "reset")),
       el("fieldset", {}, el("legend", {}, "Heartbeat"), b("On", "heartbeat_on"), b("Off", "heartbeat_off", null, "danger")),
       el("fieldset", {}, el("legend", {}, "Program"), prog, b("Load", "load_program", () => ({ number: Number(prog.value) }))),
@@ -135,6 +158,49 @@ async function exportsCard() {
       table([{ label: "File", render: (f) => el("a", { href: "/api/plc/export/" + encodeURIComponent(f.filename), download: f.filename }, f.filename) },
         { label: "Size", cls: "num", render: (f) => fmtNum(f.bytes / 1024, 1) + " KB" }], r.files, { empty: empty("No export files are generated.") }));
   } catch (err) { return card("Downloads", errorBox(err)); }
+}
+
+// Tag names of the PLC project and the per-program check map (which bit is which check).
+const TAGS_KEY = "clcv_plc_tags";
+async function tagsCard() {
+  const saved = (() => { try { return JSON.parse(localStorage.getItem(TAGS_KEY) || "{}"); } catch { return {}; } })();
+  const inp = (key, def, label) => el("label", { class: "f" }, label, el("input", { type: "text", value: saved[key] || def, maxlength: "40", "data-k": key, style: { width: "11em" } }));
+  const module = inp("module", "Vision", "I/O module name"), inTag = inp("in_tag", "VIS1_In", "Input tag (vision > PLC)"), outTag = inp("out_tag", "VIS1_Out", "Output tag (PLC > vision)");
+  const vals = () => Object.fromEntries([module, inTag, outTag].map((l) => { const i = l.querySelector("input"); return [i.dataset.k, i.value.trim()]; }));
+  const qs = () => new URLSearchParams(vals()).toString();
+  const tagsLink = el("a", { class: "btn", download: "tags.csv" }, "Download tag list (tags.csv)");
+  const sel = el("select", { "aria-label": "Program" });
+  const table1 = el("div");
+  const csvLink = el("a", { class: "btn", download: "" }, "Download check map (CSV)");
+  async function loadMap() {
+    if (!sel.value) { table1.replaceChildren(empty("No programs yet.", "Set up a part first; its checks appear here.")); return; }
+    try {
+      const r = await api("GET", "/api/plc/checks/" + sel.value + "?" + qs(), undefined, { quiet: true });
+      csvLink.href = "/api/plc/checks/" + sel.value + ".csv?revision=" + r.revision + "&" + qs();
+      table1.replaceChildren(el("div", { class: "small muted", style: { margin: "4px 0 8px" } }, "Program " + r.number + " r" + r.revision + " (" + r.state + "), signature " + r.signature_hex + ". Check n is Res.CheckStatus[n-1] and FailMask bit n-1; Res.FirstFailCheck = n."),
+        table([{ label: "Check", cls: "num", render: (x) => x.check }, { label: "Name", render: (x) => x.name }, { label: "Tool id", render: (x) => el("span", { class: "mono small" }, x.tool_id) },
+          { label: "Gating", render: (x) => (x.gating ? "yes" : "report only") }, { label: "FailMask bit", cls: "num", render: (x) => (x.fail_mask_bit ?? "-") },
+          { label: "Status tag", render: (x) => el("span", { class: "mono small" }, x.check_status_tag || x.note) }, { label: "Value tag", render: (x) => el("span", { class: "mono small" }, x.check_value_tag || "-") }], r.items));
+    } catch (err) { table1.replaceChildren(errorBox(err)); }
+  }
+  const refresh = () => {
+    const v = vals();
+    localStorage.setItem(TAGS_KEY, JSON.stringify(v));
+    tagsLink.href = "/api/plc/export/tags.csv?" + qs();
+    loadMap();
+  };
+  for (const l of [module, inTag, outTag]) l.querySelector("input").addEventListener("change", refresh);
+  sel.addEventListener("change", loadMap);
+  try {
+    const progs = (await api("GET", "/api/programs", undefined, { quiet: true })).items || [];
+    const cur = snap && snap.active_program ? snap.active_program.number : null;
+    sel.replaceChildren(...progs.map((p) => { const o = el("option", { value: String(p.number) }, "P" + p.number + "  " + p.name); if (p.number === cur) o.selected = true; return o; }));
+  } catch (err) { /* the table shows the error */ }
+  refresh();
+  return card(cardHead("Tags for your PLC project", el("span", { class: "small muted" }, "name the tags like your PLC program; the check map says which bit is which check")),
+    el("div", { class: "row gap-s wrap" }, module, inTag, outTag, tagsLink),
+    el("div", { class: "small muted", style: { margin: "6px 0 12px" } }, "Import the two UDT files below into Studio 5000, create the input and output tags with these names, then import tags.csv for the descriptions. Renaming a check in Program Studio changes only its text; moving a check changes its bit, so download the check map again after editing a program."),
+    el("div", { class: "row gap-s wrap" }, el("label", { class: "f" }, "Program", sel), csvLink), table1);
 }
 
 async function poll() {
@@ -158,7 +224,7 @@ async function start() {
     el("div", { class: "grid-2 collapse-md" },
       card("Inputs: vision > PLC (assembly 100)", live.inBits, el("div", { style: { marginTop: "10px" } }, live.inWords)),
       card("Outputs: PLC > vision (assembly 150)", live.outBits, el("div", { style: { marginTop: "10px" } }, live.outWords))),
-    card("Fault and warning codes", live.faults), await exportsCard()));
+    card("Fault and warning codes", live.faults), await tagsCard(), await exportsCard()));
   renderLive();
   pollTimer = setInterval(() => { if (document.visibilityState === "visible") poll(); }, 1000);
 }

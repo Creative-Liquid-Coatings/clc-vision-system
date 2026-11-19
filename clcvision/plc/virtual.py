@@ -124,8 +124,8 @@ class VirtualPLC:
 
     def _require_running(self) -> None:
         if not self._running:
-            raise ServiceError("virtual-plc-stopped", "The virtual PLC is not running.",
-                               "Start the virtual PLC on the PLC page first.")
+            raise ServiceError("virtual-plc-stopped", "The PLC test panel is stopped.",
+                               "Press Start on the PLC test panel (PLC page) first.")
 
     # ------------------------------------------------------------------ one PLC scan
     def scan(self) -> None:

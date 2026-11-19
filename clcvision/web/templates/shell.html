@@ -7,6 +7,7 @@
 <link rel="stylesheet" href="/static/css/base.css">
 <link rel="stylesheet" href="/static/css/shell.css">
 {% block head %}{% endblock %}
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 </head>
 <body data-page="{{ page }}" data-role="{{ user.role }}" data-user="{{ user.name }}" data-station="{{ station_id }}">
 <a class="skip-link" href="#main">Skip to content</a>
@@ -34,7 +35,7 @@
 </header>
 <nav class="nav" aria-label="Main">
   {% for key, href, label in [
-      ("run", "/run", "Run"), ("programs", "/programs", "Programs"), ("cameras", "/cameras", "Cameras"),
+      ("run", "/run", "Run"), ("programs", "/programs", "Programs"), ("setup", "/setup", "New part"), ("cameras", "/cameras", "Cameras"),
       ("results", "/results", "Results"), ("challenge", "/challenge", "Challenge"), ("plc", "/plc", "PLC / IO"),
       ("diagnostics", "/diagnostics", "Diagnostics"), ("library", "/library", "Library"), ("audit", "/audit", "Audit")] %}
   <a href="{{ href }}"{% if page == key %} class="active" aria-current="page"{% endif %}>{{ label }}</a>

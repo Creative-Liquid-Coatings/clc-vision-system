@@ -2,12 +2,13 @@
 
 Owns the InterfaceEngine scan thread, the virtual PLC and the Modbus mirror. snapshot() is what the diagnostics
 page shows: both assemblies decoded, heartbeat ages, owner/connection, not-ready reasons in words, the fault
-queue with corrective actions, and the last 50 timeline events. virtual_plc() exposes the safe simulation
-actions; nothing here can force an output or bypass the station's gating.
+queue with corrective actions, and the last 50 timeline events. virtual_plc() drives the PLC test panel
+(Test mode only); nothing here can force an output or bypass the station's gating.
 """
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any
 
 from ..runtime.services import ServiceError
@@ -32,6 +33,7 @@ class PlcServiceImpl:
     def __init__(self, settings: Any, station: Any, programs: Any, interface: InterfaceEngine | None = None, *,
                  challenges: Any = None, modbus_host: str | None = None) -> None:
         self._settings = settings
+        self._station = station
         self.interface = interface or InterfaceEngine(station, programs, challenges)
         self.virtual = VirtualPLC(self.interface)
         port = int(getattr(settings, "modbus_port", 0) or 0)
@@ -40,6 +42,9 @@ class PlcServiceImpl:
         host = modbus_host or os.environ.get("CLCV_MODBUS_HOST", "127.0.0.1")
         self.modbus = ModbusMirror(self.interface, host=host, port=port) if port > 0 else None
         self._started = False
+        add = getattr(station, "add_listener", None)
+        if callable(add):
+            add(self._on_station_event)
 
     def start(self) -> None:
         """Start the interface scan and the Modbus mirror. A busy Modbus port is reported, not fatal."""
@@ -94,8 +99,41 @@ class PlcServiceImpl:
             "scan_running": self._started,
         }
 
+    # ------------------------------------------------------------------ PLC test panel (Test mode only)
+    def _panel_running(self) -> bool:
+        r = getattr(self.virtual, "running", False)
+        return bool(r() if callable(r) else r)
+
+    def _station_mode(self) -> str:
+        mode = getattr(self._station, "mode", None)
+        if isinstance(mode, str):
+            return mode
+        try:
+            return str((self._station.status() or {}).get("mode", ""))
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _on_station_event(self, event: str, payload: dict[str, Any]) -> None:
+        """Production mode: the PLC test panel stops by itself, so it can never drive production or keep the line
+        PLC out (one owner at a time). Called on the trigger thread: the stop runs on its own short thread."""
+        if event != "status" or str((payload or {}).get("mode", "")) != "production" or not self._panel_running():
+            return
+        threading.Thread(target=self._stop_panel_for_production, name="clcv-panel-stop", daemon=True).start()
+
+    def _stop_panel_for_production(self) -> None:
+        try:
+            if self._panel_running():
+                self.virtual.stop()
+                self.interface.timeline.add("ENG", "owner", None, "PLC test panel stopped: station in Production mode")
+                log.info("PLC test panel stopped: the station switched to Production mode")
+        except Exception:  # noqa: BLE001 - never break the station's status events
+            log.exception("could not stop the PLC test panel")
+
     def virtual_plc(self, action: str, **kw: Any) -> dict[str, Any]:
-        """Safe simulation actions (lane 10 section 2.6.5). Returns the virtual PLC state after the action."""
+        """PLC test panel actions (lane 10 section 2.6.5), Test mode only. Returns the panel state after the action."""
+        if action != "stop" and self._station_mode() == "production":
+            raise ServiceError("test-panel-production", "The PLC test panel works in Test mode only.",
+                               "Switch the station to Test mode on the Run page, or let the line PLC drive the station.")
         v = self.virtual
         if action == "start":
             v.start(threaded=True)
@@ -129,7 +167,7 @@ class PlcServiceImpl:
         elif action in ("reset_counters", "abort"):
             v.pulse({"reset_counters": "ResetCounters", "abort": "AbortInspection"}[action])
         else:
-            raise ServiceError("unknown-action", f"Unknown virtual PLC action '{action}'.",
+            raise ServiceError("unknown-action", f"Unknown PLC test panel action '{action}'.",
                                "Use one of: " + ", ".join(ACTIONS))
         return v.state()
 
