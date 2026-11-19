@@ -9,7 +9,7 @@
 - I still had no access to your code (the Shared folder stayed empty and the tray node was offline), so I could not
   fix the old app line by line. Instead I built the target system from the research plan, clean-room, and reviewed
   the old app page by page from what it serves (`docs/LEGACY-REVIEW.md`).
-- **Size:** 19 commits, about 14,700 lines of Python, 4,100 lines of browser code, 470 automated tests (all passing).
+- **Size:** about 14,700 lines of Python, 4,100 lines of browser code and 470 automated tests (all passing), all in git.
   It was built by five parallel build lanes against contracts I wrote first, then integrated, run end to end and
   checked page by page in a headless browser at 1366x768 and 1920x1080.
 
@@ -18,7 +18,7 @@
 | Area | Evidence |
 |---|---|
 | Demo program on a synthetic part camera | Taught from images, then verified **26/26**: 12 good parts accepted; 14 defects each rejected by the intended check (clip 1, clip 2, wrong paint, bare hole, missing label, unseated part, scratch). Blurred images give **NOT EVALUATED**, never a guess. |
-| Live loop | 23 simulated triggers: 19 OK, 4 NG, each NG caught by the right check. Cycle 770 ms median, 881 ms p95 (the synthetic camera and lossless evidence writing dominate). |
+| Live loop | 23 simulated triggers: 19 OK, 4 NG, each NG caught by the right check. Cycle 770 ms median, 881 ms p95, in three similar parts: rendering the synthetic image (200-300 ms), the inspection itself (250-350 ms, almost all of it the pattern locator) and writing the lossless evidence image (160-230 ms). |
 | Program Studio | Draw ROIs on the image, Teach limits from OK and NG images, see value-vs-limit bars and margins live, run the regression set, Save > Verify > Approve (never by the author) > Activate, revision diff. Geometry self-test 87/87 against the Python engine. |
 | PLC Interface v1.0 | Full handshake against the virtual PLC: load program with signature check, trigger, TriggerAck in 16 ms, result with part-number echo, ack. Simulation results go out as code 6 (TEST) and the PLC logic rejects them. Studio 5000 UDTs export at exactly 128 and 400 bytes. Modbus TCP mirror on 127.0.0.1:1502. |
 | Challenge parts (IATF 16949 10.2.4) | Production is blocked with reasons (shift start, program activation, camera change); red rabbits CH-101 to CH-103 each fail on the expected check; practice runs are kept apart from live runs. |
@@ -63,6 +63,10 @@ writes an audit event every few seconds. The review ends with the first ten fixe
 - **Stopping the old app:** it runs under your Windows account and has no shutdown endpoint; I cannot stop another
   user's process. Close it from its window or tray icon, or reconnect the OpenClaw tray app and I will do it.
 - **Your code:** still no access, so the legacy fixes are documented, not applied.
+- **Speed:** the station stores and publishes a result only after writing the evidence image, so the PLC waits
+  160-230 ms for a file write. The fix is to publish first and write evidence in the background, with a fault if the
+  write fails. I left it for daylight because it touches the station, the evidence store and the Run page. The pattern
+  locator also takes about 110 ms in a standalone process but 260-300 ms inside the server; I have not found why yet.
 - No industrial camera attached, no EtherNet/IP adapter yet, users are not authenticated, and no human has clicked
   through the UI yet (headless browser only).
 - The running instance lives in my agent session: it stops if the PC restarts. Restart with `scripts\start.ps1`
