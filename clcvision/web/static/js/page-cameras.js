@@ -102,6 +102,14 @@ function bindingsCard() {
     ], ov.bindings, { empty: empty("No camera is bound to this station.", "Press Discover, then bind a camera to each role the program uses.") }));
 }
 
+async function forget(c, btn) {
+  const net = c.identity.driver_id === "netcam";
+  if (!confirm("Remove " + (c.identity.model || c.identity.serial) + " (" + c.identity.serial + ") from the camera list?\n" +
+    (net ? "Its network address is deleted too." : "If it is still connected it comes back at the next Discover."))) return;
+  const path = (net ? "/api/cameras/network/" : "/api/cameras/") + encodeURIComponent(c.identity.serial);
+  if (await act(btn, () => api("DELETE", path), "Camera removed from the list")) { discovered = discovered ? discovered.filter((x) => x.identity.serial !== c.identity.serial) : discovered; load(); }
+}
+
 function connection(c) {
   const d = c.details || {};
   if (c.identity.driver_id === "uvc") return "USB" + (d.vid ? " " + d.vid + ":" + d.pid : "") + (d.index !== undefined ? "  (index " + d.index + ")" : "");
@@ -127,7 +135,8 @@ function camerasCard() {
     { label: "Bound", render: (c) => c.binding ? el("span", {}, c.binding.role, el("div", { class: "small muted" }, c.binding.state || "")) : el("span", { class: "muted" }, "unbound") },
     { label: "", render: (c) => el("div", { class: "row gap-s" },
         button("Live view", () => openLive(c, { bindings: ov.bindings, onChange: load }), { kind: "primary", disabled: !TECH() || c.reachable === false, why: !TECH() ? needRole("technician") : "Camera not reachable" }),
-        button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable" })) },
+        button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable" }),
+        c.binding ? null : button("Remove", (e, btn) => forget(c, btn), { disabled: !TECH(), why: needRole("technician") })) },
   ], rows, { empty: empty("No cameras known yet.", "Press Discover to look for USB, network and industrial cameras.") }));
 }
 

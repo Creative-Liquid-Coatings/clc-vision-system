@@ -72,7 +72,7 @@ def _status_then_result(ctx: Any, app: Any) -> None:
             assert resp.status_code == 200 and resp.headers["content-type"].startswith("text/event-stream")
             lines = resp.iter_lines()
             st = next_event(lines, "status", 2.0)
-            assert st["mode"] == "setup" and "not_ready" in st
+            assert st["mode"] == "test" and "not_ready" in st
             r = ctx.station.trigger(source="software")
             got = next_event(lines, "result", 2.5)
             assert got["id"] == r.inspection_id and got["total_name"] == r.total.name

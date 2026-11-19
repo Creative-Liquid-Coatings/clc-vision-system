@@ -6,7 +6,7 @@
   CALIBRATED/CHALLENGED), N hours since the last pass (default 8), and "never passed" for this revision.
 * A part passes only if the total matches (red rabbit: NG, golden master: OK) *and* every expected check has its
   expected status: each red rabbit must be rejected for *its* reason, not just any reason.
-* Only live, run-mode triggers on production frames count toward the requirement. Stored-image or simulation runs
+* Only live, production-mode triggers on production frames count toward the requirement. Stored-image or test runs
   are recorded as practice (counts = False). When every catalogue part has a counting pass since the due point,
   the requirement clears and the program's bindings are promoted CALIBRATED -> CHALLENGED -> VERIFIED.
 * A counting FAIL latches fault 6002 on the station (held; only an app user can clear it, not the PLC).

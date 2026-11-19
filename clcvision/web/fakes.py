@@ -7,7 +7,7 @@ PLC snapshot and handshake timeline, challenge catalogue/records, audit hash cha
 run. Timestamps are relative to construction time so the screens look current. Evidence PNGs are written lazily
 to a private temp folder (the result contract stores evidence as file paths); it is removed with the context.
 The fakes enforce the same refusals as the real services (fail closed): author cannot approve, software trigger
-only in setup/simulation, PLC trigger only when ready, illegal binding transitions are refused.
+only in test mode, PLC trigger only when ready, illegal binding transitions are refused.
 """
 from __future__ import annotations
 
@@ -644,7 +644,7 @@ class FakeStation:
         self._results: list[InspectionResult] = []
         self._pending: dict[int, dict[str, Any]] = {}
         self._challenge_info: dict[int, tuple[str, list[dict[str, Any]]]] = {}
-        self._mode, self._next_id, self._seq = "run", 10001, 4511
+        self._mode, self._next_id, self._seq = "production", 10001, 4511
         self._counters = {"total": 1834, "ok": 1801, "ng": 29, "not_evaluated": 2, "timeout": 1, "aborted": 1,
                           "test": 0, "challenge": 0, "missed_triggers": 0}
         self._since = _iso(t0 - dt.timedelta(hours=5, minutes=12))
@@ -719,7 +719,7 @@ class FakeStation:
             b = self.fleet.binding(STATION, c.role)
             if b is None or b.state != BindingState.VERIFIED:
                 bad.append(f"{c.role} is {b.state.value if b else 'not bound'}")
-        sim = self._mode == "simulation"
+        sim = self._mode == "test"
         plc_ok = self.plc is not None and self.plc.heartbeat_ok()
         enabled = self.plc is not None and self.plc.trigger_enable
         required, why = self.challenges.required() if self.challenges else (False, "")
@@ -728,7 +728,7 @@ class FakeStation:
             ("program", "Approved program active", prog is not None, "No program is active.", "Open Programs and activate an approved program."),
             ("cameras", "Required cameras bound and VERIFIED", not bad, "Camera not verified: " + "; ".join(bad),
              "Cameras page: finish calibration and challenge, then verify the binding."),
-            ("mode", "Station in Run mode", self._mode == "run", f"Station is in {self._mode} mode (offline to the PLC).",
+            ("mode", "Station in Production mode", self._mode == "production", "Station is in Test mode: results are TEST results.",
              "A technician switches to Run on the Run screen."),
             ("plc", "PLC connected, heartbeat alive", plc_ok or sim, "PLC heartbeat lost (fault 1001).",
              "Check the PLC mode and cables, then Fault Reset (PLC / IO page)."),
@@ -755,7 +755,7 @@ class FakeStation:
             pick = (lambda q: times[max(0, math.ceil(q * len(times)) - 1)]) if times else (lambda q: None)
             sig = prog.plc_signature() if prog else None
             return {"station_id": STATION, "state": "FAULT" if self._faults else ("READY" if not reasons else "NOT_READY"),
-                    "mode": self._mode, "ready": not reasons, "online": self._mode == "run" and self.plc is not None and self.plc.heartbeat_ok(),
+                    "mode": self._mode, "ready": not reasons, "online": self._mode == "production" and self.plc is not None and self.plc.heartbeat_ok(),
                     "active_program": {"number": prog.number, "revision": prog.revision, "name": prog.name, "signature": sig,
                                        "signature_hex": format_signature(sig)} if prog else None,
                     "not_ready": reasons, "conditions": conds, "counters": {**self._counters, "since": self._since},
@@ -765,8 +765,9 @@ class FakeStation:
                     "last_result_id": self._results[-1].inspection_id if self._results else None}
 
     def set_mode(self, mode: str, user: str) -> dict[str, Any]:
-        if mode not in ("run", "setup", "simulation"):
-            raise ServiceError("bad_mode", f"Unknown mode '{mode}'.", "Use run, setup or simulation.")
+        mode = {"run": "production", "setup": "test", "simulation": "test"}.get(mode, mode)
+        if mode not in ("production", "test"):
+            raise ServiceError("bad_mode", f"Unknown mode '{mode}'.", "Use production or test.")
         with self._lock:
             old, self._mode = self._mode, mode
         self.audit.log("station.mode", user, {"from": old, "to": mode})
@@ -779,8 +780,8 @@ class FakeStation:
             prog = self.programs.active()
             if prog is None:
                 raise ServiceError("no_program", "No program is active.", "Open Programs and activate an approved program.")
-            if source == "software" and self._mode == "run":
-                raise ServiceError("trigger_mode", "Software trigger is refused in Run mode.", "Switch to Setup or Simulation.")
+            if source == "software" and self._mode == "production":
+                raise ServiceError("trigger_mode", "Software trigger is refused in Production mode.", "Switch to Test mode.")
             if source == "plc":
                 blocking = [c for c in self._conditions(prog) if not c["ok"]]
                 if blocking:
@@ -1065,7 +1066,7 @@ class FakePlc:
                        ("ResultToggle", 7, self.toggle), ("ResultOK", 8, self.result_valid and self.result_ok),
                        ("ResultNG", 9, self.result_valid and self.result_ng), ("MissedTrigger", 11, False), ("Fault", 19, fault is not None),
                        ("TestModeActive", 21, self.test_mode), ("ChallengeModeActive", 22, self.challenge_mode),
-                       ("ChallengeRequired", 23, required), ("ChallengePassed", 24, not required), ("ConfigLocked", 26, st["mode"] == "run"),
+                       ("ChallengeRequired", 23, required), ("ChallengePassed", 24, not required), ("ConfigLocked", 26, st["mode"] == "production"),
                        ("PLCHeartbeatOK", 27, ok), ("StorageOK", 29, True), ("ResultIsTest", 30, bool(last and (last.is_test or last.challenge_part)))]
             words_in = [("NotReadyReasons", 1, mask, [c["reason"] for c in st["conditions"] if not c["ok"]]),
                         ("VisionStatePackML", 3, 11 if fault else (6 if st["ready"] else 4), None), ("HeartbeatEcho", 4, hb, None),
@@ -1193,7 +1194,7 @@ def build_fake_context(data_dir: Path | None = None) -> AppContext:
     folder = Path(data_dir) if data_dir is not None else Path(tempfile.mkdtemp(prefix="clcv-fake-"))
     audit = FakeAudit()
     seed_events = [("program.approve", "q.patel", {"number": 117, "revision": 12}), ("program.activate", "e.jones", {"number": 117, "revision": 12}),
-                   ("camera.state", "t.nguyen", {"role": "main", "to": "VERIFIED"}), ("station.mode", "t.nguyen", {"from": "setup", "to": "run"}),
+                   ("camera.state", "t.nguyen", {"role": "main", "to": "VERIFIED"}), ("station.mode", "t.nguyen", {"from": "test", "to": "production"}),
                    ("user.switch", "j.smith", {"role": "operator"})]
     for i, (event, user, details) in enumerate(seed_events):
         audit.append(t0 - dt.timedelta(days=3, hours=-i), event, user, details)

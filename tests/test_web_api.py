@@ -95,7 +95,7 @@ def test_mode_trigger_and_counters(client: TestClient) -> None:
     as_user(client, "t.nguyen", "technician")
     refused(client.post("/api/station/trigger", json={}), "trigger_mode")                       # run mode
     st = client.post("/api/station/mode", json={"mode": "setup"}).json()
-    assert st["mode"] == "setup" and st["state"] == "NOT_READY" and any(r["code"] == "mode" for r in st["not_ready"])
+    assert st["mode"] == "test" and st["state"] == "NOT_READY" and any(r["code"] == "mode" for r in st["not_ready"])
     res = client.post("/api/station/trigger", json={}).json()
     assert res["is_test"] is True and res["source"] == "software" and res["tools"]
     st = client.post("/api/station/reset-counters").json()

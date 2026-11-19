@@ -4,7 +4,7 @@ Identity: on Windows the camera is found through the DirectShow device enumerato
 friendly name ("HD USB Camera"), USB vendor/product id and the device path. The serial is "UVC-" + 10 hex digits of
 the SHA-1 of the device path, so it stays the same when indices move and changes when the camera moves to another
 USB port. It is still WEAK (many webcams have no serial number), so a UVC camera can never pass production:
-identity WEAK, production_allowed False, frames NON_PRODUCTION (lane 14 section 2.8). Setup / trial mode accepts them.
+identity WEAK, production_allowed False, frames NON_PRODUCTION (lane 14 section 2.8). Test mode accepts them.
 
 Streaming: an opened camera runs a reader thread that keeps the newest frame. grab() returns the second frame that
 arrives after the call, so the image was exposed after the trigger, never a stale buffer; the live view reads the
@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 import math
 import os
 import threading
@@ -69,6 +70,9 @@ _AUTO_FOR = {"ExposureTime": "ExposureAuto", "WhiteBalanceTemperature": "Balance
 _AUTO = frozenset(_AUTO_FOR.values())
 _FOURCC_ALIASES = {"YUV422_8": "YUY2", "YUYV": "YUY2"}
 DISCOVERY_BUDGET_S = 3.0
+
+
+log = logging.getLogger(__name__)
 
 
 def uvc_enabled() -> bool:
@@ -222,15 +226,28 @@ class UVCStreamHandle:
     """An opened USB camera with a reader thread (newest frame always available, fresh frames on grab)."""
 
     FRESH_FRAMES = 2            # grab() returns the 2nd frame that arrives after the call: exposed after the trigger
+    START_GRACE_S = 2.0         # a (re)opened DirectShow stream may take ~1.5 s to deliver its first frame
+    RECONNECT_AFTER_S = 3.0     # no frame for this long: release the camera and reopen it by its device path
+    FIRST_BACKOFF_S = 1.0
+    MAX_BACKOFF_S = 10.0
 
     def __init__(self, identity: CameraIdentity, capture: Any, index: int, path: str, name: str,
-                 modes: list[dict[str, Any]] | None = None) -> None:
+                 modes: list[dict[str, Any]] | None = None, *, factory: Callable[[int], Any] | None = None,
+                 open_format: dict[str, Any] | None = None) -> None:
         self.identity = identity
         self._cap = capture
         self._index = index
         self._path = path
         self._name = name
         self._modes = list(modes or [])
+        self._factory = factory                      # None: no self-healing (tests, legacy callers)
+        self._format_features: dict[str, Any] = dict(open_format or {})
+        self._ctl_features: dict[str, Any] = {}      # last manual settings, restored after a reconnect
+        self._reconnects = 0
+        self._attempts = 0
+        self._next_try = 0.0
+        self._backoff = self.FIRST_BACKOFF_S
+        self._last_ok = time.monotonic()
         self._lock = threading.Lock()          # capture configuration
         self._cond = threading.Condition()
         self._img: Any = None
@@ -250,6 +267,7 @@ class UVCStreamHandle:
 
     # ------------------------------------------------------------------ reader
     def _start_reader(self) -> None:
+        self._last_ok = time.monotonic() + self.START_GRACE_S
         self._run = True
         self._thread = threading.Thread(target=self._reader, name=f"clcv-uvc-{self._index}", daemon=True)
         self._thread.start()
@@ -258,7 +276,7 @@ class UVCStreamHandle:
         self._run = False
         t = self._thread
         if t is not None and t is not threading.current_thread():
-            t.join(timeout=3.0)
+            t.join(timeout=10.0)          # a reconnect in progress may take a few seconds
         self._thread = None
 
     def _reader(self) -> None:
@@ -273,12 +291,73 @@ class UVCStreamHandle:
                     self._img, self._img_ns, self._seq = image, time.time_ns(), self._seq + 1
                     self._fails = 0
                     self._error = ""
+                    self._last_ok = time.monotonic()
                     self._cond.notify_all()
             else:
                 self._fails += 1
-                if self._fails >= 20 and not self._error:
+                quiet = time.monotonic() - self._last_ok
+                if quiet >= 1.0 and not self._error:
                     self._error = "the camera stopped delivering frames (unplugged, or taken by another program?)"
-                time.sleep(0.05)
+                if (quiet >= self.RECONNECT_AFTER_S and self._factory is not None
+                        and time.monotonic() >= self._next_try):
+                    self._reconnect()
+                else:
+                    time.sleep(0.05)
+
+    def _reconnect(self) -> None:
+        """Self-healing: release the camera and reopen it by its device path (unplug / replug, USB hub reset, another
+        program let go). The video mode and the last manual settings are restored; back-off doubles to MAX_BACKOFF_S."""
+        self._attempts += 1
+        try:
+            self._cap.release()
+        except Exception:  # noqa: BLE001
+            pass
+        why = "the camera is not connected (unplugged?)"
+        cap = None
+        try:
+            index = dshow.device_index(self._path)
+        except Exception as exc:  # noqa: BLE001
+            index, why = None, f"device lookup failed: {type(exc).__name__}: {exc}"
+        if index is not None and self._run:
+            try:
+                cap = self._factory(index)
+                if not cap.isOpened():
+                    cap.release()
+                    cap, why = None, "the camera is connected but another program is using it"
+            except Exception as exc:  # noqa: BLE001
+                cap, why = None, f"open failed: {type(exc).__name__}: {exc}"
+        if cap is None:
+            self._error = f"reconnecting (attempt {self._attempts}): {why}"
+            self._next_try = time.monotonic() + self._backoff
+            self._backoff = min(self._backoff * 2.0, self.MAX_BACKOFF_S)
+            return
+        if self._format_features:
+            try:
+                apply_uvc_profile(cap, self._format_features)
+            except Exception as exc:  # noqa: BLE001 - frames in the default mode are better than none
+                log.warning("USB camera %s: video mode not restored after reconnect: %s", self._name, exc)
+        self._cap, self._index = cap, index
+        self._backoff, self._next_try = self.FIRST_BACKOFF_S, 0.0
+        self._last_ok = time.monotonic() + self.START_GRACE_S
+        self._reconnects += 1
+        self._error = ""
+        if self._ctl_features:
+            try:
+                dshow.set_controls(self._path, dict(self._ctl_features))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("USB camera %s: settings not restored after reconnect: %s", self._name, exc)
+        log.warning("USB camera %s (%s) reconnected at index %s after %d attempt(s)", self._name,
+                    self.identity.serial, index, self._attempts)
+        self._attempts = 0
+
+    def _remember_controls(self, ctl: dict[str, Any]) -> None:
+        autos = {v: k for k, v in dshow.AUTO_FEATURE.items()}     # auto switch -> the value it controls
+        for k, v in ctl.items():
+            self._ctl_features[k] = v
+            if k in dshow.AUTO_FEATURE:                             # a manual value switches its control to manual
+                self._ctl_features[dshow.AUTO_FEATURE[k]] = "Off"
+            elif k in autos and str(v) == "Continuous":
+                self._ctl_features.pop(autos[k], None)
 
     def _frame(self, image: Any, seq: int, t_ns: int) -> Frame:
         settings_hash = self._applied.settings_sha256 if self._applied else None
@@ -335,7 +414,7 @@ class UVCStreamHandle:
             frames = self._seq
         return {"device": self._name, "path": self._path, "modes": self._modes, "format": self.current_format(),
                 "controls": ctl, "error": err or self._error, "frames": frames,
-                "last_frame_age_ms": round(age, 1) if age is not None else None}
+                "last_frame_age_ms": round(age, 1) if age is not None else None, "reconnects": self._reconnects}
 
     def apply_profile(self, profile: CameraProfile) -> AppliedSettings:
         requested = dict(profile.features)
@@ -354,7 +433,9 @@ class UVCStreamHandle:
                     self._start_reader()
                 read_back.update(applied.read_back)
                 mismatches.update(applied.mismatches)
+                self._format_features.update(fmt)
             if ctl:
+                self._remember_controls(ctl)
                 try:
                     controls = dshow.set_controls(self._path, ctl)
                 except Exception as exc:  # noqa: BLE001 - report every requested control as not applied
@@ -427,7 +508,7 @@ class UVCDriver:
         how = ("DirectShow device enumerator: names, device paths, modes and control ranges"
                if self._dshow else "OpenCV DirectShow index probing")
         notes = (f"{how}. Identity = hash of the device path (USB port): WEAK, development and trials only; frames "
-                 "are NON_PRODUCTION (accepted in Setup / trial and Simulation mode, refused in Run mode).")
+                 "are NON_PRODUCTION (accepted in Test mode, refused in Production mode).")
         if not uvc_enabled():
             notes += " Discovery disabled by CLCV_UVC=0."
         return DriverInfo(driver_id=self.driver_id, label="USB cameras (UVC)", installed=True,
@@ -536,7 +617,15 @@ class UVCDriver:
                 capture.set(cv2.CAP_PROP_FOURCC, float(cv2.VideoWriter_fourcc(*best["pixel_format"])))
         ident = CameraIdentity(serial=serial, vendor=dev["vendor"], model=dev["name"], driver_id="uvc",
                                interface=dev["path"], strength=IdentityStrength.WEAK, production_allowed=False)
-        return UVCStreamHandle(ident, capture, index, dev["path"], dev["name"], modes)
+        open_format: dict[str, Any] = {}
+        if best:
+            if best.get("fps"):
+                open_format["AcquisitionFrameRate"] = best["fps"]
+            open_format.update(Width=best["width"], Height=best["height"])
+            if best["pixel_format"] in ("MJPG", "YUY2", "NV12"):
+                open_format["PixelFormat"] = best["pixel_format"]
+        return UVCStreamHandle(ident, capture, index, dev["path"], dev["name"], modes, factory=self._factory,
+                               open_format=open_format)
 
     def _probe_index(self, index: int) -> CameraInfo | None:
         capture = None

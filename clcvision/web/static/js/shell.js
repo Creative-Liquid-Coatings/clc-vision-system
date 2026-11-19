@@ -13,7 +13,7 @@ function setBadge(node, text, cls) {
 export function renderTopbar(st) {
   if (!st) return;
   const mode = String(st.mode || "unknown").toUpperCase();
-  setBadge($("tb-mode"), mode, mode === "RUN" ? "s-info" : "s-warn");
+  setBadge($("tb-mode"), mode, mode === "PRODUCTION" ? "s-info" : "s-warn");
   const state = String(st.state || "UNKNOWN").toUpperCase();
   setBadge($("tb-state"), state.replaceAll("_", " "), statusClass(state));
   const reasons = (st.not_ready || []).map((r) => r.text).join("; ");

@@ -59,7 +59,7 @@ class ProgramService(Protocol):
 
 class StationService(Protocol):
     def status(self) -> dict[str, Any]: ...   # state, mode, active program, ready flags, not-ready reasons, counters
-    def set_mode(self, mode: str, user: str) -> dict[str, Any]: ...   # "run" | "setup" | "simulation"
+    def set_mode(self, mode: str, user: str) -> dict[str, Any]: ...   # "production" | "test"
     def trigger(self, *, source: str = "software", part_seq: int | None = None, test: bool = False,
                 challenge_part: str | None = None) -> InspectionResult: ...
     def run_on_images(self, program_number: int, images: dict[str, str], *, revision: int | None = None,

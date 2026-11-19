@@ -6,10 +6,10 @@ Implements clcvision.runtime.services.FleetService (lane 14 sections 4.3-4.6, la
 * Binding states: PENDING -> CALIBRATED -> CHALLENGED -> VERIFIED, any -> FAULT, any -> PENDING. Only VERIFIED may
   pass production (StationService checks it). A replacement camera always starts at PENDING, and a firmware
   change seen during discovery sends its binding back to PENDING.
-* WEAK identities (UVC webcams) may be bound for development but never VERIFIED unless settings has
-  allow_weak_production = True. The virtual drivers (synthetic, replay) may reach VERIFIED so the demo and
-  simulation mode work, but cameras() reports production_allowed False for every weak or virtual camera and their
-  frames are NON_PRODUCTION, so the station can refuse them in run mode.
+* WEAK identities (USB and network cameras) may be bound for test mode but never VERIFIED unless settings has
+  allow_weak_production = True. The development drivers (synthetic, replay; CLCV_DEV_CAMERAS=1 only) may reach
+  VERIFIED so automated tests work, but cameras() reports production_allowed False for every weak or virtual camera
+  and their frames are NON_PRODUCTION, so the station refuses them in production mode.
 * A missing bound camera is never substituted: open() raises ServiceError("camera-missing") naming the camera that
   is connected instead, grab() returns a fail-closed frame, and accept_replacement() is the only way to move a
   role to another serial.
@@ -304,6 +304,27 @@ class FleetServiceImpl:
                                "Check trigger mode (free-run or software trigger), cable and lighting.")
         return frame
 
+    # ------------------------------------------------------------------ remove a camera from the list
+    def forget(self, serial: str, user: str) -> bool:
+        """Remove an unbound camera from the list (an old, replaced or test camera). A camera that is still connected
+        reappears at the next discovery. Bound cameras are refused: replace or unbind them first."""
+        with self._lock:
+            if serial not in self._state.cameras:
+                return False
+            bound = sorted(b.key for b in self._state.bindings.values() if b.serial == serial)
+            if bound:
+                raise ServiceError("camera-bound", f"Camera {serial} is bound to {', '.join(bound)}.",
+                                   "Bind another camera to that role (Replace camera) or unbind it first.")
+        self._release_if_unbound(serial)
+        with self._lock:
+            self._state.cameras.pop(serial, None)
+            present = getattr(self, "_present", None)
+            if isinstance(present, set):
+                present.discard(serial)
+            self._save()
+        self._audit("fleet.forget", user, {"serial": serial}, required=False)
+        return True
+
     # ------------------------------------------------------------------ live view and manual settings
     PREVIEW_WAIT_MS = 3000
 
@@ -385,6 +406,7 @@ class FleetServiceImpl:
         ok = bool(driver is not None and hasattr(driver, "remove") and driver.remove(serial))
         if ok:
             self._audit("fleet.netcam_removed", user, {"serial": serial}, required=False)
+            self.forget(serial, user)
         return ok
 
     def apply_profile(self, station: str, role: str, profile: CameraProfile) -> AppliedSettings:
@@ -479,15 +501,19 @@ class FleetServiceImpl:
     # ------------------------------------------------------------------ internals
 
     def _seed(self) -> None:
-        """First start: bind the simulation camera so the demo station works out of the box."""
+        """First start of a development instance (CLCV_DEV_CAMERAS=1): bind the synthetic test camera.
+
+        A real station starts with no binding: a technician binds a real camera on the Cameras page."""
         driver = self._registry.driver("synthetic")
-        identity = driver.identity if isinstance(driver, SyntheticDriver) else SyntheticDriver().identity
+        if not isinstance(driver, SyntheticDriver):
+            return
+        identity = driver.identity
         now = utc_now()
         with self._lock:
             self._state.cameras.setdefault(identity.serial, CameraRecord(identity, first_seen=now, last_seen=now,
                                                                          status="weak-identity"))
             station = _check_name("station", getattr(self._settings, "station_id", "station-1"))
-            seeded = Binding(station, "main", SIM_SERIAL, BindingState.VERIFIED, now, "simulation camera (demo)")
+            seeded = Binding(station, "main", SIM_SERIAL, BindingState.VERIFIED, now, "synthetic test camera (development)")
             self._audit("fleet.seed", "system", {"key": seeded.key, "serial": SIM_SERIAL}, required=False)
             self._commit(seeded, event="seed", user="system")
 
@@ -575,7 +601,7 @@ class FleetServiceImpl:
         if record is None:
             faults.append(f"camera {b.serial} has never been discovered")
         elif not self._production_allowed(record.identity):
-            warnings.append("development/simulation camera: never passes production")
+            warnings.append("development camera (USB, network or test images): never passes production")
         if record is not None and record.last_profile and not record.last_profile.get("ok", True):
             faults.append("camera settings differ from the program profile: "
                           + ", ".join(sorted(record.last_profile.get("mismatches", {}))))

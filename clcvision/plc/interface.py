@@ -101,6 +101,8 @@ class InterfaceEngine:
         self._hb_changed = self._mono()
         self._hb_seen = False
         self._hb_ok = False
+        self._last_write: float | None = None   # monotonic time of the owner's last accepted write
+        self._writes = 0
         self._vhb, self._vhb_t = 0, self._mono()
         self._queue: deque[InspectionResult] = deque()
         self._presented: InspectionResult | None = None
@@ -167,6 +169,7 @@ class InterfaceEngine:
             if len(values) != m.OUT_DINTS:
                 raise ValueError(f"output assembly needs {m.OUT_DINTS} DINTs, got {len(values)}")
             self._out = [m.to_int32(v) for v in values]
+            self._last_write, self._writes = self._mono(), self._writes + 1
 
     def output_image(self) -> list[int]:
         with self._lock:
@@ -270,7 +273,7 @@ class InterfaceEngine:
             if now - self._vhb_t >= 0.1:
                 self._vhb, self._vhb_t = self._vhb + 1, now
             st = self._station_status(now)
-            mode = st.get("mode", "setup")
+            mode = st.get("mode", "test")
             version_ok = out[31] == m.INTERFACE_VERSION
             if not version_ok and self._owner is not None:
                 self._raise(1003)
@@ -294,8 +297,8 @@ class InterfaceEngine:
                 self._cmd = "ready"
             # 3) readiness
             mask = int(st.get("not_ready_mask", 0))
-            if mode == "simulation" and self._owner == "virtual":
-                mask &= ~(1 << m.NR_OFFLINE)              # the virtual PLC may drive a simulation
+            if mode == "test" and self._owner is not None:
+                mask &= ~(1 << m.NR_OFFLINE)              # any PLC owner may drive test mode: results are TEST
             if level("ChallengeMode") or level("TestMode"):
                 mask &= ~(1 << m.NR_CHALLENGE)            # challenge/test runs are how the requirement is met
             if not level("TriggerEnable"):
@@ -586,11 +589,13 @@ class InterfaceEngine:
 
     def _build_input(self, out: list[int], st: dict[str, Any], mask: int, ready: bool, version_ok: bool,
                      level: Callable[[str], bool]) -> list[int]:
-        mode = st.get("mode", "setup")
+        mode = st.get("mode", "test")
         initialized = st.get("state") != "INITIALIZING"
         station_faults = list(st.get("faults") or [])
         faulted = bool(self._faults or station_faults)
-        mode_online = mode == "run" or (mode == "simulation" and self._owner == "virtual")
+        # Test-mode results are always TEST (code 6, ResultOK = 0, ResultIsTest = 1), so letting any owner (test
+        # panel or a Modbus master) drive test mode can never pass a part; it is how a real PLC is commissioned.
+        mode_online = mode == "production" or (mode == "test" and self._owner is not None)
         online = initialized and mode_online and not level("SetOffline") and self._load != "loading" \
             and not faulted and self._hb_ok
         if online:
@@ -638,7 +643,7 @@ class InterfaceEngine:
             "TestModeActive": level("TestMode"), "ChallengeModeActive": level("ChallengeMode"),
             "ChallengeRequired": bool(ch.get("required")),
             "ChallengePassed": bool(ch) and not ch.get("required") and bool(ch.get("last_pass")),
-            "ConfigLocked": mode == "run", "PLCHeartbeatOK": self._hb_ok, "StorageOK": storage_ok,
+            "ConfigLocked": mode == "production", "PLCHeartbeatOK": self._hb_ok, "StorageOK": storage_ok,
             "ResultIsTest": presented and bool(self._block.get("_is_test")),
             "NotReadyReasons": mask, "OfflineReason": offline_reason, "VisionStatePackML": packml,
             "HeartbeatEcho": out[1], "VisionHeartbeat": self._vhb,
@@ -677,4 +682,7 @@ class InterfaceEngine:
                 "faults": [m.fault(c).to_dict() for c in self._faults],
                 "warning": m.fault(self._warning).to_dict() if self._warning else None,
                 "missed_triggers": self._missed, "buffer_overruns": self._overruns,
+                "last_write_age_ms": round((now - self._last_write) * 1000.0, 1)
+                if self._owner and self._last_write is not None else None,
+                "writes": self._writes,
             }

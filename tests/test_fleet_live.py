@@ -105,6 +105,19 @@ def test_bound_camera_shares_its_handle_and_is_not_released(tmp_path):
     assert fleet.release(SERIAL) is False and not driver.handles[0].closed
 
 
+def test_forget_removes_unbound_cameras_and_refuses_bound_ones(tmp_path):
+    fleet, driver, audit = make(tmp_path)
+    fleet.preview(SERIAL)
+    assert fleet.forget(SERIAL, "tech") is True
+    assert SERIAL not in fleet._state.cameras and driver.handles[0].closed
+    assert any(e[0] == "fleet.forget" and e[1] == "tech" for e in audit.events)
+    assert fleet.forget(SERIAL, "tech") is False
+    fleet.discover()                                                  # still connected: it comes back
+    fleet.bind("station-1", "top", SERIAL, "tech")
+    with pytest.raises(ServiceError):
+        fleet.forget(SERIAL, "tech")
+
+
 def test_unknown_camera_is_a_service_error(tmp_path):
     fleet, driver, audit = make(tmp_path)
     with pytest.raises(ServiceError):

@@ -64,7 +64,7 @@ def test_default_registry_builds_all_drivers(monkeypatch, tmp_path):
     monkeypatch.setenv("GENICAM_GENTL64_PATH", str(tmp_path))
     reg = DriverRegistry(Settings(data_dir=tmp_path))
     infos = {i.driver_id: i for i in reg.infos()}
-    assert set(infos) == {"replay", "synthetic", "uvc", "netcam", "pylon", "gentl"}
+    assert set(infos) == {"replay", "synthetic", "uvc", "netcam", "pylon", "gentl"}     # tests: CLCV_DEV_CAMERAS=1
     assert infos["synthetic"].ready and not infos["uvc"].ready and not infos["gentl"].ready
     start = time.monotonic()
     cams = reg.discover_all()
@@ -123,3 +123,12 @@ def test_open_dispatches_by_driver_id(tmp_path):
         reg.open(CameraIdentity(serial="40123456", vendor="Basler", model="a2A", driver_id="pylon"))
     with pytest.raises(CameraUnavailableError):
         reg.open(CameraIdentity(serial="x", vendor="v", model="m", driver_id="nope"))
+
+
+def test_a_real_station_has_no_synthetic_or_image_folder_camera(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLCV_DEV_CAMERAS", raising=False)
+    assert not registry_module.dev_cameras_enabled()
+    infos = {i.driver_id for i in DriverRegistry(Settings(data_dir=tmp_path)).infos()}
+    assert infos == {"uvc", "netcam", "pylon", "gentl"}
+    monkeypatch.setenv("CLCV_DEV_CAMERAS", "1")
+    assert {"synthetic", "replay"} <= {i.driver_id for i in DriverRegistry(Settings(data_dir=tmp_path)).infos()}

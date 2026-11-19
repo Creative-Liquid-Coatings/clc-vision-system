@@ -4,10 +4,12 @@ Lane 08 sections 2.2.1 and 4.4, lane 10 sections 2.6 and 4.1, QA lane 13 section
 * Every accepted trigger stores exactly one InspectionResult, whatever happens (camera error, engine exception,
   evidence failure). Station-level failures are reported as NOT_EVALUATED with a pseudo tool "_station" whose
   message/action carry the reason, so the operator always sees *why*.
-* Modes: "run" (production), "setup" (setup and trials on real cameras, including USB and network cameras;
-  results are test results) and "simulation" (simulated and replay cameras; results are test results with source
-  "simulation"). Only run-mode, non-test, non-challenge results count as production and can pass a part.
-* In run mode a production trigger while not ready yields NOT_EVALUATED with the not-ready reasons; it never
+* Modes: "production" (the PLC triggers; only approved programs on verified industrial cameras pass parts) and
+  "test" (setting up and trying parts on the real cameras, USB and network cameras included; the PLC and the
+  software trigger both work and every result is a TEST result). Only production-mode, non-test, non-challenge
+  results count as production and can pass a part. Older names are accepted as input: run -> production,
+  setup / simulation -> test.
+* In production mode a production trigger while not ready yields NOT_EVALUATED with the not-ready reasons; it never
   grabs, never runs tools and never passes.
 * Not-ready reasons are computed live and carry the lane 10 fault code and NotReadyReasons bit, so the web
   diagnostics page and the PLC interface explain the same thing with the same numbers.
@@ -45,8 +47,15 @@ log = logging.getLogger(__name__)
 
 STATION_TOOL_ID = "_station"
 KV_TRIAL = "station.trial_program"   # setup / trial: {number, revision, user, ts, state}
-MODES = ("run", "setup", "simulation")
-DEFAULT_MODE = "setup"          # a fresh install is offline until someone deliberately selects run
+MODES = ("production", "test")
+MODE_ALIASES = {"run": "production", "setup": "test", "simulation": "test", "trial": "test"}
+DEFAULT_MODE = "test"           # a fresh install stays out of production until someone deliberately selects it
+
+
+def normalise_mode(mode: Any) -> str:
+    """Canonical mode name, "production" or "test"; older names (run / setup / simulation) are accepted."""
+    m = str(mode or "").strip().lower()
+    return MODE_ALIASES.get(m, m)
 CYCLE_WINDOW = 200
 PRODUCTION, CHALLENGE, ENGINEERING = "production", "challenge", "engineering"
 # ServiceError codes raised by load_program -> lane 10 fault codes (used by the PLC interface)
@@ -154,8 +163,13 @@ class StationServiceImpl:
         self._cycle: deque[float] = deque(store.recent_cycle_times(CYCLE_WINDOW), maxlen=CYCLE_WINDOW)
         last = store.query_results(1)
         self._last: dict[str, Any] | None = self._summary(last[0]) if last else None
-        mode = store.kv_get(KV_MODE, DEFAULT_MODE)
+        stored = store.kv_get(KV_MODE, DEFAULT_MODE)
+        mode = normalise_mode(stored)
         self._mode = mode if mode in MODES else DEFAULT_MODE
+        if stored != self._mode:            # older installs stored run / setup / simulation
+            with store.transaction():
+                store.kv_set(KV_MODE, self._mode)
+            log.info("station mode %r migrated to %r", stored, self._mode)
         if challenges is not None:
             self.attach_challenges(challenges)
         self._initialized = True
@@ -260,20 +274,20 @@ class StationServiceImpl:
                 "max_cycle_ms": p.max_cycle_ms, "roles": [c.role for c in p.cameras], "tools": len(p.tools)}
 
     def trial(self) -> dict[str, Any] | None:
-        """The revision on trial (setup mode only), or None."""
+        """The revision on trial (test mode only), or None."""
         entry = self._store.kv_get(KV_TRIAL)
-        return dict(entry) if entry and self._mode == "setup" else None
+        return dict(entry) if entry and self._mode == "test" else None
 
     def set_trial(self, number: int, revision: int, user: str) -> dict[str, Any]:
-        """Setup / trial: run one specific revision (draft or verified, not approved yet) on the real cameras.
+        """Test mode: run one specific revision (draft or verified, not approved yet) on the real cameras.
 
         This is how a new part is tried before Quality approves it: results are test results (never a released part),
-        the PLC can load the program number in setup mode, and switching to run mode or loading another program ends
+        the PLC can load the program number in test mode, and switching to production mode or loading another program ends
         the trial. Production still needs the approved, active revision.
         """
-        if self._mode != "setup":
-            raise ServiceError("trial-needs-setup", "A trial runs in Setup / trial mode only.",
-                               "Switch the station to Setup / trial on the Run page first.")
+        if self._mode != "test":
+            raise ServiceError("trial-needs-test-mode", "A trial runs in Test mode only.",
+                               "Switch the station to Test mode on the Run page first.")
         prog = self._programs.get(int(number), int(revision))
         if not any(t.enabled and t.gating for t in prog.tools):
             raise ServiceError("program-incomplete", f"Program {number} rev {revision} has no enabled gating checks.",
@@ -338,14 +352,14 @@ class StationServiceImpl:
         if not self._initialized:
             out.append(reason(0, NR_STARTING, "Station is starting", "Wait for start-up to finish"))
         mode = self._mode
-        if purpose == PRODUCTION and mode != "run":
-            out.append(reason(0, NR_OFFLINE, f"Station is in {mode} mode: results are not production results",
-                              "Switch to Run mode when setup is finished"))
+        if purpose == PRODUCTION and mode != "production":
+            out.append(reason(0, NR_OFFLINE, "Station is in Test mode: results are TEST results and never release a "
+                              "part", "Switch to Production mode when the part is set up, approved and verified"))
         out.extend(prog_reasons)
         out.extend(reason(int(f["code"]), NR_FAULT, str(f["text"]), str(f.get("action", ""))) for f in self.faults())
         if program is not None:
             out.extend(self._camera_reasons(program, purpose, mode))
-        if purpose == PRODUCTION and mode == "run" and self._challenges is not None:
+        if purpose == PRODUCTION and mode == "production" and self._challenges is not None:
             due = self._challenge_due()
             if due.get("required"):
                 why = "; ".join(str(w.get("text", w)) if isinstance(w, dict) else str(w) for w in due.get("why", []))
@@ -384,7 +398,7 @@ class StationServiceImpl:
                 out.append(reason(6001, NR_CHALLENGE, f"Camera {b.serial} on role '{role}' is {state.value}: "
                                   "challenge parts must pass before production",
                                   "Run the challenge parts (Challenge page)", role))
-            if mode == "run":
+            if mode == "production":
                 if index is None:
                     index = self._camera_index()
                 seen = index.get(b.serial)
@@ -473,16 +487,16 @@ class StationServiceImpl:
 
     # ------------------------------------------------------------------ mode / program selection
     def set_mode(self, mode: str, user: str) -> dict[str, Any]:
-        mode = (mode or "").strip().lower()
+        mode = normalise_mode(mode)
         if mode not in MODES:
-            raise ServiceError("invalid-mode", f"Unknown station mode '{mode}'.", "Use run, setup or simulation.")
+            raise ServiceError("invalid-mode", f"Unknown station mode '{mode}'.", "Use production or test.")
         with self._lock:
             old, self._mode = self._mode, mode
         if old != mode:
             with self._store.transaction():
                 self._store.kv_set(KV_MODE, mode)
                 self._audit.log("station.mode", user, {"from": old, "to": mode})
-            if mode != "setup":
+            if mode != "test":
                 self.clear_trial(user, f"station switched to {mode} mode")
         self._emit_status()
         return self.status()
@@ -565,9 +579,9 @@ class StationServiceImpl:
     def _run_trigger(self, source: str, part_seq: int | None, test: bool, challenge_part: str | None,
                      variant: int, user: str) -> InspectionResult:
         mode = self._mode
-        purpose = CHALLENGE if challenge_part else (ENGINEERING if (test or mode != "run") else PRODUCTION)
-        run = self._new_run(part_seq=part_seq, variant=variant, is_test=bool(test) or mode != "run",
-                            challenge_part=challenge_part, source="simulation" if mode == "simulation" else source,
+        purpose = CHALLENGE if challenge_part else (ENGINEERING if (test or mode != "production") else PRODUCTION)
+        run = self._new_run(part_seq=part_seq, variant=variant, is_test=bool(test) or mode != "production",
+                            challenge_part=challenge_part, source=source,
                             triggered=True)
         program: Program | None = None
         try:
@@ -585,7 +599,7 @@ class StationServiceImpl:
             result = self._not_evaluated(run, program, [reason(
                 4002, NR_FAULT, f"Internal error: {type(exc).__name__}: {exc}",
                 "Part goes NG. If it repeats, call engineering (details in the station log)")])
-        counts = purpose == CHALLENGE and mode == "run" and run.live_ok and not run.is_test
+        counts = purpose == CHALLENGE and mode == "production" and run.live_ok and not run.is_test
         return self._finish(run, program, result, purpose, user, counts)
 
     def _grab_all(self, roles: list[str], timeout_ms: int) -> dict[str, Frame | BaseException]:
@@ -625,20 +639,20 @@ class StationServiceImpl:
         except (TypeError, ValueError):
             return reason(2004, NR_CAMERA, f"Unknown frame status {frame.status!r} from role '{role}'", role=role)
         if status == FrameStatus.OK:
-            if mode == "run" and purpose != ENGINEERING:
+            if mode == "production" and purpose != ENGINEERING:
                 b = self._fleet.binding(self._station_id, role)
                 if b is not None and frame.camera_serial and b.serial != frame.camera_serial:
                     return reason(2003, NR_CAMERA, f"Image came from camera {frame.camera_serial}, but role "
                                   f"'{role}' is bound to {b.serial}", role=role)
             return None
         if status == FrameStatus.NON_PRODUCTION:
-            # USB / network / replay cameras: fine for setup and trials (results are test results), never for
-            # production. Run mode refuses them here and in the readiness reasons.
-            if mode in ("simulation", "setup"):
+            # USB / network cameras and stored images: fine for setting up and testing (results are TEST results),
+            # never for production. Production mode refuses them here and in the readiness reasons.
+            if mode == "test":
                 return None
-            return reason(2003, NR_CAMERA, f"Role '{role}' delivered a non-production image (USB, network or replay "
-                          "camera); accepted in Setup / trial and Simulation mode only",
-                          "Bind an industrial camera for production, or switch to Setup / trial mode", role)
+            return reason(2003, NR_CAMERA, f"Role '{role}' delivered an image from a USB or network camera: accepted "
+                          "in Test mode only", "Production needs an industrial camera with a serial number (GigE "
+                          "Vision / USB3 Vision); or switch to Test mode", role)
         if status == FrameStatus.TIMEOUT:
             return reason(2004, NR_CAMERA, f"No image after trigger from role '{role}' (timeout)", role=role)
         if status == FrameStatus.CONFIG_MISMATCH:
@@ -676,7 +690,7 @@ class StationServiceImpl:
     def _ensure_profiles(self, program: Program, mode: str) -> list[Reason]:
         """Settings follow the program: write each camera role's stored settings (exposure, gain, ...) to its camera
         once per change of program revision or camera, before the grab. A camera that reads back different values
-        is a 2002 fault in run mode (retried on every trigger) and a logged warning in setup / simulation."""
+        is a 2002 fault in production mode (retried on every trigger) and a logged warning in test mode."""
         keys: dict[str, tuple[Any, ...]] = self.__dict__.setdefault("_profile_keys", {})
         problems: list[Reason] = []
         for cam in program.cameras:
@@ -700,13 +714,13 @@ class StationServiceImpl:
                                        f"written: {exc}", "Check the camera on the Cameras page, then retry.",
                                        cam.role))
                 continue
-            if applied.ok or mode != "run":
+            if applied.ok or mode != "production":
                 keys[cam.role] = key
             if not applied.ok:
                 bad = "; ".join(f"{k}: asked {v[0]}, camera reports {v[1]}" for k, v in sorted(applied.mismatches.items()))
                 log.warning("camera settings for P%s r%s role %s read back differently: %s", program.number,
                             program.revision, cam.role, bad)
-                if mode == "run":
+                if mode == "production":
                     problems.append(reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{cam.role}' "
                                            f"({bad})", "Open Cameras > Live view, check the settings, then retry.",
                                            cam.role))

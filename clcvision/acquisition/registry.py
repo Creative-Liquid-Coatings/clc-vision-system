@@ -6,6 +6,7 @@ thread with its own wall-clock limit, and an exception in one driver never hides
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -24,6 +25,13 @@ DISCOVERY_LIMIT_S: dict[str, float] = {"replay": 2.0, "synthetic": 2.0, "uvc": 3
 DEFAULT_LIMIT_S = 5.0
 
 PRIORITY: tuple[str, ...] = ("pylon", "gentl", "uvc", "netcam", "synthetic", "replay")
+DEV_DRIVERS = frozenset({"synthetic", "replay"})
+
+
+def dev_cameras_enabled() -> bool:
+    """Synthetic and image-folder cameras exist only on development instances and in automated tests
+    (environment CLCV_DEV_CAMERAS=1). A real station never lists them."""
+    return os.environ.get("CLCV_DEV_CAMERAS", "").strip().lower() in ("1", "true", "yes", "on")
 """When two drivers report the same serial (a Basler camera seen by pylon and by a GenTL producer), the
 earlier driver in this list owns it: the vendor SDK gives better diagnostics than the generic path."""
 
@@ -89,7 +97,7 @@ def _build_gentl(settings: Any) -> CameraDriver:
 
 _BUILDERS: tuple[tuple[str, str, Callable[[Any], CameraDriver]], ...] = (
     ("replay", "Replay folders", _build_replay),
-    ("synthetic", "Simulation camera", _build_synthetic),
+    ("synthetic", "Synthetic test camera (development only)", _build_synthetic),
     ("uvc", "USB cameras (UVC)", _build_uvc),
     ("netcam", "Network cameras (HTTP)", _build_netcam),
     ("pylon", "Basler pylon (GigE / USB3 Vision)", _build_pylon),
@@ -114,6 +122,8 @@ class DriverRegistry:
     def _build_default(settings: Any) -> list[CameraDriver]:
         drivers: list[CameraDriver] = []
         for driver_id, label, build in _BUILDERS:
+            if driver_id in DEV_DRIVERS and not dev_cameras_enabled():
+                continue            # synthetic / image-folder cameras: development and automated tests only
             try:
                 drivers.append(build(settings))
             except Exception as exc:  # noqa: BLE001 - any import/constructor failure means "not installed"

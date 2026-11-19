@@ -185,6 +185,9 @@ def _with_spec(program: Program, spec: ToolSpec) -> Program:
 
 
 def seed_demo(ctx: AppContext) -> dict[str, Any]:
+    from .acquisition.registry import dev_cameras_enabled
+    if not dev_cameras_enabled():       # a real station never gets demo content
+        return {"status": "skipped", "reason": "demo content needs CLCV_DEV_CAMERAS=1 (development instances only)"}
     if any(p.number == DEMO_NUMBER for p in ctx.programs.list()):
         return {"status": "present", "program": DEMO_NUMBER}
     lib, eng = ctx.library, ctx.engine

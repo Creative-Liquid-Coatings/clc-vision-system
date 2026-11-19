@@ -35,7 +35,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     settings = _settings(args)
     rt = build_runtime(settings)
     try:
-        if not args.no_seed:
+        from .acquisition.registry import dev_cameras_enabled
+        if not args.no_seed and dev_cameras_enabled():      # demo content on development instances only
             from .seed import seed_demo
             summary = seed_demo(rt.ctx)
             logging.getLogger("clcvision").info("demo seed: %s", summary.get("status"))

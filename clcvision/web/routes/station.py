@@ -13,11 +13,11 @@ from ._views import cycle_stats, jsonable, result_summary, result_view, station_
 
 router = APIRouter(prefix="/api", tags=["station"])
 
-TRIGGER_MODES = ("setup", "simulation")   # in run mode only the PLC triggers (lane 10 section 2.6.5)
+TRIGGER_MODES = ("test",)   # in production mode only the PLC triggers (lane 10 section 2.6.5)
 
 
 class ModeBody(BaseModel):
-    mode: Literal["run", "setup", "simulation"]
+    mode: Literal["production", "test", "run", "setup", "simulation"]   # older names accepted
 
 
 class TriggerBody(BaseModel):
@@ -44,13 +44,13 @@ def set_mode(body: ModeBody, request: Request) -> dict[str, Any]:
 
 @router.post("/station/trigger")
 def trigger(body: TriggerBody, request: Request) -> dict[str, Any]:
-    """Software trigger for setup and simulation; refused in run mode even if the service would accept it."""
+    """Software trigger for Test mode; refused in Production mode even if the service would accept it."""
     require_at_least(request, "technician")
     ctx = get_ctx(request)
     mode = station_view(ctx.station.status())["mode"]
     if mode not in TRIGGER_MODES:
-        raise ServiceError("trigger_mode", "The software trigger only works in setup or simulation mode.",
-                           "A technician switches the mode to Setup or Simulation; in Run mode the PLC triggers.")
+        raise ServiceError("trigger_mode", "The software trigger only works in Test mode.",
+                           "A technician switches the station to Test mode; in Production mode the PLC triggers.")
     result = ctx.station.trigger(source="software", test=body.test)
     return result_view(result, program_or_none(ctx, result.program_number, result.program_revision))
 

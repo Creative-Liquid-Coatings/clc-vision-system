@@ -128,15 +128,26 @@ def test_heartbeat_loss_faults_and_blocks_until_reset(bench):
 
 def test_missed_trigger_when_not_ready(bench):
     b = bench
-    b.rig.station.set_mode("setup", "eng")
+    b.plc.set_flag("SetOffline", True)                     # the PLC takes the station offline
     b.run_cycles(3)
     i = b.inp()
-    assert not i["Online"] and i["OfflineReason"] == 2 and not i["TriggerReady"]
+    assert not i["Online"] and i["OfflineReason"] == 3 and not i["TriggerReady"]
     b.plc.trigger(9)
     b.until(lambda: b.inp()["MissedTrigger"])
     b.run_cycles(3)
     assert b.plc.state()["pending_parts"] == []
     assert b.rig.station.results() == []                    # a refused trigger stores nothing
+
+
+def test_station_test_mode_is_online_for_the_plc_and_every_result_is_test(bench):
+    b = bench
+    b.rig.station.set_mode("test", "eng")
+    b.until(lambda: b.inp()["TriggerReady"])
+    i = b.inp()
+    assert i["Online"] and i["OfflineReason"] == 0 and not i["ConfigLocked"]
+    r = _trigger(b, 78)
+    assert (r["total_code"], r["ok"], r["is_test"], r["verdict"]) == (6, False, True, "REJECT")
+    assert b.rig.station.status()["counters"]["total"] == 0
 
 
 def test_test_mode_results_are_flagged_and_not_counted(bench):

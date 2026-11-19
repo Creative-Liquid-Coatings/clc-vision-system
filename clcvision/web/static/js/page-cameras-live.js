@@ -163,7 +163,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     el("div", { class: "stack" }, panel,
       el("div", { class: "stack-s" }, el("strong", {}, "Station role"),
         el("div", { class: "row gap-s wrap" }, roleIn, useBtn),
-        el("div", { class: "small muted" }, "A new or swapped camera starts PENDING. Setup / trial mode runs on it right away; production needs it calibrated, challenged and verified.")),
+        el("div", { class: "small muted" }, "A new or swapped camera starts PENDING. Test mode runs on it right away; Production needs an industrial camera that is calibrated, challenged and verified.")),
       el("div", { class: "stack-s" }, el("strong", {}, "Program camera settings"),
         el("div", { class: "row gap-s wrap" }, progIn, saveBtn),
         el("div", { class: "small muted" }, "Copies the settings shown here into the program's camera role as a draft revision."))));

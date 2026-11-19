@@ -7,7 +7,7 @@ program is closed.
 
 Development and trials only: the identity is the URL (serial "NET-" + 10 hex digits of its SHA-1, WEAK), nothing
 proves which physical camera answers, latency depends on the network and the other program, and there are no
-camera controls. production_allowed is False and frames are NON_PRODUCTION (accepted in Setup / trial mode).
+camera controls. production_allowed is False and frames are NON_PRODUCTION (accepted in Test mode).
 
 Configured cameras: <data_dir>/fleet/network_cameras.json ([{"url", "name", "fps"}]) plus CLCV_NETCAMS
 (URLs separated by ";"). An opened camera runs a reader thread; grab() returns a frame fetched after the call.
@@ -60,6 +60,8 @@ class NetCamHandle:
         self._img: np.ndarray | None = None
         self._start_ns = 0          # when the GET that produced the newest frame started
         self._seq = 0
+        self._starts = 0            # images begun (GETs started / MJPEG frames begun): see _begin()
+        self._img_start = 0         # start index of the newest image
         self._error = ""
         self._closed = False
         self._content_type = ""
@@ -71,15 +73,25 @@ class NetCamHandle:
     def closed(self) -> bool:
         return self._closed
 
-    def _publish(self, img: np.ndarray, started_ns: int) -> None:
+    def _publish(self, img: np.ndarray, started_ns: int, start_idx: int) -> None:
         with self._cond:
             self._img, self._start_ns, self._seq = img, started_ns, self._seq + 1
+            self._img_start = start_idx
             self._error = ""
             self._cond.notify_all()
+
+    def _begin(self) -> int:
+        """Count the start of an image (a GET, or the first bytes of an MJPEG frame). grab() accepts only images
+        begun after it was called. Counting instead of comparing timestamps: the wall clock can be coarse on
+        Windows, and an image fetched within the same clock tick as the trigger must not pass as fresh."""
+        with self._cond:
+            self._starts += 1
+            return self._starts
 
     def _reader(self) -> None:
         while not self._closed:
             started = time.time_ns()
+            idx = self._begin()
             t0 = time.monotonic()
             try:
                 with urllib.request.urlopen(self._url, timeout=5) as resp:
@@ -90,7 +102,7 @@ class NetCamHandle:
                     img = _decode(resp.read())
                 if img is None:
                     raise ValueError("response is not an image")
-                self._publish(img, started)
+                self._publish(img, started, idx)
             except Exception as exc:  # noqa: BLE001 - keep trying; grab() reports the error
                 with self._cond:
                     self._error = f"{type(exc).__name__}: {exc}"
@@ -100,6 +112,7 @@ class NetCamHandle:
 
     def _read_mjpeg(self, resp: Any) -> None:
         buf = b""
+        pending: int | None = None          # start index of the frame being received
         while not self._closed:
             chunk = resp.read(65536)
             if not chunk:
@@ -107,15 +120,18 @@ class NetCamHandle:
             buf += chunk
             while True:
                 a = buf.find(b"\xff\xd8")
+                if a >= 0 and pending is None:
+                    pending = self._begin()
                 b = buf.find(b"\xff\xd9", a + 2) if a >= 0 else -1
                 if a < 0 or b < 0:
                     if len(buf) > 8_000_000:
-                        buf = b""
+                        buf, pending = b"", None
                     break
                 img = _decode(buf[a:b + 2])
                 buf = buf[b + 2:]
-                if img is not None:
-                    self._publish(img, time.time_ns())
+                started, pending = pending, None
+                if img is not None and started is not None:
+                    self._publish(img, time.time_ns(), started)
 
     def _frame(self) -> Frame:
         h, w = self._img.shape[:2]
@@ -127,15 +143,15 @@ class NetCamHandle:
     def grab(self, timeout_ms: int = 1000) -> Frame:
         if self._closed:
             raise RuntimeError(f"camera handle {self.identity.serial} is closed")
-        requested = time.time_ns()
         deadline = time.monotonic() + max(0.2, timeout_ms / 1000.0)
         with self._cond:
-            while not (self._img is not None and self._start_ns >= requested):
+            need = self._starts                 # an image begun after this point was taken after the trigger
+            while not (self._img is not None and self._img_start > need):
                 left = deadline - time.monotonic()
                 if left <= 0:
                     break
                 self._cond.wait(left)
-            if self._img is not None and self._start_ns >= requested:
+            if self._img is not None and self._img_start > need:
                 return self._frame()
             error = self._error or f"no new image within {timeout_ms} ms"
         return failed_frame(self.identity.serial, FrameStatus.TIMEOUT, f"{self._name}: {error}", frame_id=self._seq,

@@ -267,6 +267,13 @@ def remove_network_camera(serial: str, request: Request) -> dict[str, Any]:
     return {"removed": bool(get_ctx(request).fleet.remove_network_camera(serial, user["name"]))}
 
 
+@router.delete("/{serial}")
+def forget_camera(serial: str, request: Request) -> dict[str, Any]:
+    """Remove an unbound camera from the list (old, replaced or test cameras); it reappears if still connected."""
+    user = require_at_least(request, "technician")
+    return {"removed": bool(get_ctx(request).fleet.forget(serial, user["name"]))}
+
+
 @router.get("/health")
 def health(request: Request) -> dict[str, Any]:
     ctx = get_ctx(request)

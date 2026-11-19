@@ -35,9 +35,9 @@ GENESIS_HASH = "0" * 64
 
 # kv keys shared by the runtime services (one place, so lanes do not invent spellings)
 KV_ACTIVE_PROGRAM = "station.active_program"      # int program number selected for the station
-KV_MODE = "station.mode"                          # "run" | "setup" | "simulation"
+KV_MODE = "station.mode"                          # "production" | "test" (older run / setup / simulation are migrated)
 KV_COUNTERS = "station.counters"                  # production counters
-KV_TEST_COUNTERS = "station.test_counters"        # test / simulation / replay counters (never production)
+KV_TEST_COUNTERS = "station.test_counters"        # test-mode and stored-image counters (never production)
 KV_FAULTS = "station.faults"                      # latched station faults
 KV_LAST_ACTIVATION = "program.last_activation"    # {ts, number, revision, user}
 KV_AUDIT_HEAD = "audit.head"                      # {id, hash} anchor: detects truncation of the chain

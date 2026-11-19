@@ -121,9 +121,9 @@ def test_implements_fleet_protocol_exactly(env):
         assert list(inspect.signature(impl).parameters) == list(inspect.signature(member).parameters)[1:], name
 
 
-def test_seed_binds_simulation_camera(env):
+def test_seed_binds_synthetic_test_camera_on_dev_instances(env):
     b = env.fleet.binding(STATION, "main")
-    assert (b.serial, b.state, b.reason) == (SIM_SERIAL, S.VERIFIED, "simulation camera (demo)")
+    assert (b.serial, b.state, b.reason) == (SIM_SERIAL, S.VERIFIED, "synthetic test camera (development)")
     frame = env.fleet.grab(STATION, "main")
     assert frame.status == FrameStatus.NON_PRODUCTION and frame.image.shape == (960, 1280, 3)
     cams = {c["serial"]: c for c in env.fleet.cameras()}
@@ -275,7 +275,7 @@ def test_health_against_baseline(env):
     [sample] = env.fleet.health(STATION)
     assert sample.binding_key == f"{STATION}/main" and not sample.faults
     assert sample.metrics["focus_ratio"] == pytest.approx(1.0)
-    assert any("simulation" in w for w in sample.warnings)
+    assert any("development camera" in w for w in sample.warnings)
 
     handle = env.fleet.open(STATION, "main")
     handle.queue(seed=1, defect="blurred")

@@ -116,7 +116,7 @@ def test_development_camera_blocked_in_run_mode(tmp_path):
     rig.close()
 
 
-def test_non_production_frames_in_setup_trial_and_simulation_never_in_run(tmp_path):
+def test_usb_and_network_frames_in_test_mode_never_in_production(tmp_path):
     rig = Rig(tmp_path, mode="setup")
     rig.fleet.status["main"] = FrameStatus.NON_PRODUCTION       # USB / network camera: fine for a trial
     r = rig.station.trigger()
@@ -126,7 +126,7 @@ def test_non_production_frames_in_setup_trial_and_simulation_never_in_run(tmp_pa
     assert r.total == TotalStatus.NOT_EVALUATED and 2003 in _codes(r)
     rig.station.set_mode("simulation", "eng")
     r = rig.station.trigger()
-    assert r.total == TotalStatus.OK and r.source == "simulation" and r.is_test and not r.passed()
+    assert r.total == TotalStatus.OK and r.source == "software" and r.is_test and not r.passed()
     st = rig.station.status()
     assert st["counters"]["total"] == 0 and st["test_counters"]["total"] == 3
     assert any(x["bit"] == 1 for x in st["not_ready_reasons"])        # offline: not a production station
@@ -203,9 +203,9 @@ def test_results_filters_and_reset_counters(rig):
 def test_mode_persisted_and_audited(rig):
     with pytest.raises(ServiceError):
         rig.station.set_mode("party", "x")
-    rig.station.set_mode("setup", "eng")
-    assert rig.store.kv_get("station.mode") == "setup"
-    assert any(e["event"] == "station.mode" and e["details"]["to"] == "setup" for e in rig.audit.recent(5))
+    rig.station.set_mode("test", "eng")
+    assert rig.store.kv_get("station.mode") == "test"
+    assert any(e["event"] == "station.mode" and e["details"]["to"] == "test" for e in rig.audit.recent(5))
 
 
 def test_plc_heartbeat_hook_and_latched_fault(rig):
@@ -228,3 +228,30 @@ def test_parallel_grab_for_two_roles(tmp_path):
     r = rig.station.trigger()
     assert r.total == TotalStatus.NOT_EVALUATED and 2004 in _codes(r) and "left" in r.evidence
     rig.close()
+
+
+def test_two_modes_and_older_names_are_accepted(tmp_path):
+    rig = Rig(tmp_path, mode="setup")
+    assert rig.station.mode == "test" and rig.station.status()["mode"] == "test"
+    assert rig.station.set_mode("run", "eng")["mode"] == "production"
+    assert rig.station.set_mode("simulation", "eng")["mode"] == "test"
+    assert rig.station.set_mode("PRODUCTION", "eng")["mode"] == "production"
+    with pytest.raises(ServiceError):
+        rig.station.set_mode("demo", "eng")
+    rig.close()
+
+
+def test_an_older_stored_mode_is_migrated_on_start(tmp_path):
+    from clcvision.runtime.station import StationServiceImpl
+    from clcvision.store.db import KV_MODE
+    rig = Rig(tmp_path, mode="test")
+    rig.station.close()
+    with rig.store.transaction():
+        rig.store.kv_set(KV_MODE, "simulation")
+    station = StationServiceImpl(rig.settings, rig.fleet, rig.programs, rig.store, rig.audit, rig.engine,
+                                 rig.library, clock=rig.clock)
+    try:
+        assert station.mode == "test" and rig.store.kv_get(KV_MODE) == "test"
+    finally:
+        station.close()
+        rig.store.close()

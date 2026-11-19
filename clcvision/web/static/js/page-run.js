@@ -20,15 +20,15 @@ const ms = (v) => (v === null || v === undefined ? "-" : fmtNum(v, 0) + " ms");
 
 function tile(st, r) {
   let cls, text, sub;
-  if (st.mode === "run" && !st.ready) {
+  if (st.mode === "production" && !st.ready) {
     cls = st.state === "FAULT" ? "ne" : "nr"; text = st.state === "FAULT" ? "FAULT" : "NOT READY";
     sub = (st.not_ready[0] && st.not_ready[0].text) || "See the reasons above";
   } else if (!r) {
-    cls = "nr"; text = "NO RESULT"; sub = st.mode === "run" ? "Waiting for the PLC trigger" : "Press Trigger (F5)";
+    cls = "nr"; text = "NO RESULT"; sub = st.mode === "production" ? "Waiting for the PLC trigger" : "Press Trigger (F5) or trigger from the PLC";
   } else {
     [cls, text] = TILE[r.total_name] || ["nr", r.total_name];
     sub = "Inspection " + r.id + " - part " + r.part_seq + (r.cycle_ms !== null ? " - " + ms(r.cycle_ms) : "") +
-      (r.is_test ? " - TEST: never releases a part" : "") + (st.mode !== "run" ? " - " + st.mode.toUpperCase() + " MODE" : "");
+      (r.is_test ? " - TEST: never releases a part" : "") + (st.mode !== "production" ? " - TEST MODE" : "");
   }
   return el("div", { class: "tile run-tile " + cls + (text.length > 9 ? " small-text" : ""), role: "status" }, text, el("span", { class: "sub" }, sub));
 }
@@ -60,7 +60,7 @@ function banners(st, ch) {
 }
 
 function evidencePanel(r, st) {
-  if (!r) return card("Last inspection", empty("No inspection yet", st.mode === "run" ? "Waiting for the first PLC trigger." : "Press Trigger (F5) to inspect the part in the nest."));
+  if (!r) return card("Last inspection", empty("No inspection yet", st.mode === "production" ? "Waiting for the first PLC trigger." : "Press Trigger (F5) to inspect the part in the nest."));
   const imgs = r.images || [];
   if (!selRole || !imgs.find((i) => i.role === selRole)) selRole = imgs.length ? imgs[0].role : null;
   const key = r.id + "/" + selRole;
@@ -145,24 +145,22 @@ function countersCard(st, cyc) {
 
 function controlsCard(st) {
   const tech = can("technician");
-  const NAMES = { run: "Run (production)", setup: "Setup / trial", simulation: "Simulated camera" };
-  const TIPS = { run: "Production: the PLC triggers; only verified industrial cameras may pass parts.",
-    setup: "Set up and trial a part on the real camera (USB cameras too). Results are flagged TEST and never release a part.",
-    simulation: "Development on the simulated or replay camera. Results are flagged TEST." };
-  const seg = el("div", { class: "seg", role: "group", "aria-label": "Station mode" }, ["run", "setup", "simulation"].map((m) => {
+  const NAMES = { test: "Test", production: "Production" };
+  const TIPS = { test: "Set up and try parts on the real camera (USB cameras too). PLC and software triggers work; every result is flagged TEST and never releases a part.",
+    production: "Production: only the PLC triggers; only an approved program on a verified industrial camera passes parts." };
+  const seg = el("div", { class: "seg", role: "group", "aria-label": "Station mode" }, ["test", "production"].map((m) => {
     const b = el("button", { type: "button", "aria-pressed": String(st.mode === m), title: TIPS[m] }, NAMES[m]);
     b.disabled = !tech || st.mode === m;
     if (!tech) b.title = needRole("technician");
     b.addEventListener("click", () => setMode(m, b));
     return b;
   }));
-  const offline = st.mode === "setup" || st.mode === "simulation";
+  const offline = st.mode === "test";
   const trig = button("Trigger  (F5)", (e, b) => doTrigger(b), { kind: "primary big", disabled: !(tech && offline),
-    why: !tech ? needRole("technician") : "The software trigger works in Setup or Simulation; in Run mode the PLC triggers." });
+    why: !tech ? needRole("technician") : "The software trigger works in Test mode; in Production mode the PLC triggers." });
   trig.id = "btn-trigger";
-  const hint = st.mode === "run" ? "Run mode: the PLC triggers. Switch to Setup / trial to test with the software trigger."
-    : st.mode === "setup" ? "Setup / trial on the real camera: PLC and software triggers work; results are flagged TEST and never release a part."
-    : "Simulated camera: results are flagged TEST and never release a part.";
+  const hint = st.mode === "production" ? "Production: the PLC triggers. Switch to Test mode to try changes with the software trigger."
+    : "Test mode on the real camera: PLC and software triggers work; results are flagged TEST and never release a part.";
   return card("Station", el("div", { class: "controls" }, seg, trig), el("div", { class: "controls hint", style: { marginTop: "8px" } }, hint));
 }
 
@@ -173,9 +171,11 @@ function historyCard(recent) {
 }
 
 async function setMode(m, b) {
-  if (m !== "run" && status.mode === "run" &&
-      !confirm("Switching to " + m + " takes the station offline: the PLC sees Not Ready and stops triggering. Continue?")) return;
-  const st = await act(b, () => api("POST", "/api/station/mode", { mode: m }), "Mode is now " + m);
+  if (m !== "production" && status.mode === "production" &&
+      !confirm("Switch to Test mode? The station leaves production: every result becomes a TEST result and never releases a part, and the PLC sees Not Ready for production.")) return;
+  if (m === "production" && status.mode !== "production" &&
+      !confirm("Switch to Production mode? Only the PLC triggers, and only an approved program on a verified industrial camera can pass parts.")) return;
+  const st = await act(b, () => api("POST", "/api/station/mode", { mode: m }), "Mode is now " + (m === "production" ? "Production" : "Test"));
   if (st) { status = st; data.status = st; render(); }
 }
 
