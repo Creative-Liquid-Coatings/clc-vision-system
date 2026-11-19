@@ -1,0 +1,225 @@
+seq,t_ms,time,dir,tag,old,new,registers,meaning,note,kind
+1,0.01,2026-11-19T09:08:41.969,SIM,,,,,,"scenario changeover: Changeover (4.1.5 D): missing program, program switch, wrong signature (3003) and recovery",step
+2,0.01,2026-11-19T09:08:41.969,VIS->PLC,SystemReady,,1,IR 0.0,Start-up complete.,state at scenario start,initial
+3,0.02,2026-11-19T09:08:41.969,VIS->PLC,Online,,1,IR 0.1,"Device online (run mode, not SetOffline, no fault).",state at scenario start,initial
+4,0.02,2026-11-19T09:08:41.969,VIS->PLC,ExposureComplete,,1,IR 0.4,Image acquired; the part may move.,state at scenario start,initial
+5,0.02,2026-11-19T09:08:41.969,VIS->PLC,CmdReady,,1,IR 0.12,Ready for a command.,state at scenario start,initial
+6,0.03,2026-11-19T09:08:41.969,VIS->PLC,PLCHeartbeatOK,,1,IR 1.11,PLC heartbeat is changing.,state at scenario start,initial
+7,0.03,2026-11-19T09:08:41.969,VIS->PLC,StorageOK,,1,IR 1.13,Evidence storage OK.,state at scenario start,initial
+8,0.04,2026-11-19T09:08:41.969,VIS->PLC,NotReadyReasons,,256,IR 2-3,result buffer full,state at scenario start,initial
+9,0.04,2026-11-19T09:08:41.969,VIS->PLC,VisionStatePackML,,6,IR 6-7,EXECUTE,state at scenario start,initial
+10,0.05,2026-11-19T09:08:41.969,VIS->PLC,HeartbeatEcho,,103,IR 8-9,Copy of PLC_Heartbeat.,state at scenario start,initial
+11,0.06,2026-11-19T09:08:41.969,VIS->PLC,VisionHeartbeat,,1106,IR 10-11,Counter incremented every 100 ms by the device.,state at scenario start,initial
+12,0.06,2026-11-19T09:08:41.969,VIS->PLC,ActiveProgramNumber,,1,IR 12-13,Active program number.,state at scenario start,initial
+13,0.06,2026-11-19T09:08:41.969,VIS->PLC,ActiveProgramRevision,,1,IR 14-15,Active program revision.,state at scenario start,initial
+14,0.07,2026-11-19T09:08:41.969,VIS->PLC,ActiveProgramSignature,,1249865816,IR 16-17,16#4A7F7058,state at scenario start,initial
+15,0.07,2026-11-19T09:08:41.969,VIS->PLC,AcqCount,,10,IR 32-33,Increments per exposure.,state at scenario start,initial
+16,0.08,2026-11-19T09:08:41.969,VIS->PLC,LatchedPartSeq,,10,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",state at scenario start,initial
+17,0.08,2026-11-19T09:08:41.969,VIS->PLC,Res.PartSeqEcho,,10,IR 36-37,PartSeq of the presented result.,state at scenario start,initial
+18,0.09,2026-11-19T09:08:41.969,VIS->PLC,Res.InspectionID,,13,IR 38-39,"Unique, increasing; key to the evidence images.",state at scenario start,initial
+19,0.09,2026-11-19T09:08:41.969,VIS->PLC,Res.ProgramNumber,,1,IR 40-41,Program that produced the result.,state at scenario start,initial
+20,0.09,2026-11-19T09:08:41.969,VIS->PLC,Res.ProgramSignature,,1249865816,IR 42-43,16#4A7F7058,state at scenario start,initial
+21,0.1,2026-11-19T09:08:41.969,VIS->PLC,Res.TotalStatusCode,,6,IR 46-47,TEST,state at scenario start,initial
+22,0.11,2026-11-19T09:08:41.969,VIS->PLC,Res.CycleTime_ms,,808,IR 56-57,Trigger to result.,state at scenario start,initial
+23,0.11,2026-11-19T09:08:41.969,VIS->PLC,Res.ProcessTime_ms,,345,IR 58-59,Processing time.,state at scenario start,initial
+24,0.12,2026-11-19T09:08:41.969,VIS->PLC,Res.Timestamp_us,,1795097321866000,IR 60-63,2026-11-19T14:08:41.866+00:00,state at scenario start,initial
+25,0.13,2026-11-19T09:08:41.969,VIS->PLC,Res.PoseX_mm,,912,IR 72-73,Part pose X.,state at scenario start,initial
+26,0.13,2026-11-19T09:08:41.969,VIS->PLC,Res.PoseY_mm,,822,IR 74-75,Part pose Y.,state at scenario start,initial
+27,0.13,2026-11-19T09:08:41.969,VIS->PLC,Res.PoseTheta_deg,,-0.00571,IR 76-77,Part pose angle.,state at scenario start,initial
+28,0.14,2026-11-19T09:08:41.969,VIS->PLC,Res.PoseScore,,0.9941,IR 78-79,Locator score.,state at scenario start,initial
+29,0.16,2026-11-19T09:08:41.969,VIS->PLC,Res.CheckStatus,,"[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]",IR 80-95,"1=OK, 2=OK, 3=OK, 4=OK, 5=OK, 6=OK, 7=OK, 8=OK, 9=OK, 10=OK, 11=OK, 12=OK, 13=OK, 14=OK, 15=OK, 16=OK, 17=OK, 18=OK, 19=OK, 20=OK, 21=OK, 22=OK, 23=OK, 24=OK, 25=OK, 26=OK, 27=OK, 28=OK, 29=OK, 30=OK, 31=OK, 32=OK",state at scenario start,initial
+30,0.17,2026-11-19T09:08:41.969,VIS->PLC,Res.CheckValue,,"[102.4,0.9941,717,171,163,546,102,65,59,58,200,76,76,424,121,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",state at scenario start,initial
+31,0.18,2026-11-19T09:08:41.969,VIS->PLC,Cnt.ChallengeLastPassAge_min,,-1,IR 168-169,Minutes since the last challenge window passed.,state at scenario start,initial
+32,0.18,2026-11-19T09:08:41.969,VIS->PLC,Cnt.CameraStatusMask,,1,IR 172-173,Bit per camera slot: OK.,state at scenario start,initial
+33,0.18,2026-11-19T09:08:41.969,VIS->PLC,CameraRequiredMask,,1,IR 176-177,Camera slots used by the active program.,state at scenario start,initial
+34,0.19,2026-11-19T09:08:41.969,VIS->PLC,CameraIdentityOKMask,,1,IR 178-179,Slot serial matches the station manifest (binding).,state at scenario start,initial
+35,0.19,2026-11-19T09:08:41.969,VIS->PLC,Res_CameraMask,,1,IR 182-183,Slots that contributed to the presented result.,state at scenario start,initial
+36,0.2,2026-11-19T09:08:41.969,VIS->PLC,InterfaceVersion,,256,IR 198-199,16#0100,state at scenario start,initial
+37,0.22,2026-11-19T09:08:41.969,PLC->VIS,TriggerEnable,,1,HR 0.0,Arms acquisition (hardware line or bit). 0 = inhibit.,state at scenario start,initial
+38,0.4,2026-11-19T09:08:41.969,PLC->VIS,PLC_Heartbeat,,104,HR 2-3,PLC increments it every 100-250 ms.,state at scenario start,initial
+39,0.41,2026-11-19T09:08:41.969,PLC->VIS,ProgramNumberReq,,1,HR 4-5,Requested program number 0-999.,state at scenario start,initial
+40,0.44,2026-11-19T09:08:41.969,PLC->VIS,PartSeq,,10,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,state at scenario start,initial
+41,0.55,2026-11-19T09:08:41.969,PLC->VIS,InterfaceVersionExpected,,256,HR 62-63,16#0100,state at scenario start,initial
+42,0.61,2026-11-19T09:08:41.969,SIM,,,,,,"1. request program 999, which does not exist on the station",step
+43,1.69,2026-11-19T09:08:41.970,PLC->VIS,TriggerEnable,1,0,HR 0.0,Arms acquisition (hardware line or bit). 0 = inhibit.,D.1 changeover to program 999: TriggerEnable off,
+44,2.2,2026-11-19T09:08:41.971,PLC->VIS,ProgramNumberReq,1,999,HR 4-5,Requested program number 0-999.,D.2 ProgramNumberReq = 999,
+45,3.66,2026-11-19T09:08:41.973,PLC->VIS,ProgramLoadReq,0,1,HR 0.5,Load ProgramNumberReq. Only accepted when not Busy.,D.2 ProgramLoadReq (program 999),
+46,8.47,2026-11-19T09:08:41.977,VIS->PLC,Online,1,0,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+47,8.47,2026-11-19T09:08:41.977,VIS->PLC,ProgramLoading,0,1,IR 1.0,Program load in progress.,,
+48,8.47,2026-11-19T09:08:41.977,VIS->PLC,NotReadyReasons,256,12,IR 2-3,TriggerEnable off; no program / loading,,
+49,8.47,2026-11-19T09:08:41.977,VIS->PLC,OfflineReason,0,4,IR 4-5,program loading,,
+50,8.47,2026-11-19T09:08:41.977,VIS->PLC,VisionStatePackML,6,2,IR 6-7,STOPPED,,
+51,8.47,2026-11-19T09:08:41.977,VIS->PLC,HeartbeatEcho,103,104,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+52,32.97,2026-11-19T09:08:42.003,VIS->PLC,ProgramLoading,1,0,IR 1.0,Program load in progress.,,
+53,32.97,2026-11-19T09:08:42.003,VIS->PLC,ProgramLoadFailed,0,1,IR 1.2,Program load failed; see FaultCode.,,
+54,32.97,2026-11-19T09:08:42.003,VIS->PLC,Fault,0,1,IR 1.3,A fault is active; see FaultCode.,,
+55,32.97,2026-11-19T09:08:42.003,VIS->PLC,NotReadyReasons,12,516,IR 2-3,TriggerEnable off; fault active,,
+56,32.97,2026-11-19T09:08:42.003,VIS->PLC,OfflineReason,4,5,IR 4-5,fault,,
+57,32.97,2026-11-19T09:08:42.003,VIS->PLC,VisionStatePackML,2,11,IR 6-7,HELD,,
+58,32.97,2026-11-19T09:08:42.003,VIS->PLC,FaultCode,0,3001,IR 20-21,3001 Program number not found,,
+59,32.97,2026-11-19T09:08:42.003,VIS->PLC,ActiveFaultCount,0,1,IR 24-25,Number of queued faults.,,
+60,33.1,2026-11-19T09:08:42.003,PLC,load failed,,3001,,,program 999 refused by the device: ProgramLoadFailed: 3001 Program number not found,aoi
+61,33.45,2026-11-19T09:08:42.003,PLC->VIS,ProgramLoadReq,1,0,HR 0.5,Load ProgramNumberReq. Only accepted when not Busy.,D.5 drop ProgramLoadReq,
+62,54.43,2026-11-19T09:08:42.024,VIS->PLC,ProgramLoadFailed,1,0,IR 1.2,Program load failed; see FaultCode.,,
+63,54.43,2026-11-19T09:08:42.024,VIS->PLC,VisionHeartbeat,1106,1107,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+64,54.51,2026-11-19T09:08:42.024,SIM,PASS,,,,,CHECK PASS: program 999: ProgramLoadFailed with device fault 3001 (ProgramLoadFailed: 3001 Program number not found),check
+65,55.08,2026-11-19T09:08:42.024,PLC->VIS,FaultReset,0,1,HR 0.6,Clears latched faults whose cause is gone. Faults are queued.,F: FaultReset (clears faults whose cause is gone),
+66,98.61,2026-11-19T09:08:42.068,PLC->VIS,PLC_Heartbeat,104,105,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+67,106.09,2026-11-19T09:08:42.075,VIS->PLC,Online,0,1,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+68,106.09,2026-11-19T09:08:42.075,VIS->PLC,Fault,1,0,IR 1.3,A fault is active; see FaultCode.,,
+69,106.09,2026-11-19T09:08:42.075,VIS->PLC,NotReadyReasons,516,4,IR 2-3,TriggerEnable off,,
+70,106.09,2026-11-19T09:08:42.075,VIS->PLC,OfflineReason,5,0,IR 4-5,online,,
+71,106.09,2026-11-19T09:08:42.075,VIS->PLC,VisionStatePackML,11,4,IR 6-7,IDLE,,
+72,106.09,2026-11-19T09:08:42.075,VIS->PLC,FaultCode,3001,0,IR 20-21,none,,
+73,106.09,2026-11-19T09:08:42.075,VIS->PLC,ActiveFaultCount,1,0,IR 24-25,Number of queued faults.,,
+74,106.53,2026-11-19T09:08:42.076,PLC->VIS,FaultReset,1,0,HR 0.6,Clears latched faults whose cause is gone. Faults are queued.,F: drop FaultReset,
+75,106.58,2026-11-19T09:08:42.076,PLC,fault reset,,0,,,fault reset cleared,aoi
+76,106.59,2026-11-19T09:08:42.076,SIM,PASS,,,,,CHECK PASS: FaultReset clears 3001 (held 51.7 ms),check
+77,106.62,2026-11-19T09:08:42.076,SIM,,,,,,2. skipped: no second approved program on the station (pass --alt-program N),step
+78,106.63,2026-11-19T09:08:42.076,SIM,,,,,,3. changeover to program 1 with a WRONG expected signature 16#41D28055,step
+79,108.28,2026-11-19T09:08:42.077,PLC->VIS,ProgramNumberReq,999,1,HR 4-5,Requested program number 0-999.,D.2 ProgramNumberReq = 1,
+80,108.72,2026-11-19T09:08:42.078,PLC->VIS,ProgramLoadReq,0,1,HR 0.5,Load ProgramNumberReq. Only accepted when not Busy.,D.2 ProgramLoadReq (program 1),
+81,116.93,2026-11-19T09:08:42.086,VIS->PLC,Online,1,0,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+82,116.93,2026-11-19T09:08:42.086,VIS->PLC,ProgramLoading,0,1,IR 1.0,Program load in progress.,,
+83,116.93,2026-11-19T09:08:42.086,VIS->PLC,NotReadyReasons,4,12,IR 2-3,TriggerEnable off; no program / loading,,
+84,116.93,2026-11-19T09:08:42.086,VIS->PLC,OfflineReason,0,4,IR 4-5,program loading,,
+85,116.93,2026-11-19T09:08:42.086,VIS->PLC,VisionStatePackML,4,2,IR 6-7,STOPPED,,
+86,116.93,2026-11-19T09:08:42.086,VIS->PLC,HeartbeatEcho,104,105,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+87,157.59,2026-11-19T09:08:42.127,VIS->PLC,Online,0,1,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+88,157.59,2026-11-19T09:08:42.127,VIS->PLC,ProgramLoading,1,0,IR 1.0,Program load in progress.,,
+89,157.59,2026-11-19T09:08:42.127,VIS->PLC,ProgramLoadDone,0,1,IR 1.1,Program loaded and verified.,,
+90,157.59,2026-11-19T09:08:42.127,VIS->PLC,NotReadyReasons,12,4,IR 2-3,TriggerEnable off,,
+91,157.59,2026-11-19T09:08:42.127,VIS->PLC,OfflineReason,4,0,IR 4-5,online,,
+92,157.59,2026-11-19T09:08:42.127,VIS->PLC,VisionStatePackML,2,4,IR 6-7,IDLE,,
+93,157.7,2026-11-19T09:08:42.127,PLC,AOI fault 3003,,3003,,,program 1: echo 16#4A7F7058 != approved 16#41D28055; triggers inhibited,aoi
+94,158.16,2026-11-19T09:08:42.127,PLC->VIS,ProgramLoadReq,1,0,HR 0.5,Load ProgramNumberReq. Only accepted when not Busy.,D.5 drop ProgramLoadReq,
+95,179.94,2026-11-19T09:08:42.149,VIS->PLC,ProgramLoadDone,1,0,IR 1.1,Program loaded and verified.,,
+96,179.94,2026-11-19T09:08:42.149,VIS->PLC,VisionHeartbeat,1107,1108,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+97,180.07,2026-11-19T09:08:42.149,SIM,PASS,,,,,CHECK PASS: PLC (AOI) raises fault 3003: echoed signature is not the approved one (program 1: echo 16#4A7F7058 != approved 16#41D28055; triggers inhibited),check
+98,180.15,2026-11-19T09:08:42.149,SIM,PASS,,,,,CHECK PASS: TriggerEnable stays off (triggers inhibited),check
+99,181.48,2026-11-19T09:08:42.150,SIM,PASS,,,,,CHECK PASS: device: TriggerReady 0 with NotReadyReasons 'TriggerEnable off' (TriggerEnable off),check
+100,181.53,2026-11-19T09:08:42.150,SIM,,,,,,"3b. a rogue trigger while inhibited: must be refused (no image, no result)",step
+101,182.06,2026-11-19T09:08:42.151,PLC->VIS,PartSeq,10,11,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 11: PartSeq written before the trigger,
+102,183.52,2026-11-19T09:08:42.152,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 11: Trigger,
+103,193.71,2026-11-19T09:08:42.163,PLC->VIS,PLC_Heartbeat,105,106,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+104,194.69,2026-11-19T09:08:42.163,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+105,194.69,2026-11-19T09:08:42.163,VIS->PLC,MissedTrigger,0,1,IR 0.11,Trigger while not ready (latched).,,
+106,194.69,2026-11-19T09:08:42.163,VIS->PLC,Warning,0,1,IR 1.4,A warning is active; see WarningCode.,,
+107,194.69,2026-11-19T09:08:42.163,VIS->PLC,WarningCode,0,2101,IR 22-23,2101 Missed trigger,,
+108,194.69,2026-11-19T09:08:42.163,VIS->PLC,LatchedPartSeq,10,11,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+109,195.32,2026-11-19T09:08:42.165,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 11: drop Trigger after TriggerAck,
+110,195.46,2026-11-19T09:08:42.165,PLC,trigger refused,,,,,"part 11: trigger refused (MissedTrigger, no image): part rejected",aoi
+111,196.44,2026-11-19T09:08:42.165,VIS->PLC,Cnt.MissedTriggerCount,0,1,IR 158-159,Triggers while not ready.,,
+112,196.55,2026-11-19T09:08:42.165,SIM,PASS,,,,,"CHECK PASS: refused: TriggerAck answered, MissedTrigger latched, AcqCount unchanged (TriggerAck after 12.0 ms)",check
+113,196.6,2026-11-19T09:08:42.165,SIM,PASS,,,,,CHECK PASS: WarningCode 2101 (trigger while not ready) (2101 Missed trigger),check
+114,286.91,2026-11-19T09:08:42.256,PLC->VIS,PLC_Heartbeat,106,107,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+115,380.66,2026-11-19T09:08:42.350,PLC->VIS,PLC_Heartbeat,107,108,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+116,488.78,2026-11-19T09:08:42.458,PLC->VIS,PLC_Heartbeat,108,109,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+117,497.75,2026-11-19T09:08:42.467,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+118,497.75,2026-11-19T09:08:42.467,VIS->PLC,HeartbeatEcho,105,108,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+119,497.75,2026-11-19T09:08:42.467,VIS->PLC,VisionHeartbeat,1108,1110,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+120,497.84,2026-11-19T09:08:42.467,SIM,PASS,,,,,CHECK PASS: no result presented for the refused trigger,check
+121,498.2,2026-11-19T09:08:42.468,PLC->VIS,FaultReset,0,1,HR 0.6,Clears latched faults whose cause is gone. Faults are queued.,F: FaultReset (clears faults whose cause is gone),
+122,549.72,2026-11-19T09:08:42.518,VIS->PLC,MissedTrigger,1,0,IR 0.11,Trigger while not ready (latched).,,
+123,549.72,2026-11-19T09:08:42.518,VIS->PLC,Warning,1,0,IR 1.4,A warning is active; see WarningCode.,,
+124,549.72,2026-11-19T09:08:42.518,VIS->PLC,HeartbeatEcho,108,109,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+125,549.72,2026-11-19T09:08:42.518,VIS->PLC,VisionHeartbeat,1110,1111,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+126,549.72,2026-11-19T09:08:42.519,VIS->PLC,WarningCode,2101,0,IR 22-23,none,,
+127,551.32,2026-11-19T09:08:42.520,PLC->VIS,FaultReset,1,0,HR 0.6,Clears latched faults whose cause is gone. Faults are queued.,F: drop FaultReset,
+128,551.38,2026-11-19T09:08:42.520,PLC,fault reset,,0,,,fault reset cleared,aoi
+129,551.39,2026-11-19T09:08:42.520,SIM,PASS,,,,,"CHECK PASS: FaultReset clears the AOI fault, the MissedTrigger latch and the warning",check
+130,551.43,2026-11-19T09:08:42.520,SIM,,,,,,4. recover: program 1 with the approved signature 16#4A7F7058,step
+131,553.09,2026-11-19T09:08:42.522,PLC->VIS,ProgramLoadReq,0,1,HR 0.5,Load ProgramNumberReq. Only accepted when not Busy.,D.2 ProgramLoadReq (program 1),
+132,573.62,2026-11-19T09:08:42.543,VIS->PLC,Online,1,0,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+133,573.62,2026-11-19T09:08:42.543,VIS->PLC,ProgramLoading,0,1,IR 1.0,Program load in progress.,,
+134,573.62,2026-11-19T09:08:42.543,VIS->PLC,NotReadyReasons,4,12,IR 2-3,TriggerEnable off; no program / loading,,
+135,573.62,2026-11-19T09:08:42.543,VIS->PLC,OfflineReason,0,4,IR 4-5,program loading,,
+136,573.62,2026-11-19T09:08:42.543,VIS->PLC,VisionStatePackML,4,2,IR 6-7,STOPPED,,
+137,584.48,2026-11-19T09:08:42.554,PLC->VIS,PLC_Heartbeat,109,110,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+138,586.42,2026-11-19T09:08:42.556,VIS->PLC,HeartbeatEcho,109,110,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+139,615.91,2026-11-19T09:08:42.585,VIS->PLC,Online,0,1,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+140,615.91,2026-11-19T09:08:42.585,VIS->PLC,ProgramLoading,1,0,IR 1.0,Program load in progress.,,
+141,615.91,2026-11-19T09:08:42.585,VIS->PLC,ProgramLoadDone,0,1,IR 1.1,Program loaded and verified.,,
+142,615.91,2026-11-19T09:08:42.585,VIS->PLC,NotReadyReasons,12,4,IR 2-3,TriggerEnable off,,
+143,615.91,2026-11-19T09:08:42.585,VIS->PLC,OfflineReason,4,0,IR 4-5,online,,
+144,615.91,2026-11-19T09:08:42.585,VIS->PLC,VisionStatePackML,2,4,IR 6-7,IDLE,,
+145,616.06,2026-11-19T09:08:42.585,PLC,program verified,,,,,program 1 rev 1 16#4A7F7058 verified,aoi
+146,616.61,2026-11-19T09:08:42.586,PLC->VIS,ProgramLoadReq,1,0,HR 0.5,Load ProgramNumberReq. Only accepted when not Busy.,D.5 drop ProgramLoadReq,
+147,629.17,2026-11-19T09:08:42.599,VIS->PLC,ProgramLoadDone,1,0,IR 1.1,Program loaded and verified.,,
+148,629.17,2026-11-19T09:08:42.599,VIS->PLC,VisionHeartbeat,1111,1112,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+149,629.79,2026-11-19T09:08:42.599,PLC->VIS,TriggerEnable,0,1,HR 0.0,Arms acquisition (hardware line or bit). 0 = inhibit.,D.7 re-arm: TriggerEnable on,
+150,629.87,2026-11-19T09:08:42.599,SIM,PASS,,,,,"CHECK PASS: program verified, TriggerEnable back on (program 1 rev 1 16#4A7F7058 verified)",check
+151,644.68,2026-11-19T09:08:42.613,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+152,644.68,2026-11-19T09:08:42.613,VIS->PLC,NotReadyReasons,4,0,IR 2-3,ready (no reason),,
+153,644.68,2026-11-19T09:08:42.613,VIS->PLC,VisionStatePackML,4,6,IR 6-7,EXECUTE,,
+154,645.05,2026-11-19T09:08:42.615,PLC->VIS,PartSeq,11,12,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 12: PartSeq written before the trigger,
+155,646.28,2026-11-19T09:08:42.615,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 12: Trigger,
+156,661.03,2026-11-19T09:08:42.630,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+157,661.03,2026-11-19T09:08:42.630,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+158,661.03,2026-11-19T09:08:42.630,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+159,661.03,2026-11-19T09:08:42.630,VIS->PLC,AcqCount,10,11,IR 32-33,Increments per exposure.,,
+160,661.03,2026-11-19T09:08:42.630,VIS->PLC,LatchedPartSeq,11,12,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+161,666.28,2026-11-19T09:08:42.635,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 12: drop Trigger after TriggerAck,
+162,688.1,2026-11-19T09:08:42.657,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+163,688.1,2026-11-19T09:08:42.657,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+164,688.1,2026-11-19T09:08:42.657,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+165,692.09,2026-11-19T09:08:42.661,PLC->VIS,PLC_Heartbeat,110,111,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+166,708.54,2026-11-19T09:08:42.678,VIS->PLC,HeartbeatEcho,110,111,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+167,738.1,2026-11-19T09:08:42.707,VIS->PLC,VisionHeartbeat,1112,1113,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+168,784.37,2026-11-19T09:08:42.753,PLC->VIS,PLC_Heartbeat,111,112,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+169,800.72,2026-11-19T09:08:42.770,VIS->PLC,HeartbeatEcho,111,112,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+170,846.14,2026-11-19T09:08:42.815,VIS->PLC,VisionHeartbeat,1113,1114,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+171,894.74,2026-11-19T09:08:42.863,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+172,895.57,2026-11-19T09:08:42.865,PLC->VIS,PLC_Heartbeat,112,113,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+173,910.53,2026-11-19T09:08:42.880,VIS->PLC,HeartbeatEcho,112,113,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+174,955.44,2026-11-19T09:08:42.924,VIS->PLC,VisionHeartbeat,1114,1115,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+175,986.03,2026-11-19T09:08:42.955,PLC->VIS,PLC_Heartbeat,113,114,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+176,1003.34,2026-11-19T09:08:42.972,VIS->PLC,HeartbeatEcho,113,114,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+177,1066.32,2026-11-19T09:08:43.036,VIS->PLC,VisionHeartbeat,1115,1116,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+178,1081.24,2026-11-19T09:08:43.050,PLC->VIS,PLC_Heartbeat,114,115,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+179,1096.13,2026-11-19T09:08:43.065,VIS->PLC,HeartbeatEcho,114,115,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+180,1176.98,2026-11-19T09:08:43.146,VIS->PLC,VisionHeartbeat,1116,1117,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+181,1189.26,2026-11-19T09:08:43.158,PLC->VIS,PLC_Heartbeat,115,116,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+182,1205.26,2026-11-19T09:08:43.174,VIS->PLC,HeartbeatEcho,115,116,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+183,1283.81,2026-11-19T09:08:43.253,VIS->PLC,VisionHeartbeat,1117,1118,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+184,1284.8,2026-11-19T09:08:43.254,PLC->VIS,PLC_Heartbeat,116,117,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+185,1299.98,2026-11-19T09:08:43.269,VIS->PLC,HeartbeatEcho,116,117,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+186,1395.35,2026-11-19T09:08:43.365,PLC->VIS,PLC_Heartbeat,117,118,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+187,1409.2,2026-11-19T09:08:43.378,VIS->PLC,HeartbeatEcho,117,118,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+188,1409.2,2026-11-19T09:08:43.378,VIS->PLC,VisionHeartbeat,1118,1119,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+189,1488.44,2026-11-19T09:08:43.458,PLC->VIS,PLC_Heartbeat,118,119,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+190,1505.26,2026-11-19T09:08:43.475,VIS->PLC,HeartbeatEcho,118,119,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+191,1520.88,2026-11-19T09:08:43.490,VIS->PLC,VisionHeartbeat,1119,1120,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+192,1580.79,2026-11-19T09:08:43.549,PLC->VIS,PLC_Heartbeat,119,120,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+193,1597.62,2026-11-19T09:08:43.566,VIS->PLC,HeartbeatEcho,119,120,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+194,1641.27,2026-11-19T09:08:43.610,VIS->PLC,VisionHeartbeat,1120,1121,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+195,1689.44,2026-11-19T09:08:43.659,PLC->VIS,PLC_Heartbeat,120,121,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+196,1720.51,2026-11-19T09:08:43.690,VIS->PLC,HeartbeatEcho,120,121,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+197,1773.66,2026-11-19T09:08:43.743,VIS->PLC,VisionHeartbeat,1121,1122,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+198,1797.19,2026-11-19T09:08:43.766,PLC->VIS,PLC_Heartbeat,121,122,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+199,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+200,1797.62,2026-11-19T09:08:43.766,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+201,1797.62,2026-11-19T09:08:43.766,VIS->PLC,ResultToggle,0,1,IR 0.7,Inverts with every new result.,,
+202,1797.62,2026-11-19T09:08:43.766,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+203,1797.62,2026-11-19T09:08:43.766,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+204,1797.62,2026-11-19T09:08:43.766,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+205,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.PartSeqEcho,10,12,IR 36-37,PartSeq of the presented result.,,
+206,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.InspectionID,13,14,IR 38-39,"Unique, increasing; key to the evidence images.",,
+207,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.CycleTime_ms,808,1020,IR 56-57,Trigger to result.,,
+208,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.ProcessTime_ms,345,399,IR 58-59,Processing time.,,
+209,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.Timestamp_us,1795097321866000,1795097323662000,IR 60-63,2026-11-19T14:08:43.662+00:00,,
+210,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+211,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+212,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.PoseTheta_deg,-0.00571,-0.005641,IR 76-77,Part pose angle.,,
+213,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.PoseScore,0.9941,0.9942,IR 78-79,Locator score.,,
+214,1797.62,2026-11-19T09:08:43.766,VIS->PLC,Res.CheckValue,"[102.4,0.9941,717,171,163,546,102,65,59,58,200,76,76,424,121,40]","[102.1,0.9942,717,171,163,546,102,65,59,58,200,76,76,424,121,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+215,1800.49,2026-11-19T09:08:43.769,VIS->PLC,Res.CheckValue,"[102.1,0.9942,717,171,163,546,102,65,59,58,200,76,76,424,121,40]","[102.1,0.9942,719,172,163,546,104,63,57,57,213,78,78,394,113,37]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+216,1800.49,2026-11-19T09:08:43.769,VIS->PLC,Cnt.ResultQueueDepth,0,1,IR 166-167,Results waiting for delivery.,,
+217,1800.59,2026-11-19T09:08:43.769,PLC,result latched,,14,,,"part 12: REJECT (TotalStatusCode 6 TEST, inspection 14)",aoi
+218,1801.32,2026-11-19T09:08:43.771,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+219,1816.22,2026-11-19T09:08:43.785,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+220,1816.22,2026-11-19T09:08:43.785,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+221,1816.22,2026-11-19T09:08:43.785,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+222,1816.22,2026-11-19T09:08:43.785,VIS->PLC,HeartbeatEcho,121,122,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+223,1816.56,2026-11-19T09:08:43.785,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+224,1816.61,2026-11-19T09:08:43.785,SIM,PASS,,,,,"CHECK PASS: a cycle after recovery: accepted, echo, program and signature OK (part 12 -> inspection 14, code 6, program 1)",check

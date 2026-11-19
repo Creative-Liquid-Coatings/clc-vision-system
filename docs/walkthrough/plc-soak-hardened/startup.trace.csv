@@ -1,0 +1,55 @@
+seq,t_ms,time,dir,tag,old,new,registers,meaning,note,kind
+1,0.02,2026-11-19T09:17:48.971,SIM,,,,,,"scenario startup: Start-up (4.1.5 A): take the output assembly, heartbeat, program select + signature check, arm",step
+2,0.05,2026-11-19T09:17:48.971,VIS->PLC,SystemReady,,1,IR 0.0,Start-up complete.,state at scenario start,initial
+3,0.07,2026-11-19T09:17:48.971,VIS->PLC,CmdReady,,1,IR 0.12,Ready for a command.,state at scenario start,initial
+4,0.09,2026-11-19T09:17:48.971,VIS->PLC,StorageOK,,1,IR 1.13,Evidence storage OK.,state at scenario start,initial
+5,0.1,2026-11-19T09:17:48.971,VIS->PLC,NotReadyReasons,,3076,IR 2-3,TriggerEnable off; PLC heartbeat lost; interface version mismatch,state at scenario start,initial
+6,0.1,2026-11-19T09:17:48.971,VIS->PLC,OfflineReason,,2,IR 4-5,editing/setup,state at scenario start,initial
+7,0.11,2026-11-19T09:17:48.971,VIS->PLC,VisionStatePackML,,2,IR 6-7,STOPPED,state at scenario start,initial
+8,0.12,2026-11-19T09:17:48.971,VIS->PLC,VisionHeartbeat,,370,IR 10-11,Counter incremented every 100 ms by the device.,state at scenario start,initial
+9,0.13,2026-11-19T09:17:48.971,VIS->PLC,ActiveProgramNumber,,1,IR 12-13,Active program number.,state at scenario start,initial
+10,0.13,2026-11-19T09:17:48.971,VIS->PLC,ActiveProgramRevision,,1,IR 14-15,Active program revision.,state at scenario start,initial
+11,0.14,2026-11-19T09:17:48.971,VIS->PLC,ActiveProgramSignature,,-1693032660,IR 16-17,16#9B165F2C,state at scenario start,initial
+12,0.17,2026-11-19T09:17:48.971,VIS->PLC,Cnt.ChallengeLastPassAge_min,,-1,IR 168-169,Minutes since the last challenge window passed.,state at scenario start,initial
+13,0.17,2026-11-19T09:17:48.971,VIS->PLC,Cnt.CameraStatusMask,,1,IR 172-173,Bit per camera slot: OK.,state at scenario start,initial
+14,0.18,2026-11-19T09:17:48.971,VIS->PLC,CameraRequiredMask,,1,IR 176-177,Camera slots used by the active program.,state at scenario start,initial
+15,0.18,2026-11-19T09:17:48.971,VIS->PLC,CameraIdentityOKMask,,1,IR 178-179,Slot serial matches the station manifest (binding).,state at scenario start,initial
+16,0.19,2026-11-19T09:17:48.971,VIS->PLC,InterfaceVersion,,256,IR 198-199,16#0100,state at scenario start,initial
+17,0.72,2026-11-19T09:17:48.972,PLC->VIS,InterfaceVersionExpected,,256,HR 62-63,16#0100,state at scenario start,initial
+18,0.77,2026-11-19T09:17:48.972,SIM,,,,,,"device before: Online 0, TriggerEnable off; PLC heartbeat lost; interface version mismatch; web owner before: None",step
+19,1.36,2026-11-19T09:17:48.972,PLC->VIS,PLC_Heartbeat,0,1,HR 2-3,PLC increments it every 100-250 ms.,"A: take the output assembly (InterfaceVersionExpected 16#0100, heartbeat, TriggerEnable 0)",heartbeat
+20,1.36,2026-11-19T09:17:48.972,PLC->VIS,InterfaceVersionExpected,0,256,HR 62-63,16#0100,"A: take the output assembly (InterfaceVersionExpected 16#0100, heartbeat, TriggerEnable 0)",
+21,26.29,2026-11-19T09:17:48.997,VIS->PLC,Online,0,1,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+22,26.29,2026-11-19T09:17:48.997,VIS->PLC,PLCHeartbeatOK,0,1,IR 1.11,PLC heartbeat is changing.,,
+23,26.29,2026-11-19T09:17:48.997,VIS->PLC,NotReadyReasons,3076,4,IR 2-3,TriggerEnable off,,
+24,26.29,2026-11-19T09:17:48.997,VIS->PLC,OfflineReason,2,0,IR 4-5,online,,
+25,26.29,2026-11-19T09:17:48.997,VIS->PLC,VisionStatePackML,2,4,IR 6-7,IDLE,,
+26,26.29,2026-11-19T09:17:48.997,VIS->PLC,HeartbeatEcho,0,1,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+27,27.29,2026-11-19T09:17:48.998,SIM,PASS,,,,,CHECK PASS: first write accepted: this master owns the output assembly,check
+28,27.33,2026-11-19T09:17:48.998,SIM,PASS,,,,,CHECK PASS: PLCHeartbeatOK after the first heartbeat changes (24 ms),check
+29,28.37,2026-11-19T09:17:49.000,SIM,PASS,,,,,CHECK PASS: InterfaceVersion 16#0100 (16#0100),check
+30,30.07,2026-11-19T09:17:49.001,PLC->VIS,ProgramNumberReq,0,1,HR 4-5,Requested program number 0-999.,D.2 ProgramNumberReq = 1,
+31,30.55,2026-11-19T09:17:49.002,PLC->VIS,ProgramLoadReq,0,1,HR 0.5,Load ProgramNumberReq. Only accepted when not Busy.,D.2 ProgramLoadReq (program 1),
+32,50.22,2026-11-19T09:17:49.021,VIS->PLC,Online,1,0,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+33,50.22,2026-11-19T09:17:49.021,VIS->PLC,ProgramLoading,0,1,IR 1.0,Program load in progress.,,
+34,50.22,2026-11-19T09:17:49.021,VIS->PLC,NotReadyReasons,4,12,IR 2-3,TriggerEnable off; no program / loading,,
+35,50.22,2026-11-19T09:17:49.021,VIS->PLC,OfflineReason,0,4,IR 4-5,program loading,,
+36,50.22,2026-11-19T09:17:49.021,VIS->PLC,VisionStatePackML,4,2,IR 6-7,STOPPED,,
+37,74.09,2026-11-19T09:17:49.045,VIS->PLC,Online,0,1,IR 0.1,"Device online (run mode, not SetOffline, no fault).",,
+38,74.09,2026-11-19T09:17:49.045,VIS->PLC,ProgramLoading,1,0,IR 1.0,Program load in progress.,,
+39,74.09,2026-11-19T09:17:49.045,VIS->PLC,ProgramLoadDone,0,1,IR 1.1,Program loaded and verified.,,
+40,74.09,2026-11-19T09:17:49.045,VIS->PLC,NotReadyReasons,12,4,IR 2-3,TriggerEnable off,,
+41,74.09,2026-11-19T09:17:49.045,VIS->PLC,OfflineReason,4,0,IR 4-5,online,,
+42,74.09,2026-11-19T09:17:49.045,VIS->PLC,VisionStatePackML,2,4,IR 6-7,IDLE,,
+43,74.23,2026-11-19T09:17:49.045,PLC,program verified,,,,,program 1 rev 1 16#9B165F2C verified,aoi
+44,75.26,2026-11-19T09:17:49.048,PLC->VIS,ProgramLoadReq,1,0,HR 0.5,Load ProgramNumberReq. Only accepted when not Busy.,D.5 drop ProgramLoadReq,
+45,92.57,2026-11-19T09:17:49.064,VIS->PLC,ProgramLoadDone,1,0,IR 1.1,Program loaded and verified.,,
+46,92.57,2026-11-19T09:17:49.064,VIS->PLC,VisionHeartbeat,370,371,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+47,93.13,2026-11-19T09:17:49.065,PLC->VIS,TriggerEnable,0,1,HR 0.0,Arms acquisition (hardware line or bit). 0 = inhibit.,D.7 re-arm: TriggerEnable on,
+48,93.21,2026-11-19T09:17:49.065,SIM,PASS,,,,,"CHECK PASS: program 1 loaded, number and signature verified (approved signature from the program list) (program 1 rev 1 16#9B165F2C verified)",check
+49,106.58,2026-11-19T09:17:49.077,PLC->VIS,PLC_Heartbeat,1,2,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+50,108.33,2026-11-19T09:17:49.080,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+51,108.33,2026-11-19T09:17:49.080,VIS->PLC,NotReadyReasons,4,0,IR 2-3,ready (no reason),,
+52,108.33,2026-11-19T09:17:49.080,VIS->PLC,VisionStatePackML,4,6,IR 6-7,EXECUTE,,
+53,108.48,2026-11-19T09:17:49.080,SIM,PASS,,,,,CHECK PASS: TriggerReady after TriggerEnable (15 ms),check
+54,126.49,2026-11-19T09:17:49.097,SIM,PASS,,,,,CHECK PASS: web API reports owner 'modbus' (owner 'modbus'),check

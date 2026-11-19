@@ -1,0 +1,32 @@
+{
+ "base": "http://127.0.0.1:8780",
+ "seconds": 68.2,
+ "log": [
+  "main camera NET-f699c01d8b",
+  "shot 01-cameras",
+  "shot 02-live-view",
+  "shot 03-run-before",
+  "shot 04-setup-camera",
+  "shot 05-captured",
+  "region text: Part area: 1100 x 519 px at 380, 560.",
+  "shot 06-part-marked",
+  "auto-detect rows 60 in 10.0 s; 39 checks ticked",
+  "shot 07-auto-detect",
+  "program number proposed 1",
+  "created in 8.0 s: Program 1 r1 \u201cGrey panel trial\u201d saved as a draft: 39 checks\nEvery check passed on every picture. Inspection time about 275 ms per part.",
+  "shot 08-program-created",
+  "shot 09-run-trial",
+  "shot 10-run-results",
+  "results [(3, 'OK', True, 946.86, None), (2, 'OK', True, 677.64, None), (1, 'OK', True, 834.48, None)]",
+  "station test READY program 1 r 1 draft sig 16#4A7F7058 trial True",
+  "shot 11-studio",
+  "shot 12-programs",
+  "shot 13-plc-tags"
+ ],
+ "problems": [],
+ "program": {
+  "number": 1,
+  "revision": 1,
+  "signature_hex": "16#4A7F7058"
+ }
+}

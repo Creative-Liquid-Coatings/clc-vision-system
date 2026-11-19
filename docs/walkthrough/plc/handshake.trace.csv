@@ -1,0 +1,699 @@
+seq,t_ms,time,dir,tag,old,new,registers,meaning,note,kind
+1,0.01,2026-11-19T09:08:31.787,SIM,,,,,,"scenario handshake: Handshake (4.1.5 B/C): trigger with PartSeq, result, verify, acknowledge",step
+2,0.03,2026-11-19T09:08:31.788,VIS->PLC,SystemReady,,1,IR 0.0,Start-up complete.,state at scenario start,initial
+3,0.03,2026-11-19T09:08:31.788,VIS->PLC,Online,,1,IR 0.1,"Device online (run mode, not SetOffline, no fault).",state at scenario start,initial
+4,0.04,2026-11-19T09:08:31.788,VIS->PLC,TriggerReady,,1,IR 0.2,A trigger now will be inspected.,state at scenario start,initial
+5,0.04,2026-11-19T09:08:31.788,VIS->PLC,CmdReady,,1,IR 0.12,Ready for a command.,state at scenario start,initial
+6,0.05,2026-11-19T09:08:31.788,VIS->PLC,PLCHeartbeatOK,,1,IR 1.11,PLC heartbeat is changing.,state at scenario start,initial
+7,0.06,2026-11-19T09:08:31.788,VIS->PLC,StorageOK,,1,IR 1.13,Evidence storage OK.,state at scenario start,initial
+8,0.08,2026-11-19T09:08:31.788,VIS->PLC,VisionStatePackML,,6,IR 6-7,EXECUTE,state at scenario start,initial
+9,0.08,2026-11-19T09:08:31.788,VIS->PLC,HeartbeatEcho,,2,IR 8-9,Copy of PLC_Heartbeat.,state at scenario start,initial
+10,0.09,2026-11-19T09:08:31.788,VIS->PLC,VisionHeartbeat,,1015,IR 10-11,Counter incremented every 100 ms by the device.,state at scenario start,initial
+11,0.09,2026-11-19T09:08:31.788,VIS->PLC,ActiveProgramNumber,,1,IR 12-13,Active program number.,state at scenario start,initial
+12,0.1,2026-11-19T09:08:31.788,VIS->PLC,ActiveProgramRevision,,1,IR 14-15,Active program revision.,state at scenario start,initial
+13,0.1,2026-11-19T09:08:31.788,VIS->PLC,ActiveProgramSignature,,1249865816,IR 16-17,16#4A7F7058,state at scenario start,initial
+14,0.13,2026-11-19T09:08:31.788,VIS->PLC,Cnt.ChallengeLastPassAge_min,,-1,IR 168-169,Minutes since the last challenge window passed.,state at scenario start,initial
+15,0.13,2026-11-19T09:08:31.788,VIS->PLC,Cnt.CameraStatusMask,,1,IR 172-173,Bit per camera slot: OK.,state at scenario start,initial
+16,0.14,2026-11-19T09:08:31.788,VIS->PLC,CameraRequiredMask,,1,IR 176-177,Camera slots used by the active program.,state at scenario start,initial
+17,0.14,2026-11-19T09:08:31.788,VIS->PLC,CameraIdentityOKMask,,1,IR 178-179,Slot serial matches the station manifest (binding).,state at scenario start,initial
+18,0.15,2026-11-19T09:08:31.788,VIS->PLC,InterfaceVersion,,256,IR 198-199,16#0100,state at scenario start,initial
+19,0.18,2026-11-19T09:08:31.788,PLC->VIS,TriggerEnable,,1,HR 0.0,Arms acquisition (hardware line or bit). 0 = inhibit.,state at scenario start,initial
+20,0.41,2026-11-19T09:08:31.788,PLC->VIS,PLC_Heartbeat,,2,HR 2-3,PLC increments it every 100-250 ms.,state at scenario start,initial
+21,0.43,2026-11-19T09:08:31.788,PLC->VIS,ProgramNumberReq,,1,HR 4-5,Requested program number 0-999.,state at scenario start,initial
+22,0.61,2026-11-19T09:08:31.788,PLC->VIS,InterfaceVersionExpected,,256,HR 62-63,16#0100,state at scenario start,initial
+23,0.65,2026-11-19T09:08:31.788,SIM,,,,,,10 cycles: TriggerReady -> PartSeq -> Trigger -> TriggerAck -> drop Trigger -> ResultValid -> verify -> ResultAck -> ResultValid drops -> drop ResultAck,step
+24,1.61,2026-11-19T09:08:31.789,PLC->VIS,PartSeq,0,1,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 1: PartSeq written before the trigger,
+25,2.44,2026-11-19T09:08:31.790,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 1: Trigger,
+26,11.44,2026-11-19T09:08:31.798,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+27,11.44,2026-11-19T09:08:31.799,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+28,11.44,2026-11-19T09:08:31.799,VIS->PLC,AcqCount,0,1,IR 32-33,Increments per exposure.,,
+29,11.44,2026-11-19T09:08:31.799,VIS->PLC,LatchedPartSeq,0,1,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+30,20.33,2026-11-19T09:08:31.807,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 1: drop Trigger after TriggerAck,
+31,34.03,2026-11-19T09:08:31.821,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+32,34.03,2026-11-19T09:08:31.821,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+33,34.03,2026-11-19T09:08:31.821,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+34,40.38,2026-11-19T09:08:31.827,VIS->PLC,VisionHeartbeat,1015,1016,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+35,73.1,2026-11-19T09:08:31.861,PLC->VIS,PLC_Heartbeat,2,3,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+36,87.75,2026-11-19T09:08:31.875,VIS->PLC,HeartbeatEcho,2,3,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+37,149.47,2026-11-19T09:08:31.937,VIS->PLC,VisionHeartbeat,1016,1017,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+38,164.18,2026-11-19T09:08:31.952,PLC->VIS,PLC_Heartbeat,3,4,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+39,181.3,2026-11-19T09:08:31.969,VIS->PLC,HeartbeatEcho,3,4,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+40,239.28,2026-11-19T09:08:32.027,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+41,260.0,2026-11-19T09:08:32.047,VIS->PLC,VisionHeartbeat,1017,1018,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+42,274.94,2026-11-19T09:08:32.062,PLC->VIS,PLC_Heartbeat,4,5,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+43,288.7,2026-11-19T09:08:32.076,VIS->PLC,HeartbeatEcho,4,5,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+44,367.04,2026-11-19T09:08:32.154,PLC->VIS,PLC_Heartbeat,5,6,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+45,367.75,2026-11-19T09:08:32.156,VIS->PLC,VisionHeartbeat,1018,1019,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+46,382.1,2026-11-19T09:08:32.170,VIS->PLC,HeartbeatEcho,5,6,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+47,496.58,2026-11-19T09:08:32.284,PLC->VIS,PLC_Heartbeat,6,7,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+48,502.94,2026-11-19T09:08:32.290,VIS->PLC,VisionHeartbeat,1019,1020,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+49,509.54,2026-11-19T09:08:32.296,VIS->PLC,HeartbeatEcho,6,7,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+50,569.0,2026-11-19T09:08:32.357,PLC->VIS,PLC_Heartbeat,7,8,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+51,584.65,2026-11-19T09:08:32.372,VIS->PLC,HeartbeatEcho,7,8,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+52,584.65,2026-11-19T09:08:32.372,VIS->PLC,VisionHeartbeat,1020,1021,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+53,662.47,2026-11-19T09:08:32.450,PLC->VIS,PLC_Heartbeat,8,9,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+54,679.95,2026-11-19T09:08:32.467,VIS->PLC,HeartbeatEcho,8,9,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+55,694.9,2026-11-19T09:08:32.482,VIS->PLC,VisionHeartbeat,1021,1022,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+56,773.22,2026-11-19T09:08:32.560,PLC->VIS,PLC_Heartbeat,9,10,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+57,789.88,2026-11-19T09:08:32.577,VIS->PLC,HeartbeatEcho,9,10,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+58,805.28,2026-11-19T09:08:32.593,VIS->PLC,VisionHeartbeat,1022,1023,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+59,866.45,2026-11-19T09:08:32.654,PLC->VIS,PLC_Heartbeat,10,11,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+60,882.24,2026-11-19T09:08:32.670,VIS->PLC,HeartbeatEcho,10,11,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+61,918.78,2026-11-19T09:08:32.706,VIS->PLC,VisionHeartbeat,1023,1024,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+62,959.74,2026-11-19T09:08:32.747,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+63,959.74,2026-11-19T09:08:32.747,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+64,959.74,2026-11-19T09:08:32.747,VIS->PLC,ResultToggle,0,1,IR 0.7,Inverts with every new result.,,
+65,959.74,2026-11-19T09:08:32.747,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+66,959.74,2026-11-19T09:08:32.747,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+67,959.74,2026-11-19T09:08:32.747,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+68,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.PartSeqEcho,0,1,IR 36-37,PartSeq of the presented result.,,
+69,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.InspectionID,0,4,IR 38-39,"Unique, increasing; key to the evidence images.",,
+70,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.ProgramNumber,0,1,IR 40-41,Program that produced the result.,,
+71,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.ProgramSignature,0,1249865816,IR 42-43,16#4A7F7058,,
+72,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.TotalStatusCode,0,6,IR 46-47,TEST,,
+73,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.CycleTime_ms,0,870,IR 56-57,Trigger to result.,,
+74,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.ProcessTime_ms,0,326,IR 58-59,Processing time.,,
+75,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.Timestamp_us,0,1795097312680000,IR 60-63,2026-11-19T14:08:32.680+00:00,,
+76,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.PoseX_mm,0,912,IR 72-73,Part pose X.,,
+77,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.PoseY_mm,0,822,IR 74-75,Part pose Y.,,
+78,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.PoseTheta_deg,0,-0.00563,IR 76-77,Part pose angle.,,
+79,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.PoseScore,0,0.9942,IR 78-79,Locator score.,,
+80,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.CheckStatus,[],"[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]",IR 80-95,"1=OK, 2=OK, 3=OK, 4=OK, 5=OK, 6=OK, 7=OK, 8=OK, 9=OK, 10=OK, 11=OK, 12=OK, 13=OK, 14=OK, 15=OK, 16=OK, 17=OK, 18=OK, 19=OK, 20=OK, 21=OK, 22=OK, 23=OK, 24=OK, 25=OK, 26=OK, 27=OK, 28=OK, 29=OK, 30=OK, 31=OK, 32=OK",,
+81,959.74,2026-11-19T09:08:32.747,VIS->PLC,Res.CheckValue,[],"[101.8,0.9942]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+82,961.39,2026-11-19T09:08:32.749,VIS->PLC,Res.CheckValue,"[101.8,0.9942]","[101.8,0.9942,723,170,160,533,105,63,58,56,207,73,77,381,110,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+83,961.39,2026-11-19T09:08:32.749,VIS->PLC,Cnt.ResultQueueDepth,0,1,IR 166-167,Results waiting for delivery.,,
+84,961.39,2026-11-19T09:08:32.749,VIS->PLC,Res_CameraMask,0,1,IR 182-183,Slots that contributed to the presented result.,,
+85,961.58,2026-11-19T09:08:32.749,PLC,result latched,,4,,,"part 1: REJECT (TotalStatusCode 6 TEST, inspection 4)",aoi
+86,962.17,2026-11-19T09:08:32.750,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+87,976.32,2026-11-19T09:08:32.764,PLC->VIS,PLC_Heartbeat,11,12,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+88,977.01,2026-11-19T09:08:32.765,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+89,977.01,2026-11-19T09:08:32.765,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+90,977.01,2026-11-19T09:08:32.765,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+91,977.49,2026-11-19T09:08:32.765,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+92,991.33,2026-11-19T09:08:32.779,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+93,991.33,2026-11-19T09:08:32.779,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+94,991.33,2026-11-19T09:08:32.779,VIS->PLC,HeartbeatEcho,11,12,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+95,991.97,2026-11-19T09:08:32.779,PLC->VIS,PartSeq,1,2,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 2: PartSeq written before the trigger,
+96,993.16,2026-11-19T09:08:32.781,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 2: Trigger,
+97,1007.1,2026-11-19T09:08:32.794,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+98,1007.1,2026-11-19T09:08:32.794,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+99,1007.1,2026-11-19T09:08:32.794,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+100,1007.1,2026-11-19T09:08:32.794,VIS->PLC,AcqCount,1,2,IR 32-33,Increments per exposure.,,
+101,1007.1,2026-11-19T09:08:32.794,VIS->PLC,LatchedPartSeq,1,2,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+102,1013.11,2026-11-19T09:08:32.801,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 2: drop Trigger after TriggerAck,
+103,1038.36,2026-11-19T09:08:32.826,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+104,1038.36,2026-11-19T09:08:32.826,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+105,1038.36,2026-11-19T09:08:32.826,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+106,1038.36,2026-11-19T09:08:32.826,VIS->PLC,VisionHeartbeat,1024,1025,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+107,1069.03,2026-11-19T09:08:32.857,PLC->VIS,PLC_Heartbeat,12,13,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+108,1085.15,2026-11-19T09:08:32.872,VIS->PLC,HeartbeatEcho,12,13,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+109,1129.91,2026-11-19T09:08:32.918,VIS->PLC,VisionHeartbeat,1025,1026,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+110,1176.52,2026-11-19T09:08:32.963,PLC->VIS,PLC_Heartbeat,13,14,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+111,1192.0,2026-11-19T09:08:32.979,VIS->PLC,HeartbeatEcho,13,14,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+112,1235.44,2026-11-19T09:08:33.023,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+113,1255.54,2026-11-19T09:08:33.042,VIS->PLC,VisionHeartbeat,1026,1027,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+114,1270.45,2026-11-19T09:08:33.058,PLC->VIS,PLC_Heartbeat,14,15,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+115,1285.53,2026-11-19T09:08:33.073,VIS->PLC,HeartbeatEcho,14,15,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+116,1361.49,2026-11-19T09:08:33.149,PLC->VIS,PLC_Heartbeat,15,16,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+117,1377.22,2026-11-19T09:08:33.165,VIS->PLC,HeartbeatEcho,15,16,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+118,1377.22,2026-11-19T09:08:33.165,VIS->PLC,VisionHeartbeat,1027,1028,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+119,1507.7,2026-11-19T09:08:33.295,VIS->PLC,VisionHeartbeat,1028,1029,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+120,1510.16,2026-11-19T09:08:33.298,PLC->VIS,PLC_Heartbeat,16,17,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+121,1516.99,2026-11-19T09:08:33.304,VIS->PLC,HeartbeatEcho,16,17,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+122,1565.43,2026-11-19T09:08:33.353,PLC->VIS,PLC_Heartbeat,17,18,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+123,1582.15,2026-11-19T09:08:33.370,VIS->PLC,HeartbeatEcho,17,18,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+124,1597.2,2026-11-19T09:08:33.384,VIS->PLC,VisionHeartbeat,1029,1030,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+125,1673.16,2026-11-19T09:08:33.461,PLC->VIS,PLC_Heartbeat,18,19,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+126,1689.4,2026-11-19T09:08:33.477,VIS->PLC,HeartbeatEcho,18,19,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+127,1706.31,2026-11-19T09:08:33.494,VIS->PLC,VisionHeartbeat,1030,1031,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+128,1766.65,2026-11-19T09:08:33.554,PLC->VIS,PLC_Heartbeat,19,20,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+129,1781.4,2026-11-19T09:08:33.569,VIS->PLC,HeartbeatEcho,19,20,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+130,1813.74,2026-11-19T09:08:33.601,VIS->PLC,VisionHeartbeat,1031,1032,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+131,1885.07,2026-11-19T09:08:33.673,PLC->VIS,PLC_Heartbeat,20,21,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+132,1910.94,2026-11-19T09:08:33.698,VIS->PLC,HeartbeatEcho,20,21,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+133,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+134,1936.6,2026-11-19T09:08:33.724,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+135,1936.6,2026-11-19T09:08:33.724,VIS->PLC,ResultToggle,1,0,IR 0.7,Inverts with every new result.,,
+136,1936.6,2026-11-19T09:08:33.724,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+137,1936.6,2026-11-19T09:08:33.724,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+138,1936.6,2026-11-19T09:08:33.724,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+139,1936.6,2026-11-19T09:08:33.724,VIS->PLC,VisionHeartbeat,1032,1033,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+140,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.PartSeqEcho,1,2,IR 36-37,PartSeq of the presented result.,,
+141,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.InspectionID,4,5,IR 38-39,"Unique, increasing; key to the evidence images.",,
+142,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.CycleTime_ms,870,843,IR 56-57,Trigger to result.,,
+143,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.ProcessTime_ms,326,280,IR 58-59,Processing time.,,
+144,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.Timestamp_us,1795097312680000,1795097313653000,IR 60-63,2026-11-19T14:08:33.653+00:00,,
+145,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+146,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+147,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.PoseTheta_deg,-0.00563,-0.005526,IR 76-77,Part pose angle.,,
+148,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.PoseScore,0.9942,0.9942,IR 78-79,Locator score.,,
+149,1936.6,2026-11-19T09:08:33.724,VIS->PLC,Res.CheckValue,"[101.8,0.9942,723,170,160,533,105,63,58,56,207,73,77,381,110,40]","[102.1,0.9942,723,170,160,533,105,63,58,56,207,73,77,381,110,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+150,1937.73,2026-11-19T09:08:33.725,VIS->PLC,Res.CheckValue,"[102.1,0.9942,723,170,160,533,105,63,58,56,207,73,77,381,110,40]","[102.1,0.9942,721,170,162,529,106,64,56,56,213,74,81,387,113,38]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+151,1937.88,2026-11-19T09:08:33.725,PLC,result latched,,5,,,"part 2: REJECT (TotalStatusCode 6 TEST, inspection 5)",aoi
+152,1938.26,2026-11-19T09:08:33.725,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+153,1953.57,2026-11-19T09:08:33.741,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+154,1953.57,2026-11-19T09:08:33.741,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+155,1953.57,2026-11-19T09:08:33.741,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+156,1954.14,2026-11-19T09:08:33.741,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+157,1967.58,2026-11-19T09:08:33.755,PLC->VIS,PLC_Heartbeat,21,22,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+158,1969.25,2026-11-19T09:08:33.756,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+159,1969.25,2026-11-19T09:08:33.756,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+160,1970.1,2026-11-19T09:08:33.758,PLC->VIS,PartSeq,2,3,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 3: PartSeq written before the trigger,
+161,1970.93,2026-11-19T09:08:33.759,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 3: Trigger,
+162,1985.53,2026-11-19T09:08:33.773,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+163,1985.53,2026-11-19T09:08:33.773,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+164,1985.53,2026-11-19T09:08:33.773,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+165,1985.53,2026-11-19T09:08:33.773,VIS->PLC,HeartbeatEcho,21,22,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+166,1985.53,2026-11-19T09:08:33.773,VIS->PLC,AcqCount,2,3,IR 32-33,Increments per exposure.,,
+167,1985.53,2026-11-19T09:08:33.773,VIS->PLC,LatchedPartSeq,2,3,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+168,1991.9,2026-11-19T09:08:33.780,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 3: drop Trigger after TriggerAck,
+169,2013.32,2026-11-19T09:08:33.801,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+170,2013.32,2026-11-19T09:08:33.801,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+171,2013.32,2026-11-19T09:08:33.801,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+172,2030.09,2026-11-19T09:08:33.818,VIS->PLC,VisionHeartbeat,1033,1034,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+173,2075.44,2026-11-19T09:08:33.863,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+174,2076.25,2026-11-19T09:08:33.863,PLC->VIS,PLC_Heartbeat,22,23,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+175,2092.59,2026-11-19T09:08:33.880,VIS->PLC,HeartbeatEcho,22,23,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+176,2138.58,2026-11-19T09:08:33.926,VIS->PLC,VisionHeartbeat,1034,1035,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+177,2169.89,2026-11-19T09:08:33.958,PLC->VIS,PLC_Heartbeat,23,24,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+178,2186.93,2026-11-19T09:08:33.975,VIS->PLC,HeartbeatEcho,23,24,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+179,2249.46,2026-11-19T09:08:34.036,VIS->PLC,VisionHeartbeat,1035,1036,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+180,2263.31,2026-11-19T09:08:34.051,PLC->VIS,PLC_Heartbeat,24,25,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+181,2280.74,2026-11-19T09:08:34.068,VIS->PLC,HeartbeatEcho,24,25,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+182,2360.55,2026-11-19T09:08:34.148,VIS->PLC,VisionHeartbeat,1036,1037,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+183,2373.31,2026-11-19T09:08:34.161,PLC->VIS,PLC_Heartbeat,25,26,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+184,2387.9,2026-11-19T09:08:34.176,VIS->PLC,HeartbeatEcho,25,26,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+185,2467.82,2026-11-19T09:08:34.255,PLC->VIS,PLC_Heartbeat,26,27,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+186,2468.41,2026-11-19T09:08:34.256,VIS->PLC,VisionHeartbeat,1037,1038,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+187,2483.2,2026-11-19T09:08:34.271,VIS->PLC,HeartbeatEcho,26,27,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+188,2574.65,2026-11-19T09:08:34.362,PLC->VIS,PLC_Heartbeat,27,28,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+189,2592.55,2026-11-19T09:08:34.380,VIS->PLC,HeartbeatEcho,27,28,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+190,2592.55,2026-11-19T09:08:34.380,VIS->PLC,VisionHeartbeat,1038,1039,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+191,2669.76,2026-11-19T09:08:34.457,PLC->VIS,PLC_Heartbeat,28,29,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+192,2685.27,2026-11-19T09:08:34.473,VIS->PLC,HeartbeatEcho,28,29,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+193,2701.33,2026-11-19T09:08:34.489,VIS->PLC,VisionHeartbeat,1039,1040,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+194,2762.09,2026-11-19T09:08:34.550,PLC->VIS,PLC_Heartbeat,29,30,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+195,2793.93,2026-11-19T09:08:34.582,VIS->PLC,HeartbeatEcho,29,30,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+196,2836.24,2026-11-19T09:08:34.624,VIS->PLC,VisionHeartbeat,1040,1041,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+197,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+198,2872.34,2026-11-19T09:08:34.660,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+199,2872.34,2026-11-19T09:08:34.660,VIS->PLC,ResultToggle,0,1,IR 0.7,Inverts with every new result.,,
+200,2872.34,2026-11-19T09:08:34.660,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+201,2872.34,2026-11-19T09:08:34.660,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+202,2872.34,2026-11-19T09:08:34.660,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+203,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.PartSeqEcho,2,3,IR 36-37,PartSeq of the presented result.,,
+204,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.InspectionID,5,6,IR 38-39,"Unique, increasing; key to the evidence images.",,
+205,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.CycleTime_ms,843,773,IR 56-57,Trigger to result.,,
+206,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.ProcessTime_ms,280,315,IR 58-59,Processing time.,,
+207,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.Timestamp_us,1795097313653000,1795097314555000,IR 60-63,2026-11-19T14:08:34.555+00:00,,
+208,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+209,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+210,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.PoseTheta_deg,-0.005526,-0.006163,IR 76-77,Part pose angle.,,
+211,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.PoseScore,0.9942,0.9942,IR 78-79,Locator score.,,
+212,2872.34,2026-11-19T09:08:34.660,VIS->PLC,Res.CheckValue,"[102.1,0.9942,721,170,162,529,106,64,56,56,213,74,81,387,113,38]","[101.8,0.9942,721,170,162,529,106,64,56,56,213,74,81,387,113,38]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+213,2874.25,2026-11-19T09:08:34.662,VIS->PLC,Res.CheckValue,"[101.8,0.9942,721,170,162,529,106,64,56,56,213,74,81,387,113,38]","[101.8,0.9942,719,172,165,544,102,63,60,58,189,75,83,396,115,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+214,2874.37,2026-11-19T09:08:34.662,PLC,result latched,,6,,,"part 3: REJECT (TotalStatusCode 6 TEST, inspection 6)",aoi
+215,2875.0,2026-11-19T09:08:34.663,PLC->VIS,PLC_Heartbeat,30,31,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+216,2875.38,2026-11-19T09:08:34.663,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+217,2888.87,2026-11-19T09:08:34.677,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+218,2888.87,2026-11-19T09:08:34.677,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+219,2888.87,2026-11-19T09:08:34.677,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+220,2888.87,2026-11-19T09:08:34.677,VIS->PLC,HeartbeatEcho,30,31,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+221,2889.29,2026-11-19T09:08:34.677,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+222,2903.82,2026-11-19T09:08:34.692,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+223,2903.82,2026-11-19T09:08:34.692,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+224,2904.31,2026-11-19T09:08:34.692,PLC->VIS,PartSeq,3,4,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 4: PartSeq written before the trigger,
+225,2905.35,2026-11-19T09:08:34.692,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 4: Trigger,
+226,2919.83,2026-11-19T09:08:34.707,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+227,2919.83,2026-11-19T09:08:34.707,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+228,2919.83,2026-11-19T09:08:34.707,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+229,2919.83,2026-11-19T09:08:34.707,VIS->PLC,AcqCount,3,4,IR 32-33,Increments per exposure.,,
+230,2919.83,2026-11-19T09:08:34.707,VIS->PLC,LatchedPartSeq,3,4,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+231,2926.96,2026-11-19T09:08:34.715,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 4: drop Trigger after TriggerAck,
+232,2935.37,2026-11-19T09:08:34.723,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+233,2935.37,2026-11-19T09:08:34.723,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+234,2935.37,2026-11-19T09:08:34.723,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+235,2935.37,2026-11-19T09:08:34.723,VIS->PLC,VisionHeartbeat,1041,1042,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+236,2966.14,2026-11-19T09:08:34.754,PLC->VIS,PLC_Heartbeat,31,32,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+237,2983.72,2026-11-19T09:08:34.771,VIS->PLC,HeartbeatEcho,31,32,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+238,3042.98,2026-11-19T09:08:34.830,VIS->PLC,VisionHeartbeat,1042,1043,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+239,3090.28,2026-11-19T09:08:34.878,PLC->VIS,PLC_Heartbeat,32,33,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+240,3091.63,2026-11-19T09:08:34.879,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+241,3107.14,2026-11-19T09:08:34.894,VIS->PLC,HeartbeatEcho,32,33,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+242,3151.42,2026-11-19T09:08:34.939,VIS->PLC,VisionHeartbeat,1043,1044,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+243,3168.28,2026-11-19T09:08:34.956,PLC->VIS,PLC_Heartbeat,33,34,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+244,3184.62,2026-11-19T09:08:34.972,VIS->PLC,HeartbeatEcho,33,34,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+245,3260.18,2026-11-19T09:08:35.048,VIS->PLC,VisionHeartbeat,1044,1045,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+246,3275.91,2026-11-19T09:08:35.063,PLC->VIS,PLC_Heartbeat,34,35,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+247,3293.9,2026-11-19T09:08:35.082,VIS->PLC,HeartbeatEcho,34,35,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+248,3372.22,2026-11-19T09:08:35.159,PLC->VIS,PLC_Heartbeat,35,36,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+249,3380.28,2026-11-19T09:08:35.168,VIS->PLC,VisionHeartbeat,1045,1046,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+250,3390.54,2026-11-19T09:08:35.178,VIS->PLC,HeartbeatEcho,35,36,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+251,3463.54,2026-11-19T09:08:35.251,PLC->VIS,PLC_Heartbeat,36,37,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+252,3478.05,2026-11-19T09:08:35.266,VIS->PLC,HeartbeatEcho,36,37,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+253,3478.05,2026-11-19T09:08:35.266,VIS->PLC,VisionHeartbeat,1046,1047,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+254,3586.63,2026-11-19T09:08:35.374,PLC->VIS,PLC_Heartbeat,37,38,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+255,3602.79,2026-11-19T09:08:35.389,VIS->PLC,HeartbeatEcho,37,38,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+256,3602.79,2026-11-19T09:08:35.389,VIS->PLC,VisionHeartbeat,1047,1048,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+257,3665.91,2026-11-19T09:08:35.453,PLC->VIS,PLC_Heartbeat,38,39,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+258,3680.7,2026-11-19T09:08:35.469,VIS->PLC,HeartbeatEcho,38,39,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+259,3711.36,2026-11-19T09:08:35.499,VIS->PLC,VisionHeartbeat,1048,1049,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+260,3773.55,2026-11-19T09:08:35.561,PLC->VIS,PLC_Heartbeat,39,40,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+261,3790.45,2026-11-19T09:08:35.578,VIS->PLC,HeartbeatEcho,39,40,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+262,3855.65,2026-11-19T09:08:35.643,VIS->PLC,VisionHeartbeat,1049,1050,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+263,3876.1,2026-11-19T09:08:35.663,PLC->VIS,PLC_Heartbeat,40,41,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+264,3902.43,2026-11-19T09:08:35.690,VIS->PLC,HeartbeatEcho,40,41,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+265,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+266,3925.19,2026-11-19T09:08:35.713,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+267,3925.19,2026-11-19T09:08:35.713,VIS->PLC,ResultToggle,1,0,IR 0.7,Inverts with every new result.,,
+268,3925.19,2026-11-19T09:08:35.713,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+269,3925.19,2026-11-19T09:08:35.713,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+270,3925.19,2026-11-19T09:08:35.713,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+271,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.PartSeqEcho,3,4,IR 36-37,PartSeq of the presented result.,,
+272,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.InspectionID,6,7,IR 38-39,"Unique, increasing; key to the evidence images.",,
+273,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.CycleTime_ms,773,894,IR 56-57,Trigger to result.,,
+274,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.ProcessTime_ms,315,360,IR 58-59,Processing time.,,
+275,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.Timestamp_us,1795097314555000,1795097315618000,IR 60-63,2026-11-19T14:08:35.618+00:00,,
+276,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+277,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+278,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.PoseTheta_deg,-0.006163,-0.006304,IR 76-77,Part pose angle.,,
+279,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.PoseScore,0.9942,0.9941,IR 78-79,Locator score.,,
+280,3925.19,2026-11-19T09:08:35.713,VIS->PLC,Res.CheckValue,"[101.8,0.9942,719,172,165,544,102,63,60,58,189,75,83,396,115,40]","[101.9,0.9941,719,172,165,544,102,63,60,58,189,75,83,396,115,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+281,3926.07,2026-11-19T09:08:35.714,VIS->PLC,Res.CheckValue,"[101.9,0.9941,719,172,165,544,102,63,60,58,189,75,83,396,115,40]","[101.9,0.9941,716,167,159,546,105,66,55,56,202,78,80,402,109,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+282,3926.18,2026-11-19T09:08:35.714,PLC,result latched,,7,,,"part 4: REJECT (TotalStatusCode 6 TEST, inspection 7)",aoi
+283,3926.45,2026-11-19T09:08:35.714,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+284,3944.72,2026-11-19T09:08:35.732,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+285,3944.72,2026-11-19T09:08:35.732,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+286,3944.72,2026-11-19T09:08:35.732,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+287,3944.72,2026-11-19T09:08:35.732,VIS->PLC,VisionHeartbeat,1050,1051,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+288,3945.39,2026-11-19T09:08:35.733,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+289,3960.05,2026-11-19T09:08:35.748,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+290,3960.05,2026-11-19T09:08:35.748,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+291,3960.7,2026-11-19T09:08:35.749,PLC->VIS,PartSeq,4,5,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 5: PartSeq written before the trigger,
+292,3961.76,2026-11-19T09:08:35.750,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 5: Trigger,
+293,3980.51,2026-11-19T09:08:35.768,PLC->VIS,PLC_Heartbeat,41,42,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+294,3985.76,2026-11-19T09:08:35.774,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+295,3985.76,2026-11-19T09:08:35.774,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+296,3985.76,2026-11-19T09:08:35.774,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+297,3985.76,2026-11-19T09:08:35.774,VIS->PLC,AcqCount,4,5,IR 32-33,Increments per exposure.,,
+298,3985.76,2026-11-19T09:08:35.774,VIS->PLC,LatchedPartSeq,4,5,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+299,3987.6,2026-11-19T09:08:35.775,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 5: drop Trigger after TriggerAck,
+300,4009.62,2026-11-19T09:08:35.796,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+301,4009.62,2026-11-19T09:08:35.796,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+302,4009.62,2026-11-19T09:08:35.796,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+303,4009.62,2026-11-19T09:08:35.796,VIS->PLC,HeartbeatEcho,41,42,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+304,4052.66,2026-11-19T09:08:35.840,VIS->PLC,VisionHeartbeat,1051,1052,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+305,4068.96,2026-11-19T09:08:35.857,PLC->VIS,PLC_Heartbeat,42,43,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+306,4086.33,2026-11-19T09:08:35.874,VIS->PLC,HeartbeatEcho,42,43,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+307,4112.76,2026-11-19T09:08:35.900,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+308,4162.35,2026-11-19T09:08:35.950,PLC->VIS,PLC_Heartbeat,43,44,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+309,4162.71,2026-11-19T09:08:35.950,VIS->PLC,VisionHeartbeat,1052,1053,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+310,4178.94,2026-11-19T09:08:35.966,VIS->PLC,HeartbeatEcho,43,44,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+311,4273.46,2026-11-19T09:08:36.061,PLC->VIS,PLC_Heartbeat,44,45,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+312,4274.13,2026-11-19T09:08:36.061,VIS->PLC,VisionHeartbeat,1053,1054,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+313,4289.62,2026-11-19T09:08:36.077,VIS->PLC,HeartbeatEcho,44,45,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+314,4373.9,2026-11-19T09:08:36.161,PLC->VIS,PLC_Heartbeat,45,46,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+315,4382.23,2026-11-19T09:08:36.169,VIS->PLC,HeartbeatEcho,45,46,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+316,4382.23,2026-11-19T09:08:36.169,VIS->PLC,VisionHeartbeat,1054,1055,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+317,4474.93,2026-11-19T09:08:36.262,PLC->VIS,PLC_Heartbeat,46,47,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+318,4491.74,2026-11-19T09:08:36.279,VIS->PLC,HeartbeatEcho,46,47,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+319,4491.74,2026-11-19T09:08:36.279,VIS->PLC,VisionHeartbeat,1055,1056,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+320,4569.99,2026-11-19T09:08:36.358,PLC->VIS,PLC_Heartbeat,47,48,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+321,4585.55,2026-11-19T09:08:36.373,VIS->PLC,HeartbeatEcho,47,48,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+322,4617.99,2026-11-19T09:08:36.405,VIS->PLC,VisionHeartbeat,1056,1057,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+323,4663.09,2026-11-19T09:08:36.451,PLC->VIS,PLC_Heartbeat,48,49,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+324,4678.08,2026-11-19T09:08:36.465,VIS->PLC,HeartbeatEcho,48,49,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+325,4710.01,2026-11-19T09:08:36.498,VIS->PLC,VisionHeartbeat,1057,1058,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+326,4774.42,2026-11-19T09:08:36.562,PLC->VIS,PLC_Heartbeat,49,50,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+327,4812.5,2026-11-19T09:08:36.600,VIS->PLC,HeartbeatEcho,49,50,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+328,4843.7,2026-11-19T09:08:36.632,VIS->PLC,VisionHeartbeat,1058,1059,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+329,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+330,4881.84,2026-11-19T09:08:36.670,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+331,4881.84,2026-11-19T09:08:36.670,VIS->PLC,ResultToggle,0,1,IR 0.7,Inverts with every new result.,,
+332,4881.84,2026-11-19T09:08:36.670,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+333,4881.84,2026-11-19T09:08:36.670,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+334,4881.84,2026-11-19T09:08:36.670,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+335,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.PartSeqEcho,4,5,IR 36-37,PartSeq of the presented result.,,
+336,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.InspectionID,7,8,IR 38-39,"Unique, increasing; key to the evidence images.",,
+337,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.CycleTime_ms,894,799,IR 56-57,Trigger to result.,,
+338,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.ProcessTime_ms,360,337,IR 58-59,Processing time.,,
+339,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.Timestamp_us,1795097315618000,1795097316578000,IR 60-63,2026-11-19T14:08:36.578+00:00,,
+340,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+341,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+342,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.PoseTheta_deg,-0.006304,-0.005917,IR 76-77,Part pose angle.,,
+343,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.PoseScore,0.9941,0.9942,IR 78-79,Locator score.,,
+344,4881.84,2026-11-19T09:08:36.670,VIS->PLC,Res.CheckValue,"[101.9,0.9941,716,167,159,546,105,66,55,56,202,78,80,402,109,40]","[101.8,0.9942,716,167,159,546,105,66,55,56,202,78,80,402,109,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+345,4885.12,2026-11-19T09:08:36.673,VIS->PLC,Res.CheckValue,"[101.8,0.9942,716,167,159,546,105,66,55,56,202,78,80,402,109,40]","[101.8,0.9942,722,170,161,540,107,63,59,61,200,76,76,382,105,38]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+346,4885.27,2026-11-19T09:08:36.673,PLC,result latched,,8,,,"part 5: REJECT (TotalStatusCode 6 TEST, inspection 8)",aoi
+347,4885.88,2026-11-19T09:08:36.674,PLC->VIS,PLC_Heartbeat,50,51,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+348,4886.74,2026-11-19T09:08:36.674,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+349,4897.96,2026-11-19T09:08:36.685,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+350,4897.96,2026-11-19T09:08:36.685,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+351,4897.96,2026-11-19T09:08:36.685,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+352,4897.96,2026-11-19T09:08:36.685,VIS->PLC,HeartbeatEcho,50,51,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+353,4898.62,2026-11-19T09:08:36.686,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+354,4914.64,2026-11-19T09:08:36.702,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+355,4914.64,2026-11-19T09:08:36.702,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+356,4917.03,2026-11-19T09:08:36.704,PLC->VIS,PartSeq,5,6,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 6: PartSeq written before the trigger,
+357,4918.14,2026-11-19T09:08:36.705,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 6: Trigger,
+358,4931.13,2026-11-19T09:08:36.718,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+359,4931.13,2026-11-19T09:08:36.718,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+360,4931.13,2026-11-19T09:08:36.718,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+361,4931.13,2026-11-19T09:08:36.718,VIS->PLC,AcqCount,5,6,IR 32-33,Increments per exposure.,,
+362,4931.13,2026-11-19T09:08:36.718,VIS->PLC,LatchedPartSeq,5,6,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+363,4938.97,2026-11-19T09:08:36.726,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 6: drop Trigger after TriggerAck,
+364,4954.74,2026-11-19T09:08:36.742,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+365,4954.74,2026-11-19T09:08:36.742,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+366,4954.74,2026-11-19T09:08:36.742,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+367,4954.74,2026-11-19T09:08:36.742,VIS->PLC,VisionHeartbeat,1059,1060,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+368,4961.63,2026-11-19T09:08:36.749,PLC->VIS,PLC_Heartbeat,51,52,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+369,4978.09,2026-11-19T09:08:36.765,VIS->PLC,HeartbeatEcho,51,52,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+370,5056.04,2026-11-19T09:08:36.844,VIS->PLC,VisionHeartbeat,1060,1061,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+371,5070.23,2026-11-19T09:08:36.857,PLC->VIS,PLC_Heartbeat,52,53,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+372,5086.99,2026-11-19T09:08:36.874,VIS->PLC,HeartbeatEcho,52,53,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+373,5162.88,2026-11-19T09:08:36.950,PLC->VIS,PLC_Heartbeat,53,54,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+374,5164.05,2026-11-19T09:08:36.951,VIS->PLC,HeartbeatEcho,53,54,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+375,5164.05,2026-11-19T09:08:36.951,VIS->PLC,VisionHeartbeat,1061,1062,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+376,5272.63,2026-11-19T09:08:37.060,PLC->VIS,PLC_Heartbeat,54,55,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+377,5273.2,2026-11-19T09:08:37.060,VIS->PLC,VisionHeartbeat,1062,1063,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+378,5290.04,2026-11-19T09:08:37.078,VIS->PLC,HeartbeatEcho,54,55,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+379,5375.2,2026-11-19T09:08:37.163,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+380,5375.96,2026-11-19T09:08:37.163,PLC->VIS,PLC_Heartbeat,55,56,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+381,5381.2,2026-11-19T09:08:37.169,VIS->PLC,HeartbeatEcho,55,56,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+382,5381.2,2026-11-19T09:08:37.169,VIS->PLC,VisionHeartbeat,1063,1064,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+383,5473.57,2026-11-19T09:08:37.261,PLC->VIS,PLC_Heartbeat,56,57,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+384,5489.77,2026-11-19T09:08:37.277,VIS->PLC,HeartbeatEcho,56,57,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+385,5489.77,2026-11-19T09:08:37.277,VIS->PLC,VisionHeartbeat,1064,1065,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+386,5578.89,2026-11-19T09:08:37.366,PLC->VIS,PLC_Heartbeat,57,58,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+387,5595.15,2026-11-19T09:08:37.383,VIS->PLC,HeartbeatEcho,57,58,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+388,5611.63,2026-11-19T09:08:37.399,VIS->PLC,VisionHeartbeat,1065,1066,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+389,5685.46,2026-11-19T09:08:37.473,PLC->VIS,PLC_Heartbeat,58,59,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+390,5691.77,2026-11-19T09:08:37.478,VIS->PLC,HeartbeatEcho,58,59,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+391,5723.29,2026-11-19T09:08:37.511,VIS->PLC,VisionHeartbeat,1066,1067,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+392,5767.38,2026-11-19T09:08:37.555,PLC->VIS,PLC_Heartbeat,59,60,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+393,5783.07,2026-11-19T09:08:37.571,VIS->PLC,HeartbeatEcho,59,60,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+394,5847.28,2026-11-19T09:08:37.634,VIS->PLC,VisionHeartbeat,1067,1068,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+395,5875.7,2026-11-19T09:08:37.663,PLC->VIS,PLC_Heartbeat,60,61,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+396,5893.04,2026-11-19T09:08:37.680,VIS->PLC,HeartbeatEcho,60,61,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+397,5955.4,2026-11-19T09:08:37.743,VIS->PLC,VisionHeartbeat,1068,1069,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+398,5969.62,2026-11-19T09:08:37.757,PLC->VIS,PLC_Heartbeat,61,62,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+399,5985.72,2026-11-19T09:08:37.773,VIS->PLC,HeartbeatEcho,61,62,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+400,6063.32,2026-11-19T09:08:37.850,PLC->VIS,PLC_Heartbeat,62,63,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+401,6091.88,2026-11-19T09:08:37.879,VIS->PLC,HeartbeatEcho,62,63,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+402,6091.88,2026-11-19T09:08:37.879,VIS->PLC,VisionHeartbeat,1069,1070,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+403,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+404,6117.32,2026-11-19T09:08:37.905,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+405,6117.32,2026-11-19T09:08:37.905,VIS->PLC,ResultToggle,1,0,IR 0.7,Inverts with every new result.,,
+406,6117.32,2026-11-19T09:08:37.905,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+407,6117.32,2026-11-19T09:08:37.905,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+408,6117.32,2026-11-19T09:08:37.905,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+409,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.PartSeqEcho,5,6,IR 36-37,PartSeq of the presented result.,,
+410,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.InspectionID,8,9,IR 38-39,"Unique, increasing; key to the evidence images.",,
+411,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.CycleTime_ms,799,1084,IR 56-57,Trigger to result.,,
+412,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.ProcessTime_ms,337,403,IR 58-59,Processing time.,,
+413,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.Timestamp_us,1795097316578000,1795097317813000,IR 60-63,2026-11-19T14:08:37.813+00:00,,
+414,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+415,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+416,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.PoseTheta_deg,-0.005917,-0.005803,IR 76-77,Part pose angle.,,
+417,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.PoseScore,0.9942,0.9942,IR 78-79,Locator score.,,
+418,6117.32,2026-11-19T09:08:37.905,VIS->PLC,Res.CheckValue,"[101.8,0.9942,722,170,161,540,107,63,59,61,200,76,76,382,105,38]","[102,0.9942,722,170,161,540,107,63,59,61,200,76,76,382,105,38]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+419,6118.52,2026-11-19T09:08:37.906,VIS->PLC,Res.CheckValue,"[102,0.9942,722,170,161,540,107,63,59,61,200,76,76,382,105,38]","[102,0.9942,720,169,165,534,102,66,55,58,194,79,86,393,113,41]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+420,6118.64,2026-11-19T09:08:37.906,PLC,result latched,,9,,,"part 6: REJECT (TotalStatusCode 6 TEST, inspection 9)",aoi
+421,6122.11,2026-11-19T09:08:37.910,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+422,6125.5,2026-11-19T09:08:37.913,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+423,6125.5,2026-11-19T09:08:37.913,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+424,6125.5,2026-11-19T09:08:37.913,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+425,6125.9,2026-11-19T09:08:37.913,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+426,6141.17,2026-11-19T09:08:37.928,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+427,6141.17,2026-11-19T09:08:37.928,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+428,6141.58,2026-11-19T09:08:37.930,PLC->VIS,PartSeq,6,7,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 7: PartSeq written before the trigger,
+429,6143.0,2026-11-19T09:08:37.931,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 7: Trigger,
+430,6159.49,2026-11-19T09:08:37.947,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+431,6159.49,2026-11-19T09:08:37.947,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+432,6159.49,2026-11-19T09:08:37.947,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+433,6159.49,2026-11-19T09:08:37.947,VIS->PLC,AcqCount,6,7,IR 32-33,Increments per exposure.,,
+434,6159.49,2026-11-19T09:08:37.947,VIS->PLC,LatchedPartSeq,6,7,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+435,6169.66,2026-11-19T09:08:37.957,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 7: drop Trigger after TriggerAck,
+436,6170.83,2026-11-19T09:08:37.958,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+437,6170.83,2026-11-19T09:08:37.958,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+438,6170.83,2026-11-19T09:08:37.958,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+439,6172.5,2026-11-19T09:08:37.960,PLC->VIS,PLC_Heartbeat,63,64,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+440,6202.04,2026-11-19T09:08:37.990,VIS->PLC,HeartbeatEcho,63,64,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+441,6202.04,2026-11-19T09:08:37.990,VIS->PLC,VisionHeartbeat,1070,1071,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+442,6263.41,2026-11-19T09:08:38.051,PLC->VIS,PLC_Heartbeat,64,65,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+443,6280.4,2026-11-19T09:08:38.068,VIS->PLC,HeartbeatEcho,64,65,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+444,6295.19,2026-11-19T09:08:38.082,VIS->PLC,VisionHeartbeat,1071,1072,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+445,6352.69,2026-11-19T09:08:38.141,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+446,6374.09,2026-11-19T09:08:38.162,PLC->VIS,PLC_Heartbeat,65,66,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+447,6388.07,2026-11-19T09:08:38.175,VIS->PLC,HeartbeatEcho,65,66,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+448,6404.49,2026-11-19T09:08:38.192,VIS->PLC,VisionHeartbeat,1072,1073,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+449,6466.93,2026-11-19T09:08:38.255,PLC->VIS,PLC_Heartbeat,66,67,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+450,6483.03,2026-11-19T09:08:38.271,VIS->PLC,HeartbeatEcho,66,67,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+451,6516.07,2026-11-19T09:08:38.303,VIS->PLC,VisionHeartbeat,1073,1074,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+452,6575.16,2026-11-19T09:08:38.363,PLC->VIS,PLC_Heartbeat,67,68,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+453,6603.46,2026-11-19T09:08:38.391,VIS->PLC,HeartbeatEcho,67,68,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+454,6621.48,2026-11-19T09:08:38.409,VIS->PLC,VisionHeartbeat,1074,1075,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+455,6665.84,2026-11-19T09:08:38.452,PLC->VIS,PLC_Heartbeat,68,69,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+456,6683.44,2026-11-19T09:08:38.471,VIS->PLC,HeartbeatEcho,68,69,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+457,6729.04,2026-11-19T09:08:38.517,VIS->PLC,VisionHeartbeat,1075,1076,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+458,6771.98,2026-11-19T09:08:38.560,PLC->VIS,PLC_Heartbeat,69,70,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+459,6788.11,2026-11-19T09:08:38.576,VIS->PLC,HeartbeatEcho,69,70,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+460,6849.88,2026-11-19T09:08:38.637,VIS->PLC,VisionHeartbeat,1076,1077,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+461,6866.25,2026-11-19T09:08:38.654,PLC->VIS,PLC_Heartbeat,70,71,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+462,6883.08,2026-11-19T09:08:38.670,VIS->PLC,HeartbeatEcho,70,71,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+463,6944.39,2026-11-19T09:08:38.732,VIS->PLC,VisionHeartbeat,1077,1078,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+464,6975.41,2026-11-19T09:08:38.763,PLC->VIS,PLC_Heartbeat,71,72,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+465,7025.39,2026-11-19T09:08:38.813,VIS->PLC,HeartbeatEcho,71,72,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+466,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+467,7046.96,2026-11-19T09:08:38.835,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+468,7046.96,2026-11-19T09:08:38.835,VIS->PLC,ResultToggle,0,1,IR 0.7,Inverts with every new result.,,
+469,7046.96,2026-11-19T09:08:38.835,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+470,7046.96,2026-11-19T09:08:38.835,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+471,7046.96,2026-11-19T09:08:38.835,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+472,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.PartSeqEcho,6,7,IR 36-37,PartSeq of the presented result.,,
+473,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.InspectionID,9,10,IR 38-39,"Unique, increasing; key to the evidence images.",,
+474,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.CycleTime_ms,1084,804,IR 56-57,Trigger to result.,,
+475,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.ProcessTime_ms,403,317,IR 58-59,Processing time.,,
+476,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.Timestamp_us,1795097317813000,1795097318766000,IR 60-63,2026-11-19T14:08:38.766+00:00,,
+477,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+478,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+479,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.PoseTheta_deg,-0.005803,-0.00562,IR 76-77,Part pose angle.,,
+480,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.PoseScore,0.9942,0.9942,IR 78-79,Locator score.,,
+481,7046.96,2026-11-19T09:08:38.835,VIS->PLC,Res.CheckValue,"[102,0.9942,720,169,165,534,102,66,55,58,194,79,86,393,113,41]","[102.2,0.9942,720,169,165,534,102,66,55,58,194,79,86,393,113,41]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+482,7048.34,2026-11-19T09:08:38.836,VIS->PLC,Res.CheckValue,"[102.2,0.9942,720,169,165,534,102,66,55,58,194,79,86,393,113,41]","[102.2,0.9942,720,169,164,549,104,64,61,59,215,73,75,386,124,38]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+483,7048.56,2026-11-19T09:08:38.836,PLC,result latched,,10,,,"part 7: REJECT (TotalStatusCode 6 TEST, inspection 10)",aoi
+484,7049.08,2026-11-19T09:08:38.837,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+485,7067.25,2026-11-19T09:08:38.855,PLC->VIS,PLC_Heartbeat,72,73,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+486,7067.86,2026-11-19T09:08:38.856,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+487,7067.86,2026-11-19T09:08:38.856,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+488,7067.86,2026-11-19T09:08:38.856,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+489,7067.86,2026-11-19T09:08:38.856,VIS->PLC,VisionHeartbeat,1078,1079,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+490,7068.62,2026-11-19T09:08:38.856,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+491,7084.31,2026-11-19T09:08:38.872,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+492,7084.31,2026-11-19T09:08:38.872,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+493,7084.31,2026-11-19T09:08:38.872,VIS->PLC,HeartbeatEcho,72,73,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+494,7085.7,2026-11-19T09:08:38.873,PLC->VIS,PartSeq,7,8,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 8: PartSeq written before the trigger,
+495,7086.73,2026-11-19T09:08:38.874,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 8: Trigger,
+496,7105.2,2026-11-19T09:08:38.893,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+497,7105.2,2026-11-19T09:08:38.893,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+498,7105.2,2026-11-19T09:08:38.893,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+499,7105.2,2026-11-19T09:08:38.893,VIS->PLC,AcqCount,7,8,IR 32-33,Increments per exposure.,,
+500,7105.2,2026-11-19T09:08:38.893,VIS->PLC,LatchedPartSeq,7,8,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+501,7110.52,2026-11-19T09:08:38.898,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 8: drop Trigger after TriggerAck,
+502,7130.06,2026-11-19T09:08:38.918,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+503,7130.06,2026-11-19T09:08:38.918,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+504,7130.06,2026-11-19T09:08:38.918,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+505,7175.33,2026-11-19T09:08:38.963,PLC->VIS,PLC_Heartbeat,73,74,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+506,7176.82,2026-11-19T09:08:38.963,VIS->PLC,VisionHeartbeat,1079,1080,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+507,7191.66,2026-11-19T09:08:38.979,VIS->PLC,HeartbeatEcho,73,74,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+508,7268.46,2026-11-19T09:08:39.056,PLC->VIS,PLC_Heartbeat,74,75,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+509,7284.19,2026-11-19T09:08:39.071,VIS->PLC,HeartbeatEcho,74,75,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+510,7299.96,2026-11-19T09:08:39.087,VIS->PLC,VisionHeartbeat,1080,1081,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+511,7371.33,2026-11-19T09:08:39.159,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+512,7377.66,2026-11-19T09:08:39.165,PLC->VIS,PLC_Heartbeat,75,76,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+513,7392.71,2026-11-19T09:08:39.180,VIS->PLC,HeartbeatEcho,75,76,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+514,7407.62,2026-11-19T09:08:39.196,VIS->PLC,VisionHeartbeat,1081,1082,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+515,7467.76,2026-11-19T09:08:39.254,PLC->VIS,PLC_Heartbeat,76,77,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+516,7485.51,2026-11-19T09:08:39.273,VIS->PLC,HeartbeatEcho,76,77,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+517,7515.78,2026-11-19T09:08:39.303,VIS->PLC,VisionHeartbeat,1082,1083,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+518,7562.58,2026-11-19T09:08:39.350,PLC->VIS,PLC_Heartbeat,77,78,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+519,7578.63,2026-11-19T09:08:39.366,VIS->PLC,HeartbeatEcho,77,78,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+520,7645.34,2026-11-19T09:08:39.433,VIS->PLC,VisionHeartbeat,1083,1084,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+521,7672.12,2026-11-19T09:08:39.459,PLC->VIS,PLC_Heartbeat,78,79,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+522,7685.81,2026-11-19T09:08:39.473,VIS->PLC,HeartbeatEcho,78,79,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+523,7748.69,2026-11-19T09:08:39.536,VIS->PLC,VisionHeartbeat,1084,1085,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+524,7764.3,2026-11-19T09:08:39.551,PLC->VIS,PLC_Heartbeat,79,80,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+525,7779.31,2026-11-19T09:08:39.567,VIS->PLC,HeartbeatEcho,79,80,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+526,7865.65,2026-11-19T09:08:39.653,VIS->PLC,VisionHeartbeat,1085,1086,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+527,7873.37,2026-11-19T09:08:39.661,PLC->VIS,PLC_Heartbeat,80,81,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+528,7889.27,2026-11-19T09:08:39.677,VIS->PLC,HeartbeatEcho,80,81,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+529,7981.82,2026-11-19T09:08:39.769,VIS->PLC,VisionHeartbeat,1086,1087,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+530,7995.95,2026-11-19T09:08:39.783,PLC->VIS,PLC_Heartbeat,81,82,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+531,8016.78,2026-11-19T09:08:39.804,VIS->PLC,HeartbeatEcho,81,82,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+532,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+533,8075.41,2026-11-19T09:08:39.863,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+534,8075.41,2026-11-19T09:08:39.863,VIS->PLC,ResultToggle,1,0,IR 0.7,Inverts with every new result.,,
+535,8075.41,2026-11-19T09:08:39.863,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+536,8075.41,2026-11-19T09:08:39.863,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+537,8075.41,2026-11-19T09:08:39.863,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+538,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.PartSeqEcho,7,8,IR 36-37,PartSeq of the presented result.,,
+539,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.InspectionID,10,11,IR 38-39,"Unique, increasing; key to the evidence images.",,
+540,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.CycleTime_ms,804,834,IR 56-57,Trigger to result.,,
+541,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.ProcessTime_ms,317,307,IR 58-59,Processing time.,,
+542,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.Timestamp_us,1795097318766000,1795097319748000,IR 60-63,2026-11-19T14:08:39.748+00:00,,
+543,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+544,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+545,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.PoseTheta_deg,-0.00562,-0.005823,IR 76-77,Part pose angle.,,
+546,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.PoseScore,0.9942,0.9942,IR 78-79,Locator score.,,
+547,8075.41,2026-11-19T09:08:39.863,VIS->PLC,Res.CheckValue,"[102.2,0.9942,720,169,164,549,104,64,61,59,215,73,75,386,124,38]","[102.1,0.9942,720,169,164,549,104,64,61,59,215,73,75,386,124,38]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+548,8077.33,2026-11-19T09:08:39.865,VIS->PLC,Res.CheckValue,"[102.1,0.9942,720,169,164,549,104,64,61,59,215,73,75,386,124,38]","[102.1,0.9942,718,169,166,535,105,63,58,60,208,77,81,398,109,39]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+549,8077.51,2026-11-19T09:08:39.865,PLC,result latched,,11,,,"part 8: REJECT (TotalStatusCode 6 TEST, inspection 11)",aoi
+550,8078.28,2026-11-19T09:08:39.866,PLC->VIS,PLC_Heartbeat,82,83,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+551,8079.13,2026-11-19T09:08:39.866,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+552,8091.79,2026-11-19T09:08:39.880,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+553,8091.79,2026-11-19T09:08:39.880,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+554,8091.79,2026-11-19T09:08:39.880,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+555,8091.79,2026-11-19T09:08:39.880,VIS->PLC,HeartbeatEcho,82,83,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+556,8091.79,2026-11-19T09:08:39.880,VIS->PLC,VisionHeartbeat,1087,1088,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+557,8092.55,2026-11-19T09:08:39.880,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+558,8107.82,2026-11-19T09:08:39.895,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+559,8107.82,2026-11-19T09:08:39.895,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+560,8108.37,2026-11-19T09:08:39.896,PLC->VIS,PartSeq,8,9,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 9: PartSeq written before the trigger,
+561,8111.08,2026-11-19T09:08:39.899,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 9: Trigger,
+562,8124.43,2026-11-19T09:08:39.912,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+563,8124.43,2026-11-19T09:08:39.912,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+564,8124.43,2026-11-19T09:08:39.912,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+565,8124.43,2026-11-19T09:08:39.912,VIS->PLC,AcqCount,8,9,IR 32-33,Increments per exposure.,,
+566,8124.43,2026-11-19T09:08:39.912,VIS->PLC,LatchedPartSeq,8,9,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+567,8129.16,2026-11-19T09:08:39.917,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 9: drop Trigger after TriggerAck,
+568,8158.02,2026-11-19T09:08:39.945,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+569,8158.02,2026-11-19T09:08:39.945,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+570,8158.02,2026-11-19T09:08:39.946,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+571,8170.36,2026-11-19T09:08:39.958,PLC->VIS,PLC_Heartbeat,83,84,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+572,8184.85,2026-11-19T09:08:39.972,VIS->PLC,HeartbeatEcho,83,84,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+573,8200.59,2026-11-19T09:08:39.988,VIS->PLC,VisionHeartbeat,1088,1089,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+574,8263.93,2026-11-19T09:08:40.050,PLC->VIS,PLC_Heartbeat,84,85,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+575,8282.03,2026-11-19T09:08:40.069,VIS->PLC,HeartbeatEcho,84,85,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+576,8312.03,2026-11-19T09:08:40.099,VIS->PLC,VisionHeartbeat,1089,1090,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+577,8388.25,2026-11-19T09:08:40.176,PLC->VIS,PLC_Heartbeat,85,86,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+578,8389.6,2026-11-19T09:08:40.177,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+579,8405.91,2026-11-19T09:08:40.193,VIS->PLC,HeartbeatEcho,85,86,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+580,8419.69,2026-11-19T09:08:40.207,VIS->PLC,VisionHeartbeat,1090,1091,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+581,8466.39,2026-11-19T09:08:40.254,PLC->VIS,PLC_Heartbeat,86,87,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+582,8483.82,2026-11-19T09:08:40.272,VIS->PLC,HeartbeatEcho,86,87,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+583,8528.81,2026-11-19T09:08:40.316,VIS->PLC,VisionHeartbeat,1091,1092,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+584,8560.89,2026-11-19T09:08:40.349,PLC->VIS,PLC_Heartbeat,87,88,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+585,8578.04,2026-11-19T09:08:40.366,VIS->PLC,HeartbeatEcho,87,88,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+586,8669.98,2026-11-19T09:08:40.458,PLC->VIS,PLC_Heartbeat,88,89,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+587,8675.07,2026-11-19T09:08:40.463,VIS->PLC,VisionHeartbeat,1092,1093,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+588,8692.8,2026-11-19T09:08:40.480,VIS->PLC,HeartbeatEcho,88,89,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+589,8761.2,2026-11-19T09:08:40.548,PLC->VIS,PLC_Heartbeat,89,90,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+590,8777.22,2026-11-19T09:08:40.565,VIS->PLC,HeartbeatEcho,89,90,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+591,8777.22,2026-11-19T09:08:40.565,VIS->PLC,VisionHeartbeat,1093,1094,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+592,8881.21,2026-11-19T09:08:40.669,PLC->VIS,PLC_Heartbeat,90,91,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+593,8900.55,2026-11-19T09:08:40.688,VIS->PLC,HeartbeatEcho,90,91,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+594,8900.55,2026-11-19T09:08:40.688,VIS->PLC,VisionHeartbeat,1094,1095,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+595,8976.59,2026-11-19T09:08:40.764,PLC->VIS,PLC_Heartbeat,91,92,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+596,8992.22,2026-11-19T09:08:40.780,VIS->PLC,HeartbeatEcho,91,92,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+597,9009.2,2026-11-19T09:08:40.796,VIS->PLC,VisionHeartbeat,1095,1096,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+598,9070.23,2026-11-19T09:08:40.858,PLC->VIS,PLC_Heartbeat,92,93,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+599,9090.1,2026-11-19T09:08:40.877,VIS->PLC,HeartbeatEcho,92,93,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+600,9145.08,2026-11-19T09:08:40.932,VIS->PLC,VisionHeartbeat,1096,1097,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+601,9172.53,2026-11-19T09:08:40.960,PLC->VIS,PLC_Heartbeat,93,94,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+602,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+603,9204.16,2026-11-19T09:08:40.992,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+604,9204.16,2026-11-19T09:08:40.992,VIS->PLC,ResultToggle,0,1,IR 0.7,Inverts with every new result.,,
+605,9204.16,2026-11-19T09:08:40.992,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+606,9204.16,2026-11-19T09:08:40.992,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+607,9204.16,2026-11-19T09:08:40.992,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+608,9204.16,2026-11-19T09:08:40.992,VIS->PLC,HeartbeatEcho,93,94,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+609,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.PartSeqEcho,8,9,IR 36-37,PartSeq of the presented result.,,
+610,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.InspectionID,11,12,IR 38-39,"Unique, increasing; key to the evidence images.",,
+611,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.CycleTime_ms,834,931,IR 56-57,Trigger to result.,,
+612,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.ProcessTime_ms,307,334,IR 58-59,Processing time.,,
+613,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.Timestamp_us,1795097319748000,1795097320858000,IR 60-63,2026-11-19T14:08:40.858+00:00,,
+614,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+615,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+616,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.PoseTheta_deg,-0.005823,-0.00567,IR 76-77,Part pose angle.,,
+617,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.PoseScore,0.9942,0.9942,IR 78-79,Locator score.,,
+618,9204.16,2026-11-19T09:08:40.992,VIS->PLC,Res.CheckValue,"[102.1,0.9942,718,169,166,535,105,63,58,60,208,77,81,398,109,39]","[102.2,0.9942,718,169,166,535,105,63,58,60,208,77,81,398,109,39]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+619,9205.33,2026-11-19T09:08:40.993,VIS->PLC,Res.CheckValue,"[102.2,0.9942,718,169,166,535,105,63,58,60,208,77,81,398,109,39]","[102.2,0.9942,719,170,163,538,102,64,56,61,207,77,79,402,113,39]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+620,9205.47,2026-11-19T09:08:40.993,PLC,result latched,,12,,,"part 9: REJECT (TotalStatusCode 6 TEST, inspection 12)",aoi
+621,9205.82,2026-11-19T09:08:40.993,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+622,9224.88,2026-11-19T09:08:41.012,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+623,9224.88,2026-11-19T09:08:41.012,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+624,9224.88,2026-11-19T09:08:41.012,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+625,9224.88,2026-11-19T09:08:41.012,VIS->PLC,VisionHeartbeat,1097,1098,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+626,9225.25,2026-11-19T09:08:41.012,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+627,9240.4,2026-11-19T09:08:41.028,VIS->PLC,TriggerReady,0,1,IR 0.2,A trigger now will be inspected.,,
+628,9240.4,2026-11-19T09:08:41.028,VIS->PLC,NotReadyReasons,256,0,IR 2-3,ready (no reason),,
+629,9240.79,2026-11-19T09:08:41.028,PLC->VIS,PartSeq,9,10,HR 8-9,Part sequence/tracking number; the PLC increments it per part; 0 = unknown.,C: part 10: PartSeq written before the trigger,
+630,9243.32,2026-11-19T09:08:41.031,PLC->VIS,Trigger,0,1,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 10: Trigger,
+631,9257.61,2026-11-19T09:08:41.045,VIS->PLC,TriggerAck,0,1,IR 0.3,Trigger latched (also for refused triggers).,,
+632,9257.61,2026-11-19T09:08:41.045,VIS->PLC,ExposureComplete,1,0,IR 0.4,Image acquired; the part may move.,,
+633,9257.61,2026-11-19T09:08:41.045,VIS->PLC,Busy,0,1,IR 0.5,Inspection in progress.,,
+634,9257.61,2026-11-19T09:08:41.045,VIS->PLC,AcqCount,9,10,IR 32-33,Increments per exposure.,,
+635,9257.61,2026-11-19T09:08:41.045,VIS->PLC,LatchedPartSeq,9,10,IR 34-35,"PartSeq captured at the last trigger, written before TriggerAck.",,
+636,9262.75,2026-11-19T09:08:41.050,PLC->VIS,Trigger,1,0,HR 0.1,Software trigger. Rising edge while TriggerReady; hold until TriggerAck.,C: part 10: drop Trigger after TriggerAck,
+637,9286.65,2026-11-19T09:08:41.075,VIS->PLC,TriggerReady,1,0,IR 0.2,A trigger now will be inspected.,,
+638,9286.65,2026-11-19T09:08:41.075,VIS->PLC,TriggerAck,1,0,IR 0.3,Trigger latched (also for refused triggers).,,
+639,9286.65,2026-11-19T09:08:41.075,VIS->PLC,NotReadyReasons,0,8192,IR 2-3,acquisition in progress (normal),,
+640,9287.47,2026-11-19T09:08:41.075,PLC->VIS,PLC_Heartbeat,94,95,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+641,9302.98,2026-11-19T09:08:41.090,VIS->PLC,HeartbeatEcho,94,95,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+642,9333.95,2026-11-19T09:08:41.122,VIS->PLC,VisionHeartbeat,1098,1099,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+643,9378.86,2026-11-19T09:08:41.166,PLC->VIS,PLC_Heartbeat,95,96,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+644,9379.4,2026-11-19T09:08:41.167,VIS->PLC,ExposureComplete,0,1,IR 0.4,Image acquired; the part may move.,,
+645,9397.81,2026-11-19T09:08:41.185,VIS->PLC,HeartbeatEcho,95,96,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+646,9446.02,2026-11-19T09:08:41.233,VIS->PLC,VisionHeartbeat,1099,1100,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+647,9461.68,2026-11-19T09:08:41.249,PLC->VIS,PLC_Heartbeat,96,97,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+648,9479.01,2026-11-19T09:08:41.267,VIS->PLC,HeartbeatEcho,96,97,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+649,9554.52,2026-11-19T09:08:41.342,VIS->PLC,VisionHeartbeat,1100,1101,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+650,9568.41,2026-11-19T09:08:41.355,PLC->VIS,PLC_Heartbeat,97,98,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+651,9583.72,2026-11-19T09:08:41.371,VIS->PLC,HeartbeatEcho,97,98,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+652,9665.83,2026-11-19T09:08:41.453,PLC->VIS,PLC_Heartbeat,98,99,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+653,9673.22,2026-11-19T09:08:41.460,VIS->PLC,VisionHeartbeat,1101,1102,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+654,9682.68,2026-11-19T09:08:41.470,VIS->PLC,HeartbeatEcho,98,99,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+655,9769.07,2026-11-19T09:08:41.557,PLC->VIS,PLC_Heartbeat,99,100,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+656,9770.49,2026-11-19T09:08:41.558,VIS->PLC,VisionHeartbeat,1102,1103,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+657,9785.63,2026-11-19T09:08:41.573,VIS->PLC,HeartbeatEcho,99,100,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+658,9862.09,2026-11-19T09:08:41.650,PLC->VIS,PLC_Heartbeat,100,101,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+659,9888.93,2026-11-19T09:08:41.677,VIS->PLC,HeartbeatEcho,100,101,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+660,9908.66,2026-11-19T09:08:41.696,VIS->PLC,VisionHeartbeat,1103,1104,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+661,9969.99,2026-11-19T09:08:41.758,PLC->VIS,PLC_Heartbeat,101,102,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+662,9986.69,2026-11-19T09:08:41.774,VIS->PLC,HeartbeatEcho,101,102,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+663,10017.94,2026-11-19T09:08:41.806,VIS->PLC,VisionHeartbeat,1104,1105,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+664,10068.63,2026-11-19T09:08:41.856,PLC->VIS,PLC_Heartbeat,102,103,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+665,10101.05,2026-11-19T09:08:41.888,VIS->PLC,HeartbeatEcho,102,103,IR 8-9,Copy of PLC_Heartbeat.,,heartbeat
+666,10151.55,2026-11-19T09:08:41.939,VIS->PLC,VisionHeartbeat,1105,1106,IR 10-11,Counter incremented every 100 ms by the device.,,heartbeat
+667,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Busy,1,0,IR 0.5,Inspection in progress.,,
+668,10164.87,2026-11-19T09:08:41.953,VIS->PLC,ResultValid,0,1,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+669,10164.87,2026-11-19T09:08:41.953,VIS->PLC,ResultToggle,1,0,IR 0.7,Inverts with every new result.,,
+670,10164.87,2026-11-19T09:08:41.953,VIS->PLC,ResultNG,0,1,IR 0.9,Reject (only when valid).,,
+671,10164.87,2026-11-19T09:08:41.953,VIS->PLC,ResultIsTest,0,1,IR 1.14,The presented result is a test or challenge result.,,
+672,10164.87,2026-11-19T09:08:41.953,VIS->PLC,NotReadyReasons,8192,256,IR 2-3,result buffer full,,
+673,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.PartSeqEcho,9,10,IR 36-37,PartSeq of the presented result.,,
+674,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.InspectionID,12,13,IR 38-39,"Unique, increasing; key to the evidence images.",,
+675,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.CycleTime_ms,931,808,IR 56-57,Trigger to result.,,
+676,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.ProcessTime_ms,334,345,IR 58-59,Processing time.,,
+677,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.Timestamp_us,1795097320858000,1795097321866000,IR 60-63,2026-11-19T14:08:41.866+00:00,,
+678,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.PoseX_mm,912,912,IR 72-73,Part pose X.,,
+679,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.PoseY_mm,822,822,IR 74-75,Part pose Y.,,
+680,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.PoseTheta_deg,-0.00567,-0.00571,IR 76-77,Part pose angle.,,
+681,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.PoseScore,0.9942,0.9941,IR 78-79,Locator score.,,
+682,10164.87,2026-11-19T09:08:41.953,VIS->PLC,Res.CheckValue,"[102.2,0.9942,719,170,163,538,102,64,56,61,207,77,79,402,113,39]","[102.4,0.9941,719,170,163,538,102,64,56,61,207,77,79,402,113,39]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+683,10165.68,2026-11-19T09:08:41.954,VIS->PLC,Res.CheckValue,"[102.4,0.9941,719,170,163,538,102,64,56,61,207,77,79,402,113,39]","[102.4,0.9941,717,171,163,546,102,65,59,58,200,76,76,424,121,40]",IR 96-127,"Primary value of checks 1-16; valid only if CheckStatus is 1, 2 or 4.",,
+684,10165.79,2026-11-19T09:08:41.954,PLC,result latched,,13,,,"part 10: REJECT (TotalStatusCode 6 TEST, inspection 13)",aoi
+685,10166.09,2026-11-19T09:08:41.954,PLC->VIS,ResultAck,0,1,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.7 ResultAck,
+686,10173.22,2026-11-19T09:08:41.961,PLC->VIS,PLC_Heartbeat,103,104,HR 2-3,PLC increments it every 100-250 ms.,,heartbeat
+687,10174.58,2026-11-19T09:08:41.962,VIS->PLC,ResultValid,1,0,IR 0.6,Result block DINT 18-74 is valid; frozen until ResultAck.,,
+688,10174.58,2026-11-19T09:08:41.962,VIS->PLC,ResultNG,1,0,IR 0.9,Reject (only when valid).,,
+689,10174.58,2026-11-19T09:08:41.962,VIS->PLC,ResultIsTest,1,0,IR 1.14,The presented result is a test or challenge result.,,
+690,10175.0,2026-11-19T09:08:41.963,PLC->VIS,ResultAck,1,0,HR 0.2,Acknowledges the presented result. Drop it after ResultValid drops.,B.9 drop ResultAck,
+691,10175.05,2026-11-19T09:08:41.963,SIM,PASS,,,,,"CHECK PASS: every trigger accepted (AcqCount +1, no MissedTrigger) (10/10)",check
+692,10175.09,2026-11-19T09:08:41.963,SIM,PASS,,,,,CHECK PASS: TriggerAck within 200 ms (max 24.5 ms),check
+693,10175.1,2026-11-19T09:08:41.963,SIM,PASS,,,,,"CHECK PASS: every result echoes its PartSeq (Res.PartSeqEcho, LatchedPartSeq) (10 echoes OK)",check
+694,10175.11,2026-11-19T09:08:41.963,SIM,PASS,,,,,CHECK PASS: InspectionID unique and increasing (4..13),check
+695,10175.12,2026-11-19T09:08:41.963,SIM,PASS,,,,,CHECK PASS: exactly one of ResultOK / ResultNG per result,check
+696,10175.13,2026-11-19T09:08:41.963,SIM,PASS,,,,,CHECK PASS: fail closed: ResultOK only with TotalStatusCode 1 and not a test result,check
+697,10175.15,2026-11-19T09:08:41.963,SIM,PASS,,,,,"CHECK PASS: test mode: every result is TEST (code 6, ResultIsTest 1) and the AOI rejects it (6 TEST)",check
+698,10175.16,2026-11-19T09:08:41.963,SIM,PASS,,,,,CHECK PASS: ResultValid dropped after every ResultAck (max 19.5 ms),check

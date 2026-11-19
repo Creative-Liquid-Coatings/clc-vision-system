@@ -88,3 +88,9 @@ clcvision/
   seed.py       demo content              app_context.py, __main__.py
 tests/          470 tests                 scripts/  start.ps1, stop.ps1
 ```
+
+
+## Setting up a part (2026-11-19)
+
+Station modes are Test and Production. New part (left menu) goes from the live camera to a taught program in a few minutes: capture good-part pictures, mark the part, Auto-detect, create, try it. The full real-camera walkthrough, with PLC connectivity over Modbus TCP, is in docs/WALKTHROUGH-REAL-CAMERA.md. The PLC test client (python -m clcvision.plc.testclient) acts as a line PLC; see docs/PLC-MODBUS-TEST.md.
+

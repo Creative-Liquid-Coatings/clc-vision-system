@@ -16,6 +16,7 @@ releases the GIL); outcomes are merged one by one (dict resources by key, colour
 """
 from __future__ import annotations
 
+import re
 import math
 import os
 import time
@@ -331,8 +332,11 @@ def _harden_presence(program: Program, tids) -> Program:
         if lim is None or lim.lo is None:
             continue
         centre = (lim.lo + lim.hi) / 2.0 if lim.hi is not None else lim.lo
-        t.limits = {**t.limits, "area_pct": Limits(lo=round(min(lim.lo, PRESENCE_LO_RATIO * centre), 3), hi=None,
-                                                    unit=lim.unit)}
+        # a vent / grille checked by area ("vent_2_slots_8"): one blocked slot of N removes only 1/N of the area,
+        # so its floor is half a slot below the taught centre - a wide floor would let a blocked slot escape
+        m = re.search(r"_slots_(\d+)$", t.id)
+        ratio = (1.0 - 0.5 / max(1, int(m.group(1)))) if m else PRESENCE_LO_RATIO
+        t.limits = {**t.limits, "area_pct": Limits(lo=round(min(lim.lo, ratio * centre), 3), hi=None, unit=lim.unit)}
     return prog
 
 

@@ -1,0 +1,312 @@
+{
+  "tool": "clcvision.plc.testclient",
+  "interface_version": "16#0100",
+  "started": "2026-11-19T09:17:48",
+  "target": {
+    "modbus": "127.0.0.1:1502",
+    "http": "http://127.0.0.1:8780"
+  },
+  "scenarios": {
+    "startup": {
+      "name": "startup",
+      "title": "Start-up (4.1.5 A): take the output assembly, heartbeat, program select + signature check, arm",
+      "ok": true,
+      "duration_s": 0.13,
+      "checks": [
+        {
+          "check": "first write accepted: this master owns the output assembly",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "PLCHeartbeatOK after the first heartbeat changes",
+          "ok": true,
+          "detail": "24 ms"
+        },
+        {
+          "check": "InterfaceVersion 16#0100",
+          "ok": true,
+          "detail": "16#0100"
+        },
+        {
+          "check": "program 1 loaded, number and signature verified (approved signature from the program list)",
+          "ok": true,
+          "detail": "program 1 rev 1 16#9B165F2C verified"
+        },
+        {
+          "check": "TriggerReady after TriggerEnable",
+          "ok": true,
+          "detail": "15 ms"
+        },
+        {
+          "check": "web API reports owner 'modbus'",
+          "ok": true,
+          "detail": "owner 'modbus'"
+        }
+      ],
+      "selection": {
+        "number": 1,
+        "ok": true,
+        "revision": 1,
+        "signature": -1693032660,
+        "expected_signature": -1693032660,
+        "fault": 0,
+        "fault_source": "",
+        "load_ms": 44.1,
+        "detail": "program 1 rev 1 16#9B165F2C verified",
+        "signature_hex": "16#9B165F2C",
+        "expected_hex": "16#9B165F2C"
+      },
+      "app_master": {
+        "owner": "modbus",
+        "kind": "Modbus TCP master",
+        "peers": [
+          "127.0.0.1:58276"
+        ],
+        "endpoint": "127.0.0.1:1502",
+        "heartbeat_ok": true,
+        "heartbeat_counter": 2,
+        "heartbeat_age_ms": 0.0,
+        "last_write_age_ms": 16.0,
+        "writes": 7
+      },
+      "trace": {
+        "csv": "C:\\Users\\W4-E9\\code\\clc-vision-next\\docs\\walkthrough\\plc-soak-hardened\\startup.trace.csv",
+        "md": "C:\\Users\\W4-E9\\code\\clc-vision-next\\docs\\walkthrough\\plc-soak-hardened\\startup.trace.md",
+        "events": 54,
+        "heartbeat_ticks": 4
+      }
+    },
+    "soak": {
+      "name": "soak",
+      "title": "Soak: repeated cycles, latency statistics, lost / duplicated results by PartSeq echo",
+      "ok": true,
+      "duration_s": 118.9,
+      "checks": [
+        {
+          "check": "zero lost results (every accepted part got its result)",
+          "ok": true,
+          "detail": "120/120 results"
+        },
+        {
+          "check": "zero duplicated results (PartSeq echo and InspectionID unique)",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "zero PLC-side errors (echo / signature / timing)",
+          "ok": true,
+          "detail": "[]"
+        },
+        {
+          "check": "every trigger accepted (AcqCount +1, no MissedTrigger)",
+          "ok": true,
+          "detail": "120/120"
+        },
+        {
+          "check": "TriggerAck within 200 ms",
+          "ok": true,
+          "detail": "max 31.2 ms"
+        },
+        {
+          "check": "every result echoes its PartSeq (Res.PartSeqEcho, LatchedPartSeq)",
+          "ok": true,
+          "detail": "120 echoes OK"
+        },
+        {
+          "check": "InspectionID unique and increasing",
+          "ok": true,
+          "detail": "76..195"
+        },
+        {
+          "check": "exactly one of ResultOK / ResultNG per result",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "fail closed: ResultOK only with TotalStatusCode 1 and not a test result",
+          "ok": true,
+          "detail": ""
+        },
+        {
+          "check": "test mode: every result is TEST (code 6, ResultIsTest 1) and the AOI rejects it",
+          "ok": true,
+          "detail": "6 TEST"
+        },
+        {
+          "check": "ResultValid dropped after every ResultAck",
+          "ok": true,
+          "detail": "max 22.6 ms"
+        },
+        {
+          "check": "the station stored exactly one result per cycle",
+          "ok": true,
+          "detail": "+120 results in the station counters"
+        }
+      ],
+      "cycles": 120,
+      "completed": 120,
+      "lost": [],
+      "duplicated_echo": [],
+      "duplicated_ids": [],
+      "missing_echo": [],
+      "elapsed_s": 118.8,
+      "cycles_per_min": 60.6,
+      "stats": {
+        "trigger_ack_ms": {
+          "n": 120,
+          "min": 10.0,
+          "p50": 16.53,
+          "p95": 23.9,
+          "max": 31.17,
+          "mean": 17.42
+        },
+        "trigger_result_ms": {
+          "n": 120,
+          "min": 715.38,
+          "p50": 950.61,
+          "p95": 1182.05,
+          "max": 1403.24,
+          "mean": 959.02
+        },
+        "ack_drop_ms": {
+          "n": 120,
+          "min": 2.68,
+          "p50": 13.61,
+          "p95": 19.48,
+          "max": 22.57,
+          "mean": 12.9
+        },
+        "cycle_ms": {
+          "n": 120,
+          "min": 731.68,
+          "p50": 964.23,
+          "p95": 1201.05,
+          "max": 1419.55,
+          "mean": 973.85
+        },
+        "device_cycle_ms": {
+          "n": 120,
+          "min": 630.0,
+          "p50": 836.0,
+          "p95": 1007.0,
+          "max": 1269.0,
+          "mean": 837.88
+        },
+        "ready_wait_ms": {
+          "n": 120,
+          "min": 0.55,
+          "p50": 14.78,
+          "p95": 16.37,
+          "max": 17.26,
+          "mean": 14.57
+        }
+      },
+      "totals": {
+        "6": 120
+      },
+      "station_results_delta": 120,
+      "trace": {
+        "csv": "C:\\Users\\W4-E9\\code\\clc-vision-next\\docs\\walkthrough\\plc-soak-hardened\\soak.trace.csv",
+        "md": "C:\\Users\\W4-E9\\code\\clc-vision-next\\docs\\walkthrough\\plc-soak-hardened\\soak.trace.md",
+        "events": 7918,
+        "heartbeat_ticks": 3441
+      }
+    }
+  },
+  "app": {
+    "http": "http://127.0.0.1:8780",
+    "owner_before": null,
+    "virtual_running_before": false,
+    "modbus": {
+      "running": true,
+      "host": "127.0.0.1",
+      "port": 1502,
+      "error": null,
+      "map": {
+        "input_registers": "0-199 input assembly (low word first)",
+        "holding_registers": "0-63 output assembly; 1000-1199 input mirror (read-only)"
+      }
+    },
+    "station": {
+      "station_id": "station-1",
+      "mode": "test",
+      "state": "READY",
+      "ready": true,
+      "active_program": {
+        "number": 1,
+        "revision": 1,
+        "name": "Grey panel trial",
+        "signature": -1693032660,
+        "signature_hex": "16#9B165F2C",
+        "state": "draft"
+      }
+    },
+    "programs": [
+      {
+        "number": 1,
+        "revision": 1,
+        "state": "draft",
+        "signature_hex": "16#9B165F2C",
+        "active": true
+      },
+      {
+        "number": 101,
+        "revision": 1,
+        "state": "draft",
+        "signature_hex": "16#903AB23A",
+        "active": false
+      }
+    ]
+  },
+  "client": {
+    "host": "127.0.0.1",
+    "port": 1502,
+    "connected": true,
+    "heartbeat_running": true,
+    "plc_heartbeat": 1191,
+    "hb_period_ms": 100.0,
+    "hb_writes": 1190,
+    "writes": 1797,
+    "polls": 30364,
+    "aoi_fault": null,
+    "program": {
+      "number": 1,
+      "revision": 1,
+      "signature": -1693032660
+    },
+    "approved": {
+      "1": "16#9B165F2C"
+    },
+    "max_echo_lag_counts": 1,
+    "max_vision_heartbeat_gap_ms": 189.5,
+    "comm_errors": []
+  },
+  "app_after": {
+    "owner": "modbus",
+    "plc_heartbeat_ok": true,
+    "fault_code": 0,
+    "master": {
+      "owner": "modbus",
+      "kind": "Modbus TCP master",
+      "peers": [],
+      "endpoint": "127.0.0.1:1502",
+      "heartbeat_ok": true,
+      "heartbeat_counter": 1191,
+      "heartbeat_age_ms": 32.0,
+      "last_write_age_ms": 32.0,
+      "writes": 1797
+    },
+    "connection": {
+      "state": "connected",
+      "transport": "modbus",
+      "owner": "modbus",
+      "rpi_ms": null,
+      "last_packet_age_ms": 32.0
+    }
+  },
+  "http_errors": [],
+  "finished": "2026-11-19T09:19:48",
+  "duration_s": 119.2,
+  "ok": true
+}

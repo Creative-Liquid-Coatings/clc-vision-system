@@ -24,3 +24,14 @@ def test_presence_checks_become_one_sided_with_a_wide_floor():
     assert out.tool("width_1").limits["width_mm"].hi == 12.0          # dimensions stay two-sided
     assert out.tool("studio_check").limits["area_pct"].hi == 9.0      # not built by this scan: untouched
     assert p.tool("clip_2").limits["area_pct"].hi == 24.94            # the input program is not modified
+
+
+def test_a_vent_checked_by_area_still_catches_one_blocked_slot():
+    prog = make_program(7)
+    t0 = prog.tools[0]
+    vent = t0.model_copy(update={"id": "vent_2_slots_8", "type": "presence.area",
+                                 "limits": {"area_pct": Limits(lo=38.0, hi=42.0, unit="%")}})
+    out = _harden_presence(prog.model_copy(update={"tools": [vent]}), ["vent_2_slots_8"])
+    v = out.tool("vent_2_slots_8").limits["area_pct"]
+    assert v.hi is None and abs(v.lo - round(40.0 * (1 - 0.5 / 8), 3)) < 1e-9     # half a slot below the centre
+    assert v.check(39.0) and not v.check(40.0 * 7 / 8)                            # one blocked slot of 8 fails
