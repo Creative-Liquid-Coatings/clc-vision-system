@@ -117,3 +117,18 @@ def test_scan_apply_to_studio_draft(env):
     assert added[0] == "locator" and len(added) == 3 and "templates" in prog.resources
     assert all(prog.tool(i).fixture == "locator" for i in added[1:])
     assert client.post(f"/api/scan/{d['scan_id']}/apply", json={"program": base, "selected": []}).status_code == 409
+
+
+def test_rebuild_an_existing_number_as_a_new_revision(env):
+    ctx, client, image_id, truth, d = env
+    picked = [p["candidate_id"] for p in d["proposals"] if p.get("select")][:6]
+    body = {"number": 41, "name": "rebuild", "selected": picked}
+    first = client.post(f"/api/scan/{d['scan_id']}/program", json=body)
+    assert first.status_code == 200, first.text
+    again = client.post(f"/api/scan/{d['scan_id']}/program", json=body)
+    assert again.status_code >= 400 and code_of(again) == "number-in-use"
+    second = client.post(f"/api/scan/{d['scan_id']}/program", json={**body, "new_revision": True})
+    assert second.status_code == 200, second.text
+    prog = lambda r: r.json()["program"].get("program") or r.json()["program"]
+    assert prog(second)["number"] == 41
+    assert prog(second)["revision"] == prog(first)["revision"]        # the latest revision is a draft: replaced

@@ -118,10 +118,11 @@ function panelState() {
   const prod = String((window.clcvStatus && window.clcvStatus.mode) || "") === "production";
   const v = snap.virtual_plc || {};
   const running = v.running !== undefined ? !!v.running : !!(snap.master && snap.master.owner === "virtual");
+  const modbus = !!(snap.master && snap.master.owner === "modbus");
   for (const [action, x] of vbtns) {
-    const off = prod ? action !== "stop" : action === "start" ? running : action === "stop" ? !running : !running;
+    const off = modbus || (prod ? action !== "stop" : action === "start" ? running : action === "stop" ? !running : !running);
     x.disabled = off;
-    x.title = off ? (prod ? "Test mode only: the line PLC drives the station in Production." : action === "start" ? "Already running." : "Press Start first.") : "";
+    x.title = off ? (modbus ? "A Modbus master (the line PLC) owns the outputs: the test panel waits until it lets go." : prod ? "Test mode only: the line PLC drives the station in Production." : action === "start" ? "Already running." : "Press Start first.") : "";
   }
   if (live.vstate) mount(live.vstate, prod ? el("div", { class: "banner info" }, "Production mode: the PLC test panel is off. The line PLC drives the station.")
     : running ? el("div", {}, lamp(true, false), " Running: it owns the PLC outputs and sends the PLC heartbeat.")

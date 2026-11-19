@@ -18,17 +18,24 @@ export function renderTopbar(st) {
   let state = String(st.state || "UNKNOWN").toUpperCase();
   let cls = statusClass(state);
   if (String(st.mode) === "test" && state === "NOT_READY") { state = st.active_program ? "CHECK SETUP" : "NO PROGRAM"; cls = "s-warn"; }
-  setBadge($("tb-state"), state.replaceAll("_", " "), cls);
   const reasons = (st.not_ready || []).filter((r) => r.bit !== 1).map((r) => r.text).join("; ");
   $("tb-state").title = reasons ? (st.mode === "production" ? "Not ready for production: " : "Needed before testing: ") + reasons : "Station state";
   const p = st.active_program;
   $("tb-prog").textContent = p ? ("P" + p.number + " r" + p.revision + "  " + (p.name || "")) : "No program active";
   $("tb-sig").textContent = p ? (p.signature !== null && p.signature !== undefined ? fmtSig(p.signature) : (p.signature_hex || "")) : "";
-  if (lastState && lastState !== state && state !== "READY" && state !== "BUSY") {
-    toast("Station " + state.replaceAll("_", " ").toLowerCase() + (reasons ? ": " + reasons : ""), "warn",
-      (st.not_ready && st.not_ready[0] && st.not_ready[0].action) || "");
-  }
-  lastState = state;
+  // A PLC cycle passes through "not ready" for a few hundred ms (result waiting for its acknowledge): show a
+  // not-ready state only when it lasts, so the badge does not flicker and no toast is raised for every part.
+  const show = () => {
+    setBadge($("tb-state"), state.replaceAll("_", " "), cls);
+    if (lastState && lastState !== state && state !== "READY" && state !== "BUSY") {
+      toast("Station " + state.replaceAll("_", " ").toLowerCase() + (reasons ? ": " + reasons : ""), "warn",
+        (st.not_ready && st.not_ready[0] && st.not_ready[0].action) || "");
+    }
+    lastState = state;
+  };
+  clearTimeout(renderTopbar.hold);
+  const brief = (state === "NOT_READY" || state === "CHECK SETUP") && (lastState === "READY" || lastState === "BUSY");
+  if (brief) renderTopbar.hold = setTimeout(show, 1500); else show();
 }
 
 function setLive(ok, text) {

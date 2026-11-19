@@ -274,11 +274,11 @@ def prove(program: Program, frames: list[np.ndarray], *, role: str = "main", tea
             runs = _run(program, verify_imgs)
     if mode == "all":                                               # 3. teach on the good frames
         tids = [t.id for t in program.tools if mine(t.id) and not t.type.startswith("locate.")]
-        program = _teach_many(program, tids, teach_imgs, report, static)
+        program = _teach_hardened(program, tids, teach_imgs, report, static)
         runs = _run(program, verify_imgs)                           # 4. verify on all good frames
         bad = _failing(runs, mine)
         if bad and len(verify_imgs) > len(teach_imgs):
-            program = _teach_many(program, bad, verify_imgs, report, static)
+            program = _teach_hardened(program, bad, verify_imgs, report, static)
             for tid in bad:
                 report["tools"].setdefault(tid, {})["retaught_on_all_frames"] = True
             runs = _run(program, verify_imgs)
@@ -287,7 +287,7 @@ def prove(program: Program, frames: list[np.ndarray], *, role: str = "main", tea
             program = _replace_or_drop(program, bad, runs, alternatives, report)
             replaced = [r["id"] for r in report["replaced"] if r["id"] in bad]
             if replaced:
-                program = _teach_many(program, replaced, verify_imgs, report, static)
+                program = _teach_hardened(program, replaced, verify_imgs, report, static)
             runs = _run(program, verify_imgs)
             program = _replace_or_drop(program, _failing(runs, mine), runs, {}, report)
             runs = _run(program, verify_imgs)
@@ -303,6 +303,37 @@ def prove(program: Program, frames: list[np.ndarray], *, role: str = "main", tea
     report["cycle_ms"] = round(sum(v["time_ms"] for v in runs.values()), 1)
     report["prove_ms"] = round((time.perf_counter() - t0) * 1000, 1)
     return program, report
+
+
+PRESENCE_LO_RATIO = 0.6
+"""Presence checks taught on good pictures only keep at least 60 % of their taught area (see _harden_presence)."""
+
+
+def _teach_hardened(program: Program, tids: list[str], imgs: list[dict[str, np.ndarray]], report: dict,
+                    static: dict | None = None) -> Program:
+    return _harden_presence(_teach_many(program, tids, imgs, report, static), tids)
+
+
+def _harden_presence(program: Program, tids) -> Program:
+    """Presence checks taught on good pictures only become one-sided with a wide floor.
+
+    A missing clip or a blocked hole removes most of the counted area; lighting and exposure drift move it by a few
+    per cent. Two-sided limits taught from a handful of near-identical frames rejected good parts on the station
+    when the picture got 1.5 % brighter (2026-11-19: 5 false rejects in a row, clips 'too big', holes 'too small').
+    So: area_pct lo = min(taught lo, PRESENCE_LO_RATIO x taught centre), no upper limit. Real NG pictures taught in
+    Studio (class separation) can tighten it again."""
+    want = set(tids)
+    prog = program.model_copy(deep=True)
+    for t in prog.tools:
+        if t.id not in want or t.type != "presence.area":
+            continue
+        lim = t.limits.get("area_pct")
+        if lim is None or lim.lo is None:
+            continue
+        centre = (lim.lo + lim.hi) / 2.0 if lim.hi is not None else lim.lo
+        t.limits = {**t.limits, "area_pct": Limits(lo=round(min(lim.lo, PRESENCE_LO_RATIO * centre), 3), hi=None,
+                                                    unit=lim.unit)}
+    return prog
 
 
 def _relax_quality(program: Program, runs: dict, mine) -> Program:

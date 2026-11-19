@@ -166,7 +166,9 @@ def _teach_mode(body: dict[str, Any], default: str) -> str:
 @router.post("/api/scan/{scan_id}/program")
 def scan_program(request: Request, scan_id: str, body: dict[str, Any] = Body(...)) -> JSONResponse:
     """Draft program from the scan (quality gate + locator + selected checks), proven and taught on the scan
-    frames, saved as revision 1 of a new program number."""
+    frames, saved as revision 1 of a new program number. With "new_revision": true an existing number is rebuilt
+    (after a lighting or camera change): a draft latest revision is replaced, otherwise a new draft revision is added
+    and the approved / active revisions stay as they are."""
     user = require_at_least(request, "engineer")
     ctx = get_ctx(request)
     store, meta = _scan_or_404(ctx, scan_id)
@@ -179,8 +181,9 @@ def scan_program(request: Request, scan_id: str, body: dict[str, Any] = Body(...
         raise ServiceError("bad-request", "'number' must be an integer.") from None
     if not 1 <= number <= 65535:
         raise ServiceError("bad-request", "'number' must be 1-65535 (the PLC program number).")
-    if _revisions(ctx, number):
-        raise ServiceError("number-in-use", f"Program number {number} already exists.", "Choose a free number.")
+    if _revisions(ctx, number) and not body.get("new_revision"):
+        raise ServiceError("number-in-use", f"Program number {number} already exists.",
+                           "Choose a free number, or rebuild it as a new revision (new_revision).")
     parts = body.get("part_numbers") or []
     if not isinstance(parts, list) or not all(isinstance(p, str) for p in parts):
         raise ServiceError("bad-request", "'part_numbers' must be a list of strings.")
