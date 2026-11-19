@@ -1,6 +1,6 @@
 {% extends "shell.html" %}
 {% block title %}Program Studio - {{ studio_title }}{% endblock %}
-{% block head %}<link rel="stylesheet" href="/static/studio/studio.css">{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/studio/studio.css"><link rel="stylesheet" href="/static/studio/scan.css">{% endblock %}
 {% block content %}
 <div class="studio" id="studio" data-mode="{{ boot.mode }}">
   <header class="st-revbar" id="st-revbar">
@@ -14,6 +14,7 @@
       <span id="rv-problems"></span>
     </div>
     <div class="st-actions">
+      <button class="btn" id="btn-autodetect" type="button" title="Auto-detect: scan the image for features and propose checks">Auto-detect</button>
       <button class="btn" id="btn-settings" type="button">Settings</button>
       <button class="btn" id="btn-undo" type="button" title="Undo (Ctrl+Z)">Undo</button>
       <button class="btn" id="btn-redo" type="button" title="Redo (Ctrl+Y)">Redo</button>

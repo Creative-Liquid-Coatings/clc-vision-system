@@ -7,6 +7,7 @@ import { renderToolList, renderProps, renderPropsLive, deleteTool } from "./tool
 import { renderResults } from "./results.js";
 import { LibraryPane, imageUrl } from "./library.js";
 import { openDialog, confirmDialog, settingsDialog, teachDialog, diffDialog, reportDialog } from "./dialogs.js";
+import { initScan } from "./scan.js";
 
 const RUN_DEBOUNCE_MS = 350;
 const STATE_CLASS = { draft: "s-idle", verified: "s-info", approved: "s-ok", active: "s-ok", retired: "s-idle" };
@@ -260,6 +261,7 @@ async function main() {
   canvas = new StudioCanvas($("st-viewport"), $("st-canvasbar"));
   library = new LibraryPane($("tab-library"), $("tab-regression"), $("reg-count"));
   wire();
+  initScan(canvas);
   if (S.boot.error) { fatal(S.boot.error); return; }
   try {
     const tt = await api("GET", "/api/studio/tool-types", undefined, { quiet: true });

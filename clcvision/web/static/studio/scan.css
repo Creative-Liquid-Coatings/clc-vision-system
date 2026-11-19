@@ -1,0 +1,36 @@
+/* Auto-detect panel (Program Studio) and its canvas layer. */
+.scan-panel { position: fixed; right: 14px; top: 104px; width: 400px; max-height: calc(100vh - 124px); z-index: 40;
+  display: flex; flex-direction: column; gap: 6px; padding: 10px; background: var(--panel); border: 1px solid var(--line-2);
+  border-radius: var(--radius); box-shadow: var(--shadow); }
+.scan-panel[hidden] { display: none; }
+.scan-head { display: flex; align-items: baseline; gap: 6px; }
+.scan-head .scan-close { margin-left: auto; }
+.scan-ctrls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.scan-ctrls .btn.active { outline: 2px solid var(--accent); }
+.scan-chk { display: inline-flex; align-items: center; gap: 3px; font-size: 12px; }
+.scan-sel { margin-left: auto; font-size: 12px; display: inline-flex; gap: 3px; align-items: center; }
+.scan-status { font-size: 12px; line-height: 1.35; min-height: 2.6em; }
+.scan-list { overflow: auto; flex: 1 1 auto; min-height: 120px; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); }
+.scan-row { display: grid; grid-template-columns: 18px 6px 56px 1fr 74px; align-items: center; gap: 6px; padding: 3px 2px;
+  border-bottom: 1px solid var(--line); cursor: pointer; font-size: 12px; }
+.scan-row:hover { background: var(--panel-2); }
+.scan-row.scan-nop { opacity: 0.55; }
+.scan-sw { width: 6px; height: 34px; border-radius: 2px; }
+.scan-thumb { width: 56px; height: 42px; border-radius: 3px; background-color: #000; background-repeat: no-repeat;
+  border: 1px solid var(--line); image-rendering: auto; }
+.scan-name { display: flex; flex-direction: column; min-width: 0; }
+.scan-name b, .scan-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scan-score { display: flex; align-items: center; gap: 4px; justify-content: flex-end; }
+.scan-bar { width: 34px; height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; display: inline-block; }
+.scan-bar i { display: block; height: 100%; background: var(--accent); }
+.scan-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.scan-foot { flex-basis: 100%; font-size: 11px; }
+/* canvas layer (image px; strokes stay 1-2 screen px at any zoom) */
+.scan-layer .scan-region { fill: rgba(255, 255, 255, 0.04); stroke: #fff; stroke-width: 1.5; stroke-dasharray: 6 4; vector-effect: non-scaling-stroke; }
+.scan-cand polygon, .scan-cand circle, .scan-cand line { fill: none; stroke: var(--k, #ccc); stroke-width: 1.5; vector-effect: non-scaling-stroke; opacity: 0.85; }
+.scan-cand line { stroke-width: 2.5; }
+.scan-cand.on polygon, .scan-cand.on circle { stroke-width: 2.5; opacity: 1; }
+.scan-cand.hot polygon, .scan-cand.hot circle, .scan-cand.hot line { stroke-width: 3.5; opacity: 1; }
+.scan-cand .scan-roi { stroke-dasharray: 5 3; stroke-width: 1.2; opacity: 0.9; }
+.scan-cand text { fill: var(--k, #ccc); paint-order: stroke; stroke: #000; stroke-width: 3px; vector-effect: non-scaling-stroke;
+  font-family: var(--mono); font-weight: 600; }
