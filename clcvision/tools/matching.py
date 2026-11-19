@@ -1,0 +1,268 @@
+"""Rotation-tolerant normalised cross-correlation (NCC) pattern matcher, coarse to fine.
+
+Design (lane 04 s4.2, mirroring Keyence's documented pattern-search stages and HALCON NCC):
+
+1. Gaussian pyramids of the template (with its support mask) and of the search image.
+2. Top level: exhaustive masked cv2.matchTemplate(TM_CCOEFF_NORMED) for every rotation in the range.
+   The angle step follows the chord rule: the template's outermost pixel moves <= 1 px between
+   neighbouring angles. Rotated templates are masked so the empty rotation corners never count.
+3. Lower levels: each candidate is re-scored at angle a and a +/- step(level) in a +/-2 px window. Here
+   the small *image patch* is de-rotated into the template frame instead of rotating the template, so the
+   template stays axis-aligned and OpenCV's fast unmasked path applies (rectangular templates).
+4. Level 0: hill-climb on the angle, parabolic interpolation of the score over angle, then parabolic
+   sub-pixel position in x and y.
+
+Conventions: pixel-centred image coordinates, angles in degrees clockwise-positive on screen (y down).
+A match reports where the template *reference point* (the part origin) lies and the template rotation,
+so callers get a part pose directly. cv2.pyrDown samples even pixels, so level-l coordinates map to
+level 0 by the pure factor 2**l (no half-pixel shift).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+CHORD_PX = 1.0            # max displacement of the outermost template pixel between tested angles
+MIN_TOP_SIDE = 16         # smallest template side (px) allowed at the top pyramid level
+MAX_LEVELS = 5
+TOP_PEAKS_PER_ANGLE = 4
+MAX_CANDIDATES = 6
+FINAL_CANDIDATES = 3
+LOCAL_RADIUS = 2
+CANDIDATE_DROP = 0.25     # candidates scoring this much below the best are dropped while tracking
+
+
+@dataclass(frozen=True)
+class Match:
+    x: float              # image px of the template reference point
+    y: float
+    angle_deg: float      # template rotation, clockwise-positive
+    score: float          # NCC in [-1, 1]
+
+
+@dataclass(frozen=True)
+class _Rotated:
+    templ: np.ndarray
+    mask: np.ndarray | None          # uint8 0/255, None = full support (fast path)
+    offset: np.ndarray               # reference point relative to the canvas top-left
+
+
+def chord_step_deg(radius_px: float, chord_px: float = CHORD_PX) -> float:
+    if radius_px <= chord_px:
+        return 30.0
+    return math.degrees(math.acos(1.0 - chord_px * chord_px / (2.0 * radius_px * radius_px)))
+
+
+def _rot(angle_deg: float) -> np.ndarray:
+    a = math.radians(angle_deg)
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s], [s, c]])
+
+
+def ncc(image: np.ndarray, templ: np.ndarray, mask: np.ndarray | None) -> np.ndarray:
+    """TM_CCOEFF_NORMED; undefined windows (flat image) score -1 so they never win."""
+    if mask is None:
+        res = cv2.matchTemplate(image, templ, cv2.TM_CCOEFF_NORMED)
+    else:
+        res = cv2.matchTemplate(image, templ, cv2.TM_CCOEFF_NORMED, mask=mask)
+    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    return np.clip(res, -1.0, 1.0, out=res)
+
+
+def _parabola(a: float, b: float, c: float) -> float:
+    """Vertex offset of the parabola through (-1, a), (0, b), (1, c); 0 when b is not a maximum."""
+    denom = a - 2.0 * b + c
+    if denom >= 0.0:
+        return 0.0
+    return float(np.clip(0.5 * (a - c) / denom, -0.5, 0.5))
+
+
+class _Level:
+    def __init__(self, templ: np.ndarray, support: np.ndarray, ref: np.ndarray) -> None:
+        self.templ = templ
+        self.support = support
+        self.ref = ref
+        h, w = templ.shape
+        self.centre = np.array([(w - 1) / 2.0, (h - 1) / 2.0])
+        self.radius = 0.5 * math.hypot(w, h)
+        self.step_deg = chord_step_deg(self.radius)
+        valid = support >= 0.999
+        self.mask = None if bool(valid.all()) else valid.astype(np.uint8) * 255
+
+    def rotated(self, angle_deg: float) -> _Rotated:
+        """Template rotated about its centre onto a canvas that holds it completely."""
+        h, w = self.templ.shape
+        r = _rot(angle_deg)
+        cw = int(math.ceil(abs(w * r[0, 0]) + abs(h * r[0, 1]) - 1e-9))
+        ch = int(math.ceil(abs(w * r[1, 0]) + abs(h * r[1, 1]) - 1e-9))
+        centre_canvas = np.array([(cw - 1) / 2.0, (ch - 1) / 2.0])
+        m = np.hstack([r, (centre_canvas - r @ self.centre)[:, None]])
+        templ = cv2.warpAffine(self.templ, m, (cw, ch), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        support = cv2.warpAffine(self.support, m, (cw, ch), flags=cv2.INTER_LINEAR,
+                                 borderMode=cv2.BORDER_CONSTANT)
+        valid = support >= 0.999
+        mask = None if bool(valid.all()) else valid.astype(np.uint8) * 255
+        return _Rotated(templ, mask, centre_canvas + r @ (self.ref - self.centre))
+
+    def score_at(self, image: np.ndarray, origin: np.ndarray, angle_deg: float, radius: int,
+                 subpixel: bool = False) -> tuple[np.ndarray, float] | None:
+        """Best (origin, score) within +/-radius px of origin at a fixed angle (level coordinates).
+
+        The image patch is de-rotated into the template frame: patch(q) = I(origin + R(q - ref)) for
+        template coordinates q extended by radius, so the axis-aligned template slides over it."""
+        h, w = self.templ.shape
+        r = _rot(angle_deg)
+        t = origin - r @ (self.ref + radius)
+        m = np.hstack([r, t[:, None]])
+        patch = cv2.warpAffine(image, m, (w + 2 * radius, h + 2 * radius),
+                               flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+        res = ncc(patch, self.templ, self.mask)
+        iy, ix = np.unravel_index(int(np.argmax(res)), res.shape)
+        dx = dy = 0.0
+        if subpixel:
+            if 0 < ix < res.shape[1] - 1:
+                dx = _parabola(res[iy, ix - 1], res[iy, ix], res[iy, ix + 1])
+            if 0 < iy < res.shape[0] - 1:
+                dy = _parabola(res[iy - 1, ix], res[iy, ix], res[iy + 1, ix])
+        delta = np.array([ix - radius + dx, iy - radius + dy])
+        return origin + r @ delta, float(res[iy, ix])
+
+
+class PatternModel:
+    """Prepared template (pyramid + top-level rotations). Immutable after construction; thread-safe."""
+
+    def __init__(self, template: np.ndarray, mask: np.ndarray | None, ref_xy: tuple[float, float],
+                 angle_range_deg: float, levels: int | None = None) -> None:
+        templ = np.ascontiguousarray(template, np.float32)
+        support = np.ones_like(templ) if mask is None else (np.asarray(mask) > 0).astype(np.float32)
+        if templ.ndim != 2 or templ.shape != support.shape:
+            raise ValueError("template and mask must be 2-D and the same size")
+        if int((support > 0).sum()) < 16 or float(templ[support > 0].std()) < 1.0:
+            raise ValueError("template has no contrast (or no support): cannot locate on it")
+        if levels is None:
+            levels = 0
+            while levels < MAX_LEVELS and min(templ.shape) / 2 ** (levels + 1) >= MIN_TOP_SIDE:
+                levels += 1
+        ref = np.asarray(ref_xy, np.float64)
+        self.levels = [_Level(templ, support, ref)]
+        for level in range(1, levels + 1):
+            templ, support = cv2.pyrDown(templ), cv2.pyrDown(support)
+            self.levels.append(_Level(templ, support, ref / 2 ** level))
+        self.angle_range = float(angle_range_deg)
+        top = self.levels[-1]
+        if self.angle_range > 0:
+            n = max(1, int(math.ceil(2.0 * self.angle_range / top.step_deg)))
+            self.top_angles = [float(a) for a in np.linspace(-self.angle_range, self.angle_range, n + 1)]
+        else:
+            self.top_angles = [0.0]
+        self.top_rotated = [top.rotated(a) for a in self.top_angles]
+        self.size = (int(template.shape[1]), int(template.shape[0]))
+
+    @property
+    def top_level(self) -> int:
+        return len(self.levels) - 1
+
+    def find(self, image: np.ndarray, max_matches: int = 1) -> list[Match]:
+        """Best matches (sorted by score) of the template anywhere in 'image' (2-D grey)."""
+        img = np.ascontiguousarray(image, np.float32)
+        pyramid = [img]
+        for _ in range(self.top_level):
+            pyramid.append(cv2.pyrDown(pyramid[-1]))
+        cands = self._top_candidates(pyramid[-1])
+        for level in range(self.top_level - 1, 0, -1):
+            cands = self._track(pyramid[level], level, cands)
+        cands = cands[:FINAL_CANDIDATES] if max_matches == 1 else cands
+        matches = [m for m in (self._final(pyramid[0], c) for c in cands) if m is not None]
+        matches.sort(key=lambda m: -m.score)
+        kept: list[Match] = []
+        for m in matches:
+            if all(math.hypot(m.x - k.x, m.y - k.y) > 0.5 * self.levels[0].radius for k in kept):
+                kept.append(m)
+        return kept[:max_matches]
+
+    # -- stages ------------------------------------------------------------------------------------
+    def _clamp(self, angle: float) -> float:
+        return float(min(self.angle_range, max(-self.angle_range, angle)))
+
+    def _angles(self, angle: float, step: float) -> list[float]:
+        if self.angle_range <= 0:
+            return [0.0]
+        return sorted({self._clamp(angle - step), self._clamp(angle), self._clamp(angle + step)})
+
+    def _top_candidates(self, top: np.ndarray) -> list[tuple[float, float, float, float]]:
+        factor = 2 ** self.top_level
+        cands: list[tuple[float, float, float, float]] = []
+        for angle, rot in zip(self.top_angles, self.top_rotated):
+            th, tw = rot.templ.shape
+            if th > top.shape[0] or tw > top.shape[1]:
+                continue
+            res = ncc(top, rot.templ, rot.mask)
+            peaks = (res >= cv2.dilate(res, np.ones((3, 3), np.uint8))) & (res > 0.0)
+            ys, xs = np.nonzero(peaks)
+            if len(xs) == 0:
+                continue
+            order = np.argsort(-res[ys, xs])[:TOP_PEAKS_PER_ANGLE]
+            for i in order:
+                origin = (np.array([xs[i], ys[i]], np.float64) + rot.offset) * factor
+                cands.append((float(origin[0]), float(origin[1]), angle, float(res[ys[i], xs[i]])))
+        return self._nms(cands)
+
+    def _nms(self, cands: list[tuple[float, float, float, float]]) -> list[tuple[float, float, float, float]]:
+        cands = sorted(cands, key=lambda c: -c[3])
+        if cands:
+            cands = [c for c in cands if c[3] >= cands[0][3] - CANDIDATE_DROP]
+        min_dist = 0.5 * self.levels[0].radius
+        kept: list[tuple[float, float, float, float]] = []
+        for c in cands:
+            if all(math.hypot(c[0] - k[0], c[1] - k[1]) > min_dist for k in kept):
+                kept.append(c)
+                if len(kept) == MAX_CANDIDATES:
+                    break
+        return kept
+
+    def _track(self, image: np.ndarray, level: int, cands):
+        lev, factor = self.levels[level], 2 ** level
+        out = []
+        for x, y, angle, _score in cands:
+            best = None
+            for a in self._angles(angle, lev.step_deg):
+                hit = lev.score_at(image, np.array([x, y]) / factor, a, LOCAL_RADIUS)
+                if hit is not None and (best is None or hit[1] > best[3]):
+                    best = (float(hit[0][0] * factor), float(hit[0][1] * factor), a, hit[1])
+            if best is not None:
+                out.append(best)
+        return self._nms(out)
+
+    def _final(self, image: np.ndarray, cand) -> Match | None:
+        lev = self.levels[0]
+        origin = np.array([cand[0], cand[1]], np.float64)
+        angle = cand[2]
+        if self.angle_range > 0:
+            step = lev.step_deg
+            cache: dict[float, tuple[np.ndarray, float]] = {}
+
+            def score(a: float) -> tuple[np.ndarray, float]:
+                key = round(a, 9)
+                if key not in cache:
+                    cache[key] = lev.score_at(image, origin, a, LOCAL_RADIUS)
+                return cache[key]
+
+            for _ in range(6):                      # hill-climb to the best angle on the level-0 grid
+                s_minus, s_mid, s_plus = score(angle - step), score(angle), score(angle + step)
+                if s_minus[1] > s_mid[1] and s_minus[1] >= s_plus[1] and angle - step >= -self.angle_range:
+                    angle -= step
+                elif s_plus[1] > s_mid[1] and angle + step <= self.angle_range:
+                    angle += step
+                else:
+                    break
+            s_minus, s_mid, s_plus = score(angle - step), score(angle), score(angle + step)
+            origin = s_mid[0]
+            angle = self._clamp(angle + step * _parabola(s_minus[1], s_mid[1], s_plus[1]))
+        else:
+            angle = 0.0
+        hit = lev.score_at(image, origin, angle, LOCAL_RADIUS)
+        hit = lev.score_at(image, hit[0], angle, LOCAL_RADIUS, subpixel=True)
+        return Match(float(hit[0][0]), float(hit[0][1]), float(angle), float(hit[1]))
