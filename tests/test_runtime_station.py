@@ -1,0 +1,227 @@
+from pathlib import Path
+
+import pytest
+
+from clcvision.acquisition.base import FrameStatus
+from clcvision.model.camera import BindingState
+from clcvision.model.status import ToolStatus, TotalStatus
+from clcvision.runtime.services import ServiceError
+from clcvision.runtime.station import STATION_TOOL_ID, StationState
+from clcvision.store.db import KV_ACTIVE_PROGRAM
+from tests.test_runtime_fakes import BOOM_LEVEL, NG_LEVEL, Rig
+
+
+@pytest.fixture()
+def rig(tmp_path):
+    r = Rig(tmp_path, mode="run")
+    yield r
+    r.close()
+
+
+def _codes(result):
+    return result.tools[0].values.get("fault_codes", []) if result.first_fail == STATION_TOOL_ID else []
+
+
+def test_ready_status_and_ok_trigger_with_evidence(rig):
+    st = rig.station.status()
+    assert st["state"] == StationState.READY.value and st["ready"] and st["not_ready_reasons"] == []
+    ap = st["active_program"]
+    assert ap["number"] == 7 and ap["signature_hex"].startswith("16#") and len(ap["sha256"]) == 64
+    r = rig.station.trigger(part_seq=41)
+    assert r.total == TotalStatus.OK and r.part_seq == 41 and r.passed()
+    assert r.camera_serials == {"main": "SN0001"} and r.settings_hashes == {"main": "abc123"}
+    png = Path(r.evidence["main"])
+    assert png.exists() and png.suffix == ".png" and png.parent.parent.name == "evidence"
+    assert png.with_name(png.stem + "_ovl.jpg").exists()
+    assert rig.station.evidence_files(r.inspection_id)["main"]["overlay"]
+    assert set(r.timings_ms) >= {"grab", "process", "evidence", "cycle"}
+    assert rig.engine.budgets[-1] is not None and rig.engine.budgets[-1] <= 1500
+    stored = rig.station.result(r.inspection_id)
+    assert stored.total == TotalStatus.OK and stored.evidence == r.evidence
+    c = rig.station.status()["counters"]
+    assert (c["total"], c["ok"], c["yield_pct"]) == (1, 1, 100.0)
+
+
+def test_ng_result_counts(rig):
+    rig.fleet.level["main"] = NG_LEVEL
+    r = rig.station.trigger(part_seq=2)
+    assert r.total == TotalStatus.NG and r.first_fail == "clip" and r.reason_code == 201
+    c = rig.station.status()["counters"]
+    assert (c["total"], c["ng"], c["yield_pct"]) == (1, 1, 0.0)
+
+
+def test_grab_error_gives_stored_not_evaluated(rig):
+    rig.fleet.errors["main"] = ServiceError("camera-offline", "Camera SN0001 is not reachable", "check cable")
+    calls = rig.engine.calls
+    r = rig.station.trigger()
+    assert r.total == TotalStatus.NOT_EVALUATED and 2001 in _codes(r)
+    assert "not reachable" in r.tools[0].message and r.tools[0].status == ToolStatus.ERROR
+    assert rig.station.result(r.inspection_id).total == TotalStatus.NOT_EVALUATED
+    assert rig.engine.calls == calls      # the engine never ran on a missing image
+
+
+def test_frame_timeout_and_config_mismatch(rig):
+    rig.fleet.status["main"] = FrameStatus.TIMEOUT
+    assert 2004 in _codes(rig.station.trigger())
+    rig.fleet.status["main"] = FrameStatus.CONFIG_MISMATCH
+    assert 2002 in _codes(rig.station.trigger())
+
+
+def test_engine_exception_is_stored_not_evaluated_with_evidence(rig):
+    rig.fleet.level["main"] = BOOM_LEVEL
+    r = rig.station.trigger(part_seq=9)
+    assert r.total == TotalStatus.NOT_EVALUATED and "tool exploded" in r.tools[0].message
+    assert Path(r.evidence["main"]).exists()
+    assert rig.station.result(r.inspection_id).total == TotalStatus.NOT_EVALUATED
+
+
+def test_exactly_one_stored_result_per_trigger(rig):
+    outcomes = []
+    for setup in (lambda: None, lambda: rig.fleet.errors.update(main=RuntimeError("x")),
+                  lambda: rig.fleet.errors.clear() or rig.fleet.level.update(main=BOOM_LEVEL),
+                  lambda: rig.fleet.level.update(main=NG_LEVEL)):
+        setup()
+        outcomes.append(rig.station.trigger().inspection_id)
+    stored = rig.station.results(limit=50)
+    assert sorted(r.inspection_id for r in stored) == sorted(outcomes) and len(set(outcomes)) == 4
+
+
+def test_busy_trigger_refused(rig):
+    rig.station._trigger_lock.acquire()
+    try:
+        with pytest.raises(ServiceError) as e:
+            rig.station.trigger()
+        assert e.value.code == "busy"
+    finally:
+        rig.station._trigger_lock.release()
+
+
+def test_run_mode_not_ready_never_grabs_or_passes(rig):
+    rig.fleet.bindings_["main"] = rig.fleet.bindings_["main"].__class__(
+        "station-1", "main", "SN0001", BindingState.PENDING)
+    st = rig.station.status()
+    assert st["state"] == "NOT_READY" and st["not_ready_reasons"][0]["code"] == 2003
+    assert st["not_ready_mask"] & (1 << 4)
+    grabs = rig.fleet.grabs
+    r = rig.station.trigger()
+    assert r.total == TotalStatus.NOT_EVALUATED and 2003 in _codes(r) and rig.fleet.grabs == grabs
+    assert rig.station.status()["counters"]["not_evaluated"] == 1
+
+
+def test_development_camera_blocked_in_run_mode(tmp_path):
+    rig = Rig(tmp_path, mode="run")
+    rig.fleet.cams[0]["identity"]["production_allowed"] = False
+    reasons = rig.station.status()["not_ready_reasons"]
+    assert any(r["code"] == 2003 and "development" in r["text"] for r in reasons)
+    rig.close()
+
+
+def test_non_production_frames_only_in_simulation(tmp_path):
+    rig = Rig(tmp_path, mode="setup")
+    rig.fleet.status["main"] = FrameStatus.NON_PRODUCTION
+    r = rig.station.trigger()
+    assert r.total == TotalStatus.NOT_EVALUATED and 2003 in _codes(r) and r.is_test
+    rig.station.set_mode("simulation", "eng")
+    r = rig.station.trigger()
+    assert r.total == TotalStatus.OK and r.source == "simulation" and r.is_test and not r.passed()
+    st = rig.station.status()
+    assert st["counters"]["total"] == 0 and st["test_counters"]["total"] == 2
+    assert any(x["bit"] == 1 for x in st["not_ready_reasons"])        # offline: not a production station
+    rig.close()
+
+
+def test_no_active_program(tmp_path):
+    rig = Rig(tmp_path, mode="run", activate=False)
+    st = rig.station.status()
+    assert st["active_program"] is None and st["not_ready_reasons"][0]["code"] == 3001
+    r = rig.station.trigger()
+    assert r.total == TotalStatus.NOT_EVALUATED and 3001 in _codes(r)
+    rig.close()
+
+
+def test_load_program_checks(rig):
+    with pytest.raises(ServiceError) as e:
+        rig.station.load_program(55)
+    assert e.value.code == "program-not-found"
+    p = rig.programs.save_draft(rig.programs.get(7).model_copy(update={"name": "v2"}), "carol")
+    assert p.revision == 2
+    prog = rig.station.load_program(7)
+    assert prog.revision == 1 and rig.store.kv_get(KV_ACTIVE_PROGRAM) == 7
+
+
+def test_listeners_status_result_and_acquired(rig):
+    events = []
+    remove = rig.station.add_listener(lambda ev, payload: events.append((ev, payload)))
+    rig.station.add_listener(lambda ev, payload: 1 / 0)          # a broken listener must not matter
+    rig.station.trigger(part_seq=3)
+    kinds = [e[0] for e in events]
+    assert kinds.count("result") == 1 and "acquired" in kinds and "status" in kinds
+    res = next(p for k, p in events if k == "result")
+    assert res["part_seq"] == 3 and res["total_name"] == "OK"
+    remove()
+    n = len(events)
+    rig.station.trigger()
+    assert len(events) == n
+
+
+def test_run_on_images_is_test_and_not_counted(rig):
+    r = rig.station.run_on_images(7, {"main": "ng1"})
+    assert r.total == TotalStatus.NG and r.is_test and r.source == "replay"
+    assert r.camera_serials["main"] == "library:ng1" and Path(r.evidence["main"]).exists()
+    assert rig.station.status()["counters"]["total"] == 0
+    with pytest.raises(ServiceError) as e:
+        rig.station.run_on_images(7, {"main": "missing"})
+    assert e.value.code == "image-not-found"
+    with pytest.raises(ServiceError) as e:
+        rig.station.run_on_images(7, {})
+    assert e.value.code == "missing-image"
+
+
+def test_test_trigger_never_counts_as_production(rig):
+    r = rig.station.trigger(test=True)
+    assert r.total == TotalStatus.OK and r.is_test and not r.passed()
+    assert rig.station.status()["counters"]["total"] == 0
+
+
+def test_results_filters_and_reset_counters(rig):
+    rig.station.trigger()
+    rig.fleet.level["main"] = NG_LEVEL
+    rig.station.trigger()
+    assert [r.total for r in rig.station.results(filters={"total": "NG"})] == [TotalStatus.NG]
+    with pytest.raises(ServiceError):
+        rig.station.results(filters={"total": "BOGUS"})
+    with pytest.raises(ServiceError):
+        rig.station.result(999)
+    c = rig.station.reset_counters("lead")
+    assert c["total"] == 0 and rig.station.status()["counters"]["total"] == 0
+    assert any(e["event"] == "station.counters_reset" for e in rig.audit.recent(5))
+
+
+def test_mode_persisted_and_audited(rig):
+    with pytest.raises(ServiceError):
+        rig.station.set_mode("party", "x")
+    rig.station.set_mode("setup", "eng")
+    assert rig.store.kv_get("station.mode") == "setup"
+    assert any(e["event"] == "station.mode" and e["details"]["to"] == "setup" for e in rig.audit.recent(5))
+
+
+def test_plc_heartbeat_hook_and_latched_fault(rig):
+    rig.station.set_plc_health(lambda: False)
+    assert any(r["code"] == 1001 for r in rig.station.status()["not_ready_reasons"])
+    rig.station.set_plc_health(lambda: None)
+    rig.station.raise_fault(6002, "Challenge part CH-101 failed", source="challenge")
+    st = rig.station.status()
+    assert st["state"] == "FAULT" and st["faults"][0]["code"] == 6002
+    assert rig.station.clear_faults("plc", plc=True) == []           # not PLC-resettable
+    assert [f["code"] for f in rig.station.clear_faults("quality")] == [6002]
+    assert rig.station.status()["state"] == "READY"
+
+
+def test_parallel_grab_for_two_roles(tmp_path):
+    rig = Rig(tmp_path, mode="run", roles=("left", "right"))
+    r = rig.station.trigger()
+    assert r.total == TotalStatus.OK and set(r.evidence) == {"left", "right"}
+    rig.fleet.errors["right"] = TimeoutError("no frame")
+    r = rig.station.trigger()
+    assert r.total == TotalStatus.NOT_EVALUATED and 2004 in _codes(r) and "left" in r.evidence
+    rig.close()

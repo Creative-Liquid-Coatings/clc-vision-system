@@ -1,0 +1,800 @@
+"""Station runtime: state machine, readiness gating and trigger -> exactly one stored result.
+
+Lane 08 sections 2.2.1 and 4.4, lane 10 sections 2.6 and 4.1, QA lane 13 section 3. Rules (fail closed):
+* Every accepted trigger stores exactly one InspectionResult, whatever happens (camera error, engine exception,
+  evidence failure). Station-level failures are reported as NOT_EVALUATED with a pseudo tool "_station" whose
+  message/action carry the reason, so the operator always sees *why*.
+* Modes: "run" (production), "setup" (engineering on real cameras; results are test results) and "simulation"
+  (development cameras / replay allowed; results are test results with source "simulation"). Only run-mode,
+  non-test, non-challenge results count as production and can pass a part.
+* In run mode a production trigger while not ready yields NOT_EVALUATED with the not-ready reasons; it never
+  grabs, never runs tools and never passes.
+* Not-ready reasons are computed live and carry the lane 10 fault code and NotReadyReasons bit, so the web
+  diagnostics page and the PLC interface explain the same thing with the same numbers.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from ..acquisition.base import Frame, FrameStatus
+from ..model.camera import BindingState
+from ..model.program import Program, format_signature
+from ..model.results import InspectionResult, ToolResult
+from ..model.status import ToolStatus, TotalStatus
+from ..plc.map import (NR_CAMERA, NR_CHALLENGE, NR_FAULT, NR_HEARTBEAT, NR_OFFLINE, NR_PROGRAM, NR_SETTINGS,
+                       NR_STARTING, NR_STORAGE, fault)
+from ..store.codec import to_jsonable
+from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIVATION, KV_MODE, KV_TEST_COUNTERS,
+                        Store, iso, utc_now)
+from .evidence import EvidenceWriter, overlay_path
+from .services import ServiceError
+
+log = logging.getLogger(__name__)
+
+STATION_TOOL_ID = "_station"
+MODES = ("run", "setup", "simulation")
+DEFAULT_MODE = "setup"          # a fresh install is offline until someone deliberately selects run
+CYCLE_WINDOW = 200
+PRODUCTION, CHALLENGE, ENGINEERING = "production", "challenge", "engineering"
+# ServiceError codes raised by load_program -> lane 10 fault codes (used by the PLC interface)
+LOAD_FAULTS = {"program-not-found": 3001, "program-not-approved": 3002, "signature-mismatch": 3003,
+               "program-incomplete": 3004}
+
+
+class StationState(str, Enum):
+    INITIALIZING = "INITIALIZING"
+    NOT_READY = "NOT_READY"
+    READY = "READY"
+    BUSY = "BUSY"
+    FAULT = "FAULT"
+
+
+@dataclass(frozen=True)
+class Reason:
+    """One not-ready reason: lane 10 fault code (0 = mode/status, no fault), NotReadyReasons bit, text, action."""
+    code: int
+    bit: int
+    text: str
+    action: str = ""
+    role: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {"code": self.code, "bit": self.bit, "text": self.text, "action": self.action}
+        if self.role:
+            d["role"] = self.role
+        return d
+
+
+def reason(code: int, bit: int, text: str, action: str | None = None, role: str | None = None) -> Reason:
+    """Reason with the corrective action from the fault table unless one is given."""
+    return Reason(code, bit, text, action if action is not None else (fault(code).action if code else ""), role)
+
+
+@dataclass
+class _Run:
+    """Bookkeeping for one trigger or replay while its result is being built."""
+    iid: int
+    started: str
+    t0: float
+    day: date
+    part_seq: int
+    variant: int
+    is_test: bool
+    challenge_part: str | None
+    source: str
+    triggered: bool = True
+    serials: dict[str, str] = field(default_factory=dict)
+    hashes: dict[str, str] = field(default_factory=dict)
+    timings: dict[str, float] = field(default_factory=dict)
+    live_ok: bool = False
+
+
+def _ms(t0: float) -> float:
+    return round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def _cycle_stats(values: list[float]) -> dict[str, Any]:
+    if not values:
+        return {"n": 0, "p50": None, "p95": None, "max": None}
+    arr = np.asarray(values, dtype=np.float64)
+    return {"n": int(arr.size), "p50": round(float(np.percentile(arr, 50)), 1),
+            "p95": round(float(np.percentile(arr, 95)), 1), "max": round(float(arr.max()), 1)}
+
+
+def _counters_view(raw: dict[str, Any] | None) -> dict[str, Any]:
+    c = dict(raw or {})
+    total = int(c.get("total", 0))
+    view = {k: int(c.get(k, 0)) for k in ("total", "ok", "ng", "not_evaluated", "timeout", "aborted",
+                                          "challenge_pass", "challenge_fail")}
+    view["yield_pct"] = round(100.0 * view["ok"] / total, 2) if total else None
+    view["cycle_max_ms"] = round(float(c.get("cycle_max_ms", 0.0)), 1)
+    view["cycle_avg_ms"] = round(float(c.get("cycle_sum_ms", 0.0)) / total, 1) if total else 0.0
+    view["since"] = c.get("since")
+    return view
+
+
+class StationServiceImpl:
+    """StationService Protocol implementation (plus hooks used by the PLC interface and challenge service)."""
+
+    def __init__(self, settings: Any, fleet: Any, programs: Any, store: Store, audit: Any, engine: Any,
+                 library: Any, challenges: Any = None, *, clock: Callable[[], datetime] | None = None,
+                 evidence: EvidenceWriter | None = None) -> None:
+        self._initialized = False
+        self._settings = settings
+        self._station_id = str(getattr(settings, "station_id", "station-1"))
+        self._fleet = fleet
+        self._programs = programs
+        self._store = store
+        self._audit = audit
+        self._engine = engine
+        self._library = library
+        self._clock = clock or utc_now
+        self._evidence = evidence or EvidenceWriter(Path(settings.data_dir))
+        self._lock = threading.RLock()          # in-memory state below
+        self._trigger_lock = threading.Lock()   # held for a whole trigger: BUSY
+        self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
+        self._plc_health: Callable[[], bool | None] | None = None
+        self._challenges: Any = None
+        self._busy = False
+        self._abort = threading.Event()
+        self._pool: ThreadPoolExecutor | None = None
+        self._cycle: deque[float] = deque(store.recent_cycle_times(CYCLE_WINDOW), maxlen=CYCLE_WINDOW)
+        last = store.query_results(1)
+        self._last: dict[str, Any] | None = self._summary(last[0]) if last else None
+        mode = store.kv_get(KV_MODE, DEFAULT_MODE)
+        self._mode = mode if mode in MODES else DEFAULT_MODE
+        if challenges is not None:
+            self.attach_challenges(challenges)
+        self._initialized = True
+
+    # ------------------------------------------------------------------ wiring
+    @property
+    def station_id(self) -> str:
+        return self._station_id
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    def attach_challenges(self, challenges: Any) -> None:
+        """Challenge service hooks: due() for gating, evaluate()/commit() for challenge triggers."""
+        self._challenges = challenges
+
+    def set_plc_health(self, fn: Callable[[], bool | None] | None) -> None:
+        """fn() -> None when no PLC owns the interface, True when its heartbeat is alive, False when lost."""
+        self._plc_health = fn
+
+    def add_listener(self, fn: Callable[[str, dict[str, Any]], None]) -> Callable[[], None]:
+        """fn(event, payload) for "status", "result" and "acquired"; payloads are JSON-ready dicts.
+        Called on the trigger thread: listeners must be quick. Returns an unsubscribe function."""
+        with self._lock:
+            self._listeners.append(fn)
+
+        def remove() -> None:
+            with self._lock:
+                if fn in self._listeners:
+                    self._listeners.remove(fn)
+        return remove
+
+    def _emit(self, event: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for fn in listeners:
+            try:
+                fn(event, payload)
+            except Exception:  # noqa: BLE001 - a broken listener must never break the station
+                log.exception("station listener failed on %s", event)
+
+    def _emit_status(self) -> None:
+        with self._lock:
+            if not self._listeners:
+                return
+        self._emit("status", self.status())
+
+    def close(self) -> None:
+        with self._lock:
+            pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    # ------------------------------------------------------------------ status
+    def status(self) -> dict[str, Any]:
+        program, prog_reasons = self._resolve_program()
+        reasons = self._reasons(program, prog_reasons, PRODUCTION)
+        faults = self.faults()
+        with self._lock:
+            busy, last, cycle, mode = self._busy, self._last, list(self._cycle), self._mode
+        if not self._initialized:
+            state = StationState.INITIALIZING
+        elif busy:
+            state = StationState.BUSY
+        elif faults:
+            state = StationState.FAULT
+        elif reasons:
+            state = StationState.NOT_READY
+        else:
+            state = StationState.READY
+        mask = 0
+        for r in reasons:
+            mask |= 1 << r.bit
+        return {
+            "station_id": self._station_id,
+            "state": state.value,
+            "mode": mode,
+            "busy": busy,
+            "ready": not reasons and not busy,
+            "active_program": self._program_info(program),
+            "not_ready_reasons": [r.to_dict() for r in reasons],
+            "not_ready_mask": mask,
+            "faults": faults,
+            "counters": _counters_view(self._store.kv_get(KV_COUNTERS)),
+            "test_counters": _counters_view(self._store.kv_get(KV_TEST_COUNTERS)),
+            "cycle_ms": _cycle_stats(cycle),
+            "last_result": last,
+            "challenge": self._challenge_due() if self._challenges is not None else None,
+            "ts": iso(self._clock()),
+        }
+
+    @staticmethod
+    def _program_info(p: Program | None) -> dict[str, Any] | None:
+        if p is None:
+            return None
+        sig = p.plc_signature()
+        return {"number": p.number, "revision": p.revision, "name": p.name, "state": p.state, "signature": sig,
+                "signature_hex": format_signature(sig), "sha256": p.content_sha256(),
+                "max_cycle_ms": p.max_cycle_ms, "roles": [c.role for c in p.cameras], "tools": len(p.tools)}
+
+    def _resolve_program(self) -> tuple[Program | None, list[Reason]]:
+        number = self._store.kv_get(KV_ACTIVE_PROGRAM)
+        if number is None:
+            return None, [reason(3001, NR_PROGRAM, "No program is selected for this station",
+                                 "Activate an approved program on the Programs page, or load it from the PLC")]
+        try:
+            prog = self._programs.get(int(number))
+        except ServiceError:
+            return None, [reason(3001, NR_PROGRAM, f"Program {number} not found")]
+        reasons: list[Reason] = []
+        if prog.state != "active":
+            reasons.append(reason(3002, NR_PROGRAM, f"Program {number} has no active approved revision "
+                                  f"(latest rev {prog.revision} is {prog.state})"))
+        else:
+            integrity = getattr(self._programs, "integrity", None)
+            if callable(integrity) and not integrity(prog.number, prog.revision).get("ok"):
+                reasons.append(reason(3003, NR_PROGRAM, f"Program {number} rev {prog.revision} does not match "
+                                      "its approved signature"))
+        if not any(t.enabled and t.gating for t in prog.tools):
+            reasons.append(reason(3004, NR_PROGRAM, f"Program {number} rev {prog.revision} has no enabled "
+                                  "gating checks"))
+        return prog, reasons
+
+    def _reasons(self, program: Program | None, prog_reasons: list[Reason], purpose: str) -> list[Reason]:
+        """Live not-ready reasons for a production or challenge trigger (engineering triggers are not gated)."""
+        if purpose == ENGINEERING:
+            return [] if self._initialized else [reason(0, NR_STARTING, "Station is starting")]
+        out: list[Reason] = []
+        if not self._initialized:
+            out.append(reason(0, NR_STARTING, "Station is starting", "Wait for start-up to finish"))
+        mode = self._mode
+        if purpose == PRODUCTION and mode != "run":
+            out.append(reason(0, NR_OFFLINE, f"Station is in {mode} mode: results are not production results",
+                              "Switch to Run mode when setup is finished"))
+        out.extend(prog_reasons)
+        out.extend(reason(int(f["code"]), NR_FAULT, str(f["text"]), str(f.get("action", ""))) for f in self.faults())
+        if program is not None:
+            out.extend(self._camera_reasons(program, purpose, mode))
+        if purpose == PRODUCTION and mode == "run" and self._challenges is not None:
+            due = self._challenge_due()
+            if due.get("required"):
+                why = "; ".join(str(w.get("text", w)) if isinstance(w, dict) else str(w) for w in due.get("why", []))
+                out.append(reason(6001, NR_CHALLENGE, "Challenge parts required" + (f": {why}" if why else "")))
+        if self._plc_health is not None:
+            try:
+                healthy = self._plc_health()
+            except Exception:  # noqa: BLE001 - an unknown PLC state is a lost PLC
+                healthy = False
+            if healthy is False:
+                out.append(reason(1001, NR_HEARTBEAT, "PLC heartbeat lost"))
+        return out
+
+    def _camera_reasons(self, program: Program, purpose: str, mode: str) -> list[Reason]:
+        out: list[Reason] = []
+        index: dict[str, str] | None = None
+        for cam in program.cameras:
+            role = cam.role
+            try:
+                b = self._fleet.binding(self._station_id, role)
+            except Exception as exc:  # noqa: BLE001
+                out.append(reason(2001, NR_CAMERA, f"Camera service unavailable for role '{role}': {exc}", role=role))
+                continue
+            if b is None:
+                out.append(reason(2001, NR_CAMERA, f"No camera is bound to role '{role}'",
+                                  "Diagnostics > Cameras: bind a camera to this role", role))
+                continue
+            state = BindingState(b.state)
+            if state == BindingState.PENDING:
+                out.append(reason(2003, NR_CAMERA, f"Camera {b.serial} on role '{role}' is pending acceptance "
+                                  "(new or swapped camera)", role=role))
+            elif state == BindingState.FAULT:
+                out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} on role '{role}' is faulted"
+                                  + (f": {b.reason}" if b.reason else ""), role=role))
+            elif state != BindingState.VERIFIED and purpose == PRODUCTION:
+                out.append(reason(6001, NR_CHALLENGE, f"Camera {b.serial} on role '{role}' is {state.value}: "
+                                  "challenge parts must pass before production",
+                                  "Run the challenge parts (Challenge page)", role))
+            if mode == "run":
+                if index is None:
+                    index = self._camera_index()
+                seen = index.get(b.serial)
+                if seen is None or seen == "offline":
+                    out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} (role '{role}') is not connected",
+                                      role=role))
+                elif seen == "dev":
+                    out.append(reason(2003, NR_CAMERA, f"Camera {b.serial} (role '{role}') is a development "
+                                      "camera and not allowed in production",
+                                      "Bind an industrial (GenICam) camera to this role", role))
+        return out
+
+    def _camera_index(self) -> dict[str, str]:
+        """serial -> "ok" | "dev" | "offline" from fleet.cameras(); identity unknown means not allowed."""
+        try:
+            entries = self._fleet.cameras() or []
+        except Exception:  # noqa: BLE001
+            log.exception("fleet.cameras() failed")
+            return {}
+        out: dict[str, str] = {}
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            ident = e.get("identity") if isinstance(e.get("identity"), dict) else e
+            serial = ident.get("serial") or e.get("serial")
+            if not serial:
+                continue
+            if e.get("reachable") is False or str(e.get("status", "ok")) in ("not-detected", "offline"):
+                out[str(serial)] = "offline"
+            else:
+                allowed = ident.get("production_allowed", e.get("production_allowed"))
+                out[str(serial)] = "ok" if allowed is True else "dev"
+        return out
+
+    def _challenge_due(self) -> dict[str, Any]:
+        due = getattr(self._challenges, "due", None)
+        if not callable(due):
+            return {"required": False, "why": []}
+        try:
+            return dict(due())
+        except Exception as exc:  # noqa: BLE001 - unknown challenge state blocks production
+            log.exception("challenge due() failed")
+            return {"required": True, "why": [{"reason": "error", "text": f"challenge status unavailable: {exc}"}]}
+
+    # ------------------------------------------------------------------ faults
+    def faults(self) -> list[dict[str, Any]]:
+        return list(self._store.kv_get(KV_FAULTS, []) or [])
+
+    def raise_fault(self, code: int, text: str = "", action: str = "", *, source: str = "station",
+                    plc_reset: bool = False, user: str = "system", details: dict[str, Any] | None = None) -> None:
+        """Latch a station fault (e.g. 6002 challenge failed). plc_reset=False: only the app can clear it."""
+        entry = {"code": int(code), "text": text or fault(code).text, "action": action or fault(code).action,
+                 "ts": iso(self._clock()), "source": source, "plc_reset": bool(plc_reset), "details": details or {}}
+
+        def add(cur: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+            items = list(cur or [])
+            if not any(int(f["code"]) == int(code) for f in items):
+                items.append(entry)
+            return items
+        with self._store.transaction():
+            self._store.kv_update(KV_FAULTS, add, [])
+            self._audit.log("station.fault", user, entry)
+        self._emit_status()
+
+    def clear_faults(self, user: str, *, codes: list[int] | None = None, plc: bool = False) -> list[dict[str, Any]]:
+        """Clear latched faults (all, or the given codes). plc=True clears only PLC-resettable faults."""
+        cleared: list[dict[str, Any]] = []
+
+        def keep(cur: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+            kept = []
+            for f in cur or []:
+                match = codes is None or int(f["code"]) in codes
+                if match and (not plc or f.get("plc_reset")):
+                    cleared.append(f)
+                else:
+                    kept.append(f)
+            return kept
+        with self._store.transaction():
+            self._store.kv_update(KV_FAULTS, keep, [])
+            if cleared:
+                self._audit.log("station.fault_reset", user, {"cleared": [f["code"] for f in cleared],
+                                                              "by_plc": plc})
+        if cleared:
+            self._emit_status()
+        return cleared
+
+    # ------------------------------------------------------------------ mode / program selection
+    def set_mode(self, mode: str, user: str) -> dict[str, Any]:
+        mode = (mode or "").strip().lower()
+        if mode not in MODES:
+            raise ServiceError("invalid-mode", f"Unknown station mode '{mode}'.", "Use run, setup or simulation.")
+        with self._lock:
+            old, self._mode = self._mode, mode
+        if old != mode:
+            with self._store.transaction():
+                self._store.kv_set(KV_MODE, mode)
+                self._audit.log("station.mode", user, {"from": old, "to": mode})
+        self._emit_status()
+        return self.status()
+
+    def load_program(self, number: int, user: str = "plc") -> Program:
+        """Select the active revision of number for this station (PLC ProgramLoadReq / command 24)."""
+        number = int(number)
+        try:
+            prog = self._programs.get(number)
+        except ServiceError:
+            raise ServiceError("program-not-found", f"Program {number} not found.", fault(3001).action) from None
+        if prog.state != "active":
+            raise ServiceError("program-not-approved", f"Program {number} has no active approved revision "
+                               f"(latest rev {prog.revision} is {prog.state}).", fault(3002).action)
+        integrity = getattr(self._programs, "integrity", None)
+        if callable(integrity) and not integrity(prog.number, prog.revision).get("ok"):
+            raise ServiceError("signature-mismatch", f"Program {number} rev {prog.revision} does not match its "
+                               "approved signature.", fault(3003).action)
+        if not any(t.enabled and t.gating for t in prog.tools):
+            raise ServiceError("program-incomplete", f"Program {number} has no enabled gating checks.",
+                               fault(3004).action)
+        previous = self._store.kv_get(KV_ACTIVE_PROGRAM)
+        with self._store.transaction():
+            self._store.kv_set(KV_ACTIVE_PROGRAM, number)
+            if previous != number:
+                self._store.kv_set(KV_LAST_ACTIVATION, {"ts": iso(self._clock()), "number": number,
+                                                        "revision": prog.revision, "user": user, "source": "select"})
+            self._audit.log("station.program_select", user, {
+                "from": previous, "to": number, "revision": prog.revision,
+                "signature_hex": format_signature(prog.plc_signature())})
+        self._emit_status()
+        return prog
+
+    def abort(self, user: str = "plc") -> bool:
+        """Mark the running inspection as aborted (lane 10 AbortInspection): its result becomes ABORTED."""
+        with self._lock:
+            if not self._busy:
+                return False
+            self._abort.set()
+        self._audit.log("station.abort", user, {})
+        return True
+
+    # ------------------------------------------------------------------ triggers
+    def trigger(self, *, source: str = "software", part_seq: int | None = None, test: bool = False,
+                challenge_part: str | None = None, variant: int = 0, user: str = "") -> InspectionResult:
+        if not self._trigger_lock.acquire(blocking=False):
+            raise ServiceError("busy", "An inspection is already running.",
+                               "Wait for the current result, then trigger again.")
+        try:
+            with self._lock:
+                self._busy = True
+                self._abort.clear()
+            self._emit_status()
+            return self._run_trigger(source, part_seq, test, challenge_part, variant, user)
+        finally:
+            with self._lock:
+                self._busy = False
+            self._trigger_lock.release()
+            self._emit_status()
+
+    def _new_run(self, *, part_seq: int | None, variant: int, is_test: bool, challenge_part: str | None,
+                 source: str, triggered: bool) -> _Run:
+        now = self._clock()
+        return _Run(iid=self._store.allocate_result_id(), started=iso(now), t0=time.perf_counter(),
+                    day=now.astimezone().date(), part_seq=int(part_seq or 0), variant=int(variant or 0),
+                    is_test=is_test, challenge_part=challenge_part, source=source, triggered=triggered)
+
+    def _run_trigger(self, source: str, part_seq: int | None, test: bool, challenge_part: str | None,
+                     variant: int, user: str) -> InspectionResult:
+        mode = self._mode
+        purpose = CHALLENGE if challenge_part else (ENGINEERING if (test or mode != "run") else PRODUCTION)
+        run = self._new_run(part_seq=part_seq, variant=variant, is_test=bool(test) or mode != "run",
+                            challenge_part=challenge_part, source="simulation" if mode == "simulation" else source,
+                            triggered=True)
+        program: Program | None = None
+        try:
+            program, prog_reasons = self._resolve_program()
+            if program is None:
+                result = self._not_evaluated(run, None, prog_reasons)
+            else:
+                blocking = self._reasons(program, prog_reasons, purpose)
+                if blocking:
+                    result = self._not_evaluated(run, program, blocking)
+                else:
+                    result = self._acquire_and_execute(run, program, purpose, mode)
+        except Exception as exc:  # noqa: BLE001 - any surprise becomes a stored NOT_EVALUATED, never a crash
+            log.exception("trigger %s failed", run.iid)
+            result = self._not_evaluated(run, program, [reason(
+                4002, NR_FAULT, f"Internal error: {type(exc).__name__}: {exc}",
+                "Part goes NG. If it repeats, call engineering (details in the station log)")])
+        counts = purpose == CHALLENGE and mode == "run" and run.live_ok and not run.is_test
+        return self._finish(run, program, result, purpose, user, counts)
+
+    def _grab_all(self, roles: list[str], timeout_ms: int) -> dict[str, Frame | BaseException]:
+        def grab(role: str) -> Frame:
+            return self._fleet.grab(self._station_id, role, timeout_ms=timeout_ms)
+        if len(roles) == 1:
+            try:
+                return {roles[0]: grab(roles[0])}
+            except Exception as exc:  # noqa: BLE001
+                return {roles[0]: exc}
+        with self._lock:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="clcv-grab")
+            pool = self._pool
+        futures = {role: pool.submit(grab, role) for role in roles}
+        out: dict[str, Frame | BaseException] = {}
+        for role, fut in futures.items():
+            try:
+                out[role] = fut.result(timeout=timeout_ms / 1000.0 + 5.0)
+            except Exception as exc:  # noqa: BLE001 (TimeoutError included)
+                out[role] = exc
+        return out
+
+    @staticmethod
+    def _grab_fault(role: str, exc: BaseException) -> Reason:
+        if isinstance(exc, ServiceError):
+            return reason(2001, NR_CAMERA, f"Camera role '{role}': {exc.message}", exc.action or None, role)
+        if isinstance(exc, TimeoutError):
+            return reason(2004, NR_CAMERA, f"No image after trigger from role '{role}' (timeout)", role=role)
+        return reason(2001, NR_CAMERA, f"Camera role '{role}' grab failed: {type(exc).__name__}: {exc}", role=role)
+
+    def _frame_problem(self, role: str, frame: Frame, mode: str, purpose: str) -> Reason | None:
+        if not isinstance(frame.image, np.ndarray) or frame.image.size == 0:
+            return reason(2004, NR_CAMERA, f"No image data from role '{role}'", role=role)
+        try:
+            status = FrameStatus(int(frame.status))
+        except (TypeError, ValueError):
+            return reason(2004, NR_CAMERA, f"Unknown frame status {frame.status!r} from role '{role}'", role=role)
+        if status == FrameStatus.OK:
+            if mode == "run" and purpose != ENGINEERING:
+                b = self._fleet.binding(self._station_id, role)
+                if b is not None and frame.camera_serial and b.serial != frame.camera_serial:
+                    return reason(2003, NR_CAMERA, f"Image came from camera {frame.camera_serial}, but role "
+                                  f"'{role}' is bound to {b.serial}", role=role)
+            return None
+        if status == FrameStatus.NON_PRODUCTION:
+            if mode == "simulation":
+                return None
+            return reason(2003, NR_CAMERA, f"Role '{role}' delivered a non-production image (development or replay "
+                          "camera); accepted only in simulation mode",
+                          "Bind an industrial camera, or switch to Simulation mode for development", role)
+        if status == FrameStatus.TIMEOUT:
+            return reason(2004, NR_CAMERA, f"No image after trigger from role '{role}' (timeout)", role=role)
+        if status == FrameStatus.CONFIG_MISMATCH:
+            return reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{role}'", role=role)
+        return reason(2004, NR_CAMERA, f"Incomplete image from role '{role}' ({status.name})", role=role)
+
+    def _acquire_and_execute(self, run: _Run, program: Program, purpose: str, mode: str) -> InspectionResult:
+        roles = [c.role for c in program.cameras]
+        t_grab = time.perf_counter()
+        grabs = self._grab_all(roles, timeout_ms=max(500, int(program.max_cycle_ms)))
+        run.timings["grab"] = _ms(t_grab)
+        problems: list[Reason] = []
+        images: dict[str, np.ndarray] = {}
+        for role in roles:
+            got = grabs[role]
+            if isinstance(got, BaseException):
+                problems.append(self._grab_fault(role, got))
+                continue
+            problem = self._frame_problem(role, got, mode, purpose)
+            if problem is not None:
+                problems.append(problem)
+            if isinstance(got.image, np.ndarray) and got.image.size:
+                images[role] = got.image
+            run.serials[role] = str(got.camera_serial or "")
+            run.hashes[role] = str(got.settings_hash or "")
+        run.live_ok = not problems and all(
+            isinstance(grabs[r], Frame) and int(grabs[r].status) == int(FrameStatus.OK) for r in roles)
+        self._emit("acquired", {"inspection_id": run.iid, "part_seq": run.part_seq, "roles": sorted(images)})
+        if problems:
+            return self._save_evidence(run, program, self._not_evaluated(run, program, problems), images)
+        budget = max(1, int(program.max_cycle_ms - (time.perf_counter() - run.t0) * 1000.0))
+        return self._execute(run, program, images, budget)
+
+    def _execute(self, run: _Run, program: Program, images: dict[str, np.ndarray],
+                 budget_ms: int | None) -> InspectionResult:
+        t_ex = time.perf_counter()
+        try:
+            ex = self._engine.execute(program, images, px_per_mm=None, time_budget_ms=budget_ms)
+            run.timings["process"] = _ms(t_ex)
+            try:
+                total = TotalStatus(int(ex.total))
+            except (TypeError, ValueError):
+                total = TotalStatus.NOT_EVALUATED
+            result = self._base_result(run, program, total)
+            result.tools = list(ex.tools)
+            result.first_fail = ex.first_fail
+            result.reason_code = ex.reason_code
+        except Exception as exc:  # noqa: BLE001 - engine failure: NOT_EVALUATED, evidence still kept
+            log.exception("engine failed on inspection %s", run.iid)
+            run.timings["process"] = _ms(t_ex)
+            result = self._not_evaluated(run, program, [reason(
+                4002, NR_FAULT, f"Inspection engine error: {type(exc).__name__}: {exc}")])
+        return self._save_evidence(run, program, result, images)
+
+    def _base_result(self, run: _Run, program: Program | None, total: TotalStatus) -> InspectionResult:
+        number = program.number if program is not None else int(self._store.kv_get(KV_ACTIVE_PROGRAM) or 0)
+        return InspectionResult(
+            inspection_id=run.iid, part_seq=run.part_seq, program_number=number,
+            program_revision=program.revision if program is not None else 0,
+            program_signature=program.plc_signature() if program is not None else 0,
+            variant=run.variant, total=total, camera_serials=dict(run.serials), settings_hashes=dict(run.hashes),
+            started_at=run.started, is_test=run.is_test, challenge_part=run.challenge_part, source=run.source)
+
+    def _not_evaluated(self, run: _Run, program: Program | None, reasons: list[Reason]) -> InspectionResult:
+        result = self._base_result(run, program, TotalStatus.NOT_EVALUATED)
+        result.tools = [ToolResult(
+            tool_id=STATION_TOOL_ID, status=ToolStatus.ERROR, gating=True,
+            values={"fault_codes": [r.code for r in reasons], "reasons": [r.to_dict() for r in reasons]},
+            message="; ".join(r.text for r in reasons) or "Not evaluated",
+            action=next((r.action for r in reasons if r.action), ""))]
+        result.first_fail = STATION_TOOL_ID
+        return result
+
+    def _save_evidence(self, run: _Run, program: Program | None, result: InspectionResult,
+                       images: dict[str, np.ndarray]) -> InspectionResult:
+        """Lossless PNG per role (+ overlay thumbnail). A failed PNG turns any verdict into NOT_EVALUATED."""
+        t0 = time.perf_counter()
+        for role, image in images.items():
+            try:
+                png = self._evidence.save_image(run.iid, role, image, run.day)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("evidence write failed for %s/%s", run.iid, role)
+                if result.total != TotalStatus.NOT_EVALUATED:
+                    failed = self._not_evaluated(run, program, [reason(
+                        5002, NR_STORAGE, f"Evidence image for role '{role}' could not be saved: {exc}")])
+                    failed.tools.extend(result.tools)
+                    failed.evidence.update(result.evidence)
+                    result = failed
+                continue
+            result.evidence[role] = str(png)
+            render = getattr(self._engine, "render_overlays", None)
+            if callable(render):
+                try:
+                    role_tools = [t for t in result.tools if program is not None and program.tool(t.tool_id)
+                                  is not None and program.tool(t.tool_id).camera_role == role]
+                    self._evidence.save_overlay(png, render(image, role_tools, total=result.total))
+                except Exception:  # noqa: BLE001 - the thumbnail is a convenience, the PNG is the record
+                    log.warning("overlay thumbnail failed for %s/%s", run.iid, role, exc_info=True)
+        run.timings["evidence"] = _ms(t0)
+        return result
+
+    def _finish(self, run: _Run, program: Program | None, result: InspectionResult, purpose: str, user: str,
+                counts: bool) -> InspectionResult:
+        """Abort/challenge handling, store (exactly once), counters, statistics, listeners."""
+        if run.triggered and self._abort.is_set() and result.total in (TotalStatus.OK, TotalStatus.NG):
+            result.total = TotalStatus.ABORTED
+            result.tools.append(ToolResult(tool_id=STATION_TOOL_ID, status=ToolStatus.ERROR,
+                                           message="Inspection aborted by the PLC", gating=True))
+        if run.triggered:
+            run.timings["cycle"] = _ms(run.t0)
+        result.timings_ms = {**run.timings, **result.timings_ms}
+        result.finished_at = iso(self._clock())
+        evaluation = None
+        if run.challenge_part and self._challenges is not None and program is not None:
+            try:
+                evaluation = self._challenges.evaluate(program, result)
+                result.total = TotalStatus(int(evaluation["total"]))
+            except Exception:  # noqa: BLE001 - an unjudged challenge is not a pass
+                log.exception("challenge evaluation failed for %s", run.iid)
+                evaluation = None
+                result.total = TotalStatus.NOT_EVALUATED
+        self._store.add_result(result)
+        self._count(result, purpose == PRODUCTION and not run.is_test, run)
+        if evaluation is not None:
+            try:
+                self._challenges.commit(result, evaluation, user=user or "operator", counts=counts)
+            except Exception:  # noqa: BLE001
+                log.exception("challenge commit failed for %s", run.iid)
+        with self._lock:
+            if run.triggered and "cycle" in result.timings_ms:
+                self._cycle.append(float(result.timings_ms["cycle"]))
+            self._last = self._summary(result)
+        self._emit("result", to_jsonable(result.to_dict()))
+        return result
+
+    def _count(self, result: InspectionResult, production: bool, run: _Run) -> None:
+        cycle = float(result.timings_ms.get("cycle", 0.0)) if run.triggered else 0.0
+
+        def bump(cur: dict[str, Any] | None) -> dict[str, Any]:
+            c = dict(cur or {})
+            c.setdefault("since", iso(self._clock()))
+            c["total"] = int(c.get("total", 0)) + 1
+            key = result.total.name.lower()
+            c[key] = int(c.get(key, 0)) + 1
+            c["cycle_sum_ms"] = float(c.get("cycle_sum_ms", 0.0)) + cycle
+            c["cycle_max_ms"] = max(float(c.get("cycle_max_ms", 0.0)), cycle)
+            return c
+        self._store.kv_update(KV_COUNTERS if production else KV_TEST_COUNTERS, bump, {})
+
+    @staticmethod
+    def _summary(r: InspectionResult) -> dict[str, Any]:
+        failing = next((t for t in r.tools if t.tool_id == r.first_fail), None)
+        return {"inspection_id": r.inspection_id, "total": int(r.total), "total_name": r.total.name,
+                "part_seq": r.part_seq, "program": r.program_number, "revision": r.program_revision,
+                "signature_hex": format_signature(r.program_signature), "first_fail": r.first_fail,
+                "reason_code": r.reason_code, "message": failing.message if failing else "",
+                "cycle_ms": r.timings_ms.get("cycle"), "finished_at": r.finished_at, "is_test": r.is_test,
+                "challenge_part": r.challenge_part, "source": r.source}
+
+    # ------------------------------------------------------------------ replay
+    def run_on_images(self, program_number: int, images: dict[str, str], *, revision: int | None = None,
+                      source: str = "replay", challenge_part: str | None = None,
+                      user: str = "") -> InspectionResult:
+        """Run a program on library images: a test result (never production), stored with evidence."""
+        if self._library is None:
+            raise ServiceError("library-unavailable", "The image library is not available.",
+                               "Restart the runtime with the image library enabled.")
+        program = self._programs.get(int(program_number), revision)
+        roles = [c.role for c in program.cameras]
+        missing = [r for r in roles if r not in images]
+        if missing:
+            raise ServiceError("missing-image", f"Program {program.number} needs an image for camera role(s): "
+                               f"{', '.join(missing)}.", "Pick an image for every camera role.")
+        loaded: dict[str, np.ndarray] = {}
+        for role in roles:
+            try:
+                img = self._library.load(images[role])
+            except ServiceError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise ServiceError("image-not-found", f"Image {images[role]} could not be loaded: {exc}",
+                                   "Pick another image in the Library.") from exc
+            if not isinstance(img, np.ndarray) or img.size == 0:
+                raise ServiceError("image-not-found", f"Image {images[role]} has no pixel data.",
+                                   "Pick another image in the Library.")
+            loaded[role] = img
+        run = self._new_run(part_seq=0, variant=0, is_test=True, challenge_part=challenge_part, source=source,
+                            triggered=False)
+        run.serials = {role: f"library:{images[role]}" for role in roles}
+        result = self._execute(run, program, loaded, None)
+        return self._finish(run, program, result, CHALLENGE if challenge_part else ENGINEERING, user, False)
+
+    # ------------------------------------------------------------------ queries
+    def results(self, limit: int = 100, offset: int = 0,
+                filters: dict[str, Any] | None = None) -> list[InspectionResult]:
+        try:
+            return self._store.query_results(limit, offset, filters)
+        except (KeyError, ValueError) as exc:
+            raise ServiceError("bad-filter", f"Invalid result filter: {exc}",
+                               "Use total=OK|NG|NOT_EVALUATED..., ISO dates for since/until.") from exc
+
+    def result(self, inspection_id: int) -> InspectionResult:
+        r = self._store.get_result(int(inspection_id))
+        if r is None:
+            raise ServiceError("not-found", f"Inspection {inspection_id} not found.",
+                               "Check the inspection id on the Results page.")
+        return r
+
+    def evidence_files(self, inspection_id: int) -> dict[str, dict[str, str | None]]:
+        """role -> {"image": lossless PNG, "overlay": JPEG thumbnail or None} for one result."""
+        out: dict[str, dict[str, str | None]] = {}
+        for role, png in self.result(inspection_id).evidence.items():
+            ovl = overlay_path(png)
+            out[role] = {"image": png, "overlay": str(ovl) if ovl.exists() else None}
+        return out
+
+    def reset_counters(self, user: str) -> dict[str, Any]:
+        fresh = {"since": iso(self._clock())}
+        with self._store.transaction():
+            previous = {"production": _counters_view(self._store.kv_get(KV_COUNTERS)),
+                        "test": _counters_view(self._store.kv_get(KV_TEST_COUNTERS))}
+            self._store.kv_set(KV_COUNTERS, fresh)
+            self._store.kv_set(KV_TEST_COUNTERS, fresh)
+            self._audit.log("station.counters_reset", user, {"previous": previous})
+        self._emit_status()
+        return _counters_view(fresh)

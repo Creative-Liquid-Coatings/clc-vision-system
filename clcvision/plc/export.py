@@ -1,0 +1,180 @@
+"""Studio 5000 / Modbus documentation exports generated from plc/map.py (lane 10 sections 4.2.1 and 4.3.4).
+
+* UDT_CLCVision_Out.L5X / UDT_CLCVision_In.L5X: importable DataType exports (UDT_CLCVis_Out = 128 bytes,
+  UDT_CLCVis_In = 400 bytes with nested UDT_CLCVis_Result and UDT_CLCVis_Counters). BOOL members are packed the way
+  Logix stores them (BIT members on hidden SINT hosts), so the 32 control/status bits occupy bytes 0-3 and every
+  DINT lands on 4 x its assembly index; logix_layout() computes that layout and the tests prove it, which is the
+  alignment caveat of QA 13 section 3.5 item 6 checked by code instead of by hand.
+* tags.csv: one row per member with assembly DINT/bit, module address (Vision:I.Data[n].b) and UDT path.
+* modbus_map.csv: register-level map of the Modbus mirror (low word first).
+"""
+from __future__ import annotations
+
+import csv
+import io
+from dataclasses import dataclass
+from datetime import datetime
+from xml.sax.saxutils import quoteattr
+
+from . import map as m
+from .modbus import HR_MIRROR_BASE, HR_OUT_BASE, IR_BASE
+
+UDT_OUT, UDT_IN, UDT_RESULT, UDT_COUNTERS = "UDT_CLCVis_Out", "UDT_CLCVis_In", "UDT_CLCVis_Result", "UDT_CLCVis_Counters"
+_ALIGN = {"SINT": 1, "BOOL": 1, "DINT": 4, "REAL": 4}
+_SIZE = {"SINT": 1, "DINT": 4, "REAL": 4}
+
+
+@dataclass(frozen=True)
+class Member:
+    name: str
+    data_type: str            # BOOL | SINT | DINT | REAL | a UDT name
+    dimension: int = 0        # 0 = scalar
+    description: str = ""
+    radix: str = "Decimal"
+
+
+def _bools(fields: tuple[m.Field, ...], bool_count: int, spare_prefix: str) -> list[Member]:
+    """The packed BOOL members of DINT 0, in bit order; unused bits become named spares (Spare14-Spare31)."""
+    bits = {f.bit: f for f in fields if f.type == "BOOL"}
+    return [Member(bits[b].member if b in bits else f"{spare_prefix}{b}", "BOOL",
+                   description=bits[b].description if b in bits else "Spare, must be 0") for b in range(bool_count)]
+
+
+def _word(f: m.Field) -> Member:
+    radix = "ASCII" if f.kind == "text" else ("Float" if f.type == "REAL" else "Decimal")
+    return Member(f.member, f.type, f.count if f.count > 1 else 0, f"DINT {f.dint}: {f.description}", radix)
+
+
+def udt_definitions() -> dict[str, list[Member]]:
+    """name -> members, dependencies first."""
+    res = [_word(f) for f in m.IN_FIELDS if f.group == "Res"]
+    cnt = [_word(f) for f in m.IN_FIELDS if f.group == "Cnt"]
+    out = _bools(m.OUT_FIELDS, 32, "Spare") + [_word(f) for f in m.OUT_FIELDS if f.type != "BOOL"]
+    inp = _bools(m.IN_FIELDS, 32, "Spare")
+    for f in m.IN_FIELDS:
+        if f.type == "BOOL" or f.group == "Cnt" or (f.group == "Res" and f.name != "Res.PartSeqEcho"):
+            continue
+        if f.name == "Res.PartSeqEcho":
+            inp.append(Member("Res", UDT_RESULT, 0, "DINT 18-74: presented result (valid only while ResultValid)",
+                              "NullType"))
+        else:
+            inp.append(_word(f))
+    # counters block sits between the result block and the camera masks (DINT 75-87)
+    idx = next(i for i, mem in enumerate(inp) if mem.name == "CameraRequiredMask")
+    inp.insert(idx, Member("Cnt", UDT_COUNTERS, 0, "DINT 75-87: counters and health", "NullType"))
+    return {UDT_RESULT: res, UDT_COUNTERS: cnt, UDT_OUT: out, UDT_IN: inp}
+
+
+def logix_layout(udt: str, defs: dict[str, list[Member]] | None = None) -> tuple[int, dict[str, int]]:
+    """(size in bytes, {member: byte offset}) using Logix rules: consecutive BOOLs share hidden SINT hosts,
+    SINT align 1, DINT/REAL/UDT align 4, UDT size rounded up to 4."""
+    defs = defs or udt_definitions()
+    offset, layout, bool_run = 0, {}, 0
+    for mem in defs[udt]:
+        if mem.data_type == "BOOL":
+            if bool_run % 8 == 0:
+                offset += 1                     # a new hidden SINT host
+            layout[mem.name] = (offset - 1) * 8 + bool_run % 8     # bit position for BOOLs
+            bool_run += 1
+            continue
+        bool_run = 0
+        if mem.data_type in defs:
+            align, size = 4, logix_layout(mem.data_type, defs)[0]
+        else:
+            align, size = _ALIGN[mem.data_type], _SIZE[mem.data_type] * max(1, mem.dimension)
+        offset = (offset + align - 1) // align * align
+        layout[mem.name] = offset
+        offset += size
+    return (offset + 3) // 4 * 4, layout
+
+
+def _cdata(text: str) -> str:
+    return "<![CDATA[" + text.replace("]]>", "]] >") + "]]>"
+
+
+def _datatype_xml(name: str, members: list[Member], use: str, description: str) -> str:
+    lines = [f'<DataType Name="{name}" Family="NoFamily" Class="User" Use="{use}">',
+             f"<Description>{_cdata(description)}</Description>", "<Members>"]
+    host, bit_index = "", 0
+    for mem in members:
+        if mem.data_type == "BOOL":
+            if bit_index % 8 == 0:
+                host = f"ZZZZZZZZZZ{name}{bit_index // 8}"
+                lines.append(f'<Member Name="{host}" DataType="SINT" Dimension="0" Radix="Decimal" Hidden="true" '
+                             'ExternalAccess="Read/Write"/>')
+            lines.append(f'<Member Name={quoteattr(mem.name)} DataType="BIT" Dimension="0" Radix="Decimal" '
+                         f'Hidden="false" Target="{host}" BitNumber="{bit_index % 8}" ExternalAccess="Read/Write">')
+            bit_index += 1
+        else:
+            bit_index = 0
+            lines.append(f'<Member Name={quoteattr(mem.name)} DataType="{mem.data_type}" Dimension="{mem.dimension}" '
+                         f'Radix="{mem.radix}" Hidden="false" ExternalAccess="Read/Write">')
+        lines.append(f"<Description>{_cdata(mem.description)}</Description>")
+        lines.append("</Member>")
+    lines += ["</Members>", "</DataType>"]
+    return "\n".join(lines)
+
+
+def l5x(target: str, now: datetime | None = None) -> str:
+    """Studio 5000 DataType export of target with its nested UDTs as context."""
+    defs = udt_definitions()
+    deps = [UDT_RESULT, UDT_COUNTERS] if target == UDT_IN else []
+    stamp = (now or datetime.now()).strftime("%a %b %d %H:%M:%S %Y")
+    descr = {UDT_OUT: "CLC vision output assembly 150 (PLC -> vision), interface v1.0, 32 DINT",
+             UDT_IN: "CLC vision input assembly 100 (vision -> PLC), interface v1.0, 100 DINT",
+             UDT_RESULT: "CLC vision result block (input DINT 18-74)",
+             UDT_COUNTERS: "CLC vision counters (input DINT 75-87)"}
+    body = [_datatype_xml(d, defs[d], "Context", descr[d]) for d in deps]
+    body.append(_datatype_xml(target, defs[target], "Target", descr[target]))
+    return "\n".join([
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        f'<RSLogix5000Content SchemaRevision="1.0" SoftwareRevision="32.00" TargetName="{target}" '
+        f'TargetType="DataType" ContainsContext="{"true" if deps else "false"}" ExportDate="{stamp}" '
+        'ExportOptions="References NoRawData L5KData DecoratedData ForceProtectedEncoding AllProjDocTrans">',
+        '<Controller Use="Context" Name="CLC_Vision">',
+        '<DataTypes Use="Context">', *body, "</DataTypes>", "</Controller>", "</RSLogix5000Content>", ""])
+
+
+def tags_csv(module: str = "Vision", in_tag: str = "VIS1_In", out_tag: str = "VIS1_Out") -> str:
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    w.writerow(["Direction", "Assembly", "Name", "DINT", "Bit", "DataType", "ModuleAddress", "UdtPath",
+                "Description"])
+    for direction, asm, fields, io_letter, tag in (("PLC->Vision", m.OUTPUT_ASSEMBLY, m.OUT_FIELDS, "O", out_tag),
+                                                   ("Vision->PLC", m.INPUT_ASSEMBLY, m.IN_FIELDS, "I", in_tag)):
+        for f in fields:
+            addr = f"{module}:{io_letter}.Data[{f.dint}]" + (f".{f.bit}" if f.bit is not None else "")
+            if f.size_dints > 1:
+                addr = f"{module}:{io_letter}.Data[{f.dint}..{f.dint + f.size_dints - 1}]"
+            w.writerow([direction, asm, f.name, f.dint, "" if f.bit is None else f.bit, f.logix_type, addr,
+                        f"{tag}.{f.name}", f.description])
+    return buf.getvalue()
+
+
+def modbus_csv() -> str:
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    w.writerow(["Table", "Register", "Register_1based", "Word", "DINT", "Bit", "Name", "DataType", "Access",
+                "Description"])
+    layout = (("Input registers", IR_BASE, 30001, m.IN_FIELDS, "R"),
+              ("Holding registers", HR_OUT_BASE, 40001, m.OUT_FIELDS, "R/W (refused while another owner holds it)"),
+              ("Holding registers (mirror)", HR_MIRROR_BASE, 40001, m.IN_FIELDS, "R"))
+    for table, base, one, fields, access in layout:
+        for f in fields:
+            for k in range(max(1, f.size_dints)):
+                dint = f.dint + k
+                name = f.name if f.size_dints <= 1 else f"{f.name}[{k}]"
+                if f.type == "BOOL":
+                    word = "low" if f.bit < 16 else "high"
+                    reg = base + 2 * dint + (0 if f.bit < 16 else 1)
+                    w.writerow([table, reg, one + reg, word, dint, f.bit, name, "BOOL", access, f.description])
+                    continue
+                for word, off in (("low", 0), ("high", 1)):
+                    reg = base + 2 * dint + off
+                    w.writerow([table, reg, one + reg, word, dint, "", name, f.logix_type, access, f.description])
+    return buf.getvalue()
+
+
+def export_all() -> dict[str, str]:
+    return {"UDT_CLCVision_Out.L5X": l5x(UDT_OUT), "UDT_CLCVision_In.L5X": l5x(UDT_IN),
+            "tags.csv": tags_csv(), "modbus_map.csv": modbus_csv()}
