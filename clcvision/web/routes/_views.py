@@ -121,6 +121,12 @@ def program_ref(p: Any) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------- results
+def cycle_of(r: InspectionResult) -> Any:
+    """Trigger-to-result time: the station records "cycle"; the bare engine reports "total"."""
+    t = r.timings_ms or {}
+    return t.get("cycle", t.get("total"))
+
+
 def result_summary(r: InspectionResult) -> dict[str, Any]:
     total = TotalStatus(int(r.total))
     return {
@@ -128,7 +134,7 @@ def result_summary(r: InspectionResult) -> dict[str, Any]:
         "program_revision": r.program_revision, "program_signature": r.program_signature,
         "signature_hex": sig_hex(r.program_signature), "variant": r.variant,
         "total": int(total), "total_name": total.name, "first_fail": r.first_fail, "reason_code": r.reason_code,
-        "cycle_ms": finite_number((r.timings_ms or {}).get("total")), "started_at": r.started_at,
+        "cycle_ms": finite_number(cycle_of(r)), "started_at": r.started_at,
         "finished_at": r.finished_at, "is_test": bool(r.is_test), "challenge_part": r.challenge_part,
         "source": r.source, "roles": sorted(r.evidence or {}), "passed": r.passed(),
     }
@@ -230,7 +236,7 @@ def cycle_stats(results: Iterable[InspectionResult]) -> dict[str, Any]:
     for r in results:
         if r.is_test or r.challenge_part is not None:
             continue
-        v = finite_number((r.timings_ms or {}).get("total"))
+        v = finite_number(cycle_of(r))
         if v is None:
             continue
         if last is None:
@@ -346,11 +352,37 @@ def _split_assembly(raw: Any) -> dict[str, list[dict[str, Any]]]:
 
 
 def plc_view(raw: Any) -> dict[str, Any]:
+    """Page shape for the PLC snapshot. Accepts the runtime's shape (plc/service.py: decoded 'input' / 'output'
+    dicts, 'connection' as a transport string, 'plc_heartbeat_ok' + 'heartbeat_ages_ms', timeline events with
+    source PLC / VIS / AOI / ENG) as well as the page-native shape."""
     data: dict[str, Any] = jsonable(dict(raw)) if isinstance(raw, Mapping) else {}
     view = dict(data)
-    view["inputs"] = _split_assembly(data.get("inputs"))
-    view["outputs"] = _split_assembly(data.get("outputs"))
-    view["timeline"] = [t for t in data.get("timeline") or [] if isinstance(t, Mapping)]
-    view["connection"] = data.get("connection") if isinstance(data.get("connection"), Mapping) else {}
-    view["heartbeat"] = data.get("heartbeat") if isinstance(data.get("heartbeat"), Mapping) else {}
+    view["inputs"] = _split_assembly(data.get("inputs") or data.get("input"))
+    view["outputs"] = _split_assembly(data.get("outputs") or data.get("output"))
+    timeline = []
+    for t in data.get("timeline") or []:
+        if not isinstance(t, Mapping):
+            continue
+        src = str(t.get("source", ""))
+        if "signal" in t:
+            timeline.append(dict(t))
+        elif src in ("PLC", "VIS") and isinstance(t.get("value"), (int, float, bool)):
+            timeline.append({**t, "signal": t.get("name"), "dir": "out" if src == "PLC" else "in"})
+    view["timeline"] = timeline
+    view["events"] = [t for t in data.get("timeline") or [] if isinstance(t, Mapping) and t.get("source") in ("AOI", "ENG")]
+    ages = data.get("heartbeat_ages_ms") if isinstance(data.get("heartbeat_ages_ms"), Mapping) else {}
+    hb_ok = data.get("plc_heartbeat_ok")
+    conn = data.get("connection")
+    if not isinstance(conn, Mapping):
+        owner = data.get("owner")
+        state = "connected" if (owner and hb_ok) else ("heartbeat lost" if owner else "no PLC")
+        conn = {"state": state, "transport": conn or None, "owner": owner, "rpi_ms": None,
+                "last_packet_age_ms": ages.get("plc")}
+    view["connection"] = conn
+    hb = data.get("heartbeat")
+    if not isinstance(hb, Mapping) or not hb:
+        vplc = data.get("virtual_plc") if isinstance(data.get("virtual_plc"), Mapping) else {}
+        hb = {"plc_ok": bool(hb_ok), "plc_age_ms": ages.get("plc"), "vision_age_ms": ages.get("vision"),
+              "plc_counter": vplc.get("heartbeat")}
+    view["heartbeat"] = hb
     return view

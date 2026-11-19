@@ -36,6 +36,8 @@ function setLive(ok, text) {
 
 function connect() {
   if (!("EventSource" in window)) { setLive(false, "Live updates not supported by this browser"); return; }
+  // Snapshot mode (set by /static/as.html?snapshot=1 for headless screenshots): no open stream, so the page settles.
+  if (sessionStorage.getItem("clcv_snapshot") === "1") { setLive(false, "Snapshot mode: live updates off"); return; }
   const es = new EventSource("/api/events");
   es.addEventListener("open", () => setLive(true, "Live updates connected"));
   es.addEventListener("error", () => setLive(false, "Live updates lost: reconnecting..."));

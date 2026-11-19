@@ -60,10 +60,28 @@ def _required_roles(ctx: AppContext) -> list[str]:
         return []
 
 
+def _camera_rows(ctx: AppContext) -> list[dict[str, Any]]:
+    """Fleet entries in the page shape: 'binding' = this station's binding (the fleet lists all of them) and
+    'reachable' = seen by the last discovery, or currently open when discovery has not run yet."""
+    station = station_id(ctx)
+    rows = []
+    for cam in jsonable(ctx.fleet.cameras()) or []:
+        if not isinstance(cam, dict):
+            continue
+        if "binding" not in cam:
+            mine = [b for b in cam.get("bindings") or [] if b.get("station") in (None, station)]
+            cam["binding"] = mine[0] if mine else None
+        if "reachable" not in cam:
+            present = cam.get("present")
+            cam["reachable"] = bool(present) if present is not None else bool(cam.get("open"))
+        rows.append(cam)
+    return rows
+
+
 @router.get("")
 def overview(request: Request) -> dict[str, Any]:
     ctx = get_ctx(request)
-    return {"station": station_id(ctx), "drivers": jsonable(ctx.fleet.drivers()), "cameras": jsonable(ctx.fleet.cameras()),
+    return {"station": station_id(ctx), "drivers": jsonable(ctx.fleet.drivers()), "cameras": _camera_rows(ctx),
             "bindings": [binding_view(b) for b in ctx.fleet.bindings()], "required_roles": _required_roles(ctx),
             "states": [s.value for s in BindingState]}
 

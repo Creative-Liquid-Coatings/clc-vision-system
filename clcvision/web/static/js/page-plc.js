@@ -89,7 +89,7 @@ function panel() {
   const tech = can("technician");
   const b = (label, action, params, kind) => button(label, (e, btn) => send(action, typeof params === "function" ? params() : params, btn),
     { kind, disabled: !(tech || OPERATOR_OK.has(action)), why: needRole("technician") });
-  const prog = el("input", { type: "number", min: "1", max: "999", value: "117", style: { width: "80px" }, "aria-label": "Program number" });
+  const prog = el("input", { type: "number", min: "1", max: "999", value: String((window.clcvStatus && window.clcvStatus.active_program && window.clcvStatus.active_program.number) || 1), style: { width: "80px" }, "aria-label": "Program number" });
   const part = el("input", { type: "number", min: "0", placeholder: "next", style: { width: "100px" }, "aria-label": "Part sequence number" });
   return card(cardHead("Virtual PLC", el("span", { class: "small muted" }, "Demo / commissioning stand-in for the line PLC; every action is audited")),
     el("div", { class: "vpanel" },

@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Switch user - CLC Vision</title>
+<!-- Convenience for kiosks and screenshots: /static/as.html?name=Casey&role=engineer&next=/programs
+     Users are not authenticated in this build, so this grants nothing the user menu does not. -->
+<script>
+  const q = new URLSearchParams(location.search);
+  const roles = ["operator", "technician", "engineer", "quality", "admin"];
+  const role = roles.includes(q.get("role")) ? q.get("role") : "operator";
+  const name = (q.get("name") || role).replace(/[|;]/g, " ").slice(0, 40);
+  document.cookie = "clcv_user=" + encodeURIComponent(name + "|" + role) + "; path=/; max-age=31536000; SameSite=Lax";
+  if (q.get("snapshot") === "1") sessionStorage.setItem("clcv_snapshot", "1");
+  const next = q.get("next") || "/run";
+  location.replace(next.startsWith("/") && !next.startsWith("//") ? next : "/run");
+</script>
