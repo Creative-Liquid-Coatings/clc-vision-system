@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studio geometry self-test</title>
+<link rel="stylesheet" href="/static/css/base.css">
+<style>
+  body { padding: 24px; max-width: 1100px; }
+  #overall { margin: 12px 0 18px; font-size: 22px; }
+  td.res-pass { color: var(--ok); font-weight: 600; } td.res-fail { color: var(--ng); font-weight: 600; }
+</style>
+</head>
+<body data-result="RUNNING">
+<h1>Program Studio geometry self-test</h1>
+<p class="muted">Checks the browser Pose2D / ROI maths (<code>/static/studio/geometry.js</code>) and the PLC signature
+format against vectors generated from <code>clcvision/model/geometry.py</code> and <code>model/program.py</code>
+(regenerated and compared by <code>tests/test_web_studio.py</code>). Any FAIL means ROIs drawn in the studio would not land
+where the engine inspects.</p>
+<div id="overall" class="tile nr">RUNNING</div>
+<table class="t" id="rows"><thead><tr><th>Check</th><th>Result</th><th class="num">Max error</th></tr></thead><tbody></tbody></table>
+<script type="application/json" id="vectors">{"poses":[{"x":0.0,"y":0.0,"theta":0.0,"scale":1.0},{"x":100.0,"y":50.0,"theta":0.5235987755982988,"scale":4.0},{"x":-12.5,"y":340.25,"theta":-2.3649211364523164,"scale":0.37},{"x":1024.0,"y":768.0,"theta":3.139847324337799,"scale":12.0}],"points":[[0.0,0.0],[10.0,0.0],[0.0,5.0],[-3.5,7.25],[123.4,-56.7]],"apply":[[[0.0,0.0],[10.0,0.0],[0.0,5.0],[-3.5,7.25],[123.4,-56.7]],[[100.0,50.0],[134.64101615137756,70.0],[90.0,67.32050807568878],[73.37564434701785,68.11473670974873],[640.870139307999,100.38543842168927]],[[-12.5,340.25],[-15.13902666187047,337.6566357220905],[-11.203317861045276,338.93048666906475],[-9.696151566860985,339.2443831674122],[-59.769964463228185,323.21116598340296]],[[1024.0,768.0],[904.0001827704054,768.2094394039078],[1023.8952802980461,708.0000913852027],[1065.8480924625248,680.9268287171762],[-455.61022319303925,1450.9834459360231]]],"inverse":[[[0.0,0.0],[10.0,0.0],[0.0,5.0],[-3.5,7.25],[123.4,-56.7]],[[-27.90063509461097,1.6746824526945143],[-25.73557158514987,0.4246824526945144],[-27.27563509461097,2.7572142074250627],[-27.75215732292235,3.6818534970538095],[-8.271251387861032,-26.026227645949902]],[[620.4560717935055,679.5806246715092],[601.1790326271763,698.5241183012349],[610.9843249786426,669.9421050883445],[613.4690026201696,658.9745485055165],[489.98701736154754,1022.644148135411]],[[85.22150234784972,64.14883720967374],[84.38817028375531,64.14738276936882],[85.22222956800218,63.73217117762653],[85.51422303950382,63.54518051731201],[74.92993800039588,68.85588221972637]]],"compose_local":[5.0,-3.0,0.17453292519943295],"compose":[{"x":5.0,"y":-3.0,"theta":0.17453292519943295,"scale":1.0},{"x":123.32050807568878,"y":49.607695154586736,"theta":0.6981317007977318,"scale":4.0},{"x":-14.597522614308069,"y":339.7450258596064,"theta":-2.1903882112528836,"scale":0.37},{"x":964.0629232063751,"y":804.1046648708323,"theta":3.3143802495372316,"scale":12.0}],"to_dict":[{"x":0.0,"y":0.0,"theta_deg":0.0,"px_per_mm":1.0},{"x":100.0,"y":50.0,"theta_deg":29.999999999999996,"px_per_mm":4.0},{"x":-12.5,"y":340.25,"theta_deg":-135.5,"px_per_mm":0.37},{"x":1024.0,"y":768.0,"theta_deg":179.9,"px_per_mm":12.0}],"rects":[{"cx":50.0,"cy":40.0,"w":20.0,"h":10.0,"angle_deg":0.0},{"cx":-5.0,"cy":7.0,"w":13.3,"h":4.4,"angle_deg":33.3},{"cx":0.0,"cy":0.0,"w":1.0,"h":1.0,"angle_deg":-90.0}],"rect_corners_mm":[[[40.0,35.0],[60.0,35.0],[60.0,45.0],[40.0,45.0]],[[-9.350268753503109,1.5102220653022291],[1.765969152694887,8.812225544677382],[-0.6497312464968923,12.48977793469777],[-11.765969152694886,5.187774455322619]],[[-0.5,0.49999999999999994],[-0.49999999999999994,-0.5],[0.5,-0.49999999999999994],[0.49999999999999994,0.5]]],"rect_px":[[[[40.0,35.0],[60.0,35.0],[60.0,45.0],[40.0,45.0]],[[-9.350268753503109,1.5102220653022291],[1.765969152694887,8.812225544677382],[-0.6497312464968923,12.48977793469777],[-11.765969152694886,5.187774455322619]],[[-0.5,0.49999999999999994],[-0.49999999999999994,-0.5],[0.5,-0.49999999999999994],[0.49999999999999994,0.5]]],[[[168.56406460551023,251.2435565298214],[237.84609690826528,291.2435565298214],[217.84609690826528,325.88457268119896],[148.5640646055102,285.88457268119896]],[[64.58927477841334,36.531025188623914],[88.49304550477905,84.05838304766488],[72.7697090702091,91.96639742330466],[48.86593834384341,44.4390395642637]],[[97.26794919243112,50.732050807568875],[99.26794919243112,47.267949192431125],[102.73205080756888,49.267949192431125],[100.73205080756888,52.732050807568875]]],[[[-13.979331674798814,320.6399495718156],[-19.257384998539756,315.45322101599663],[-16.664020720630308,312.8141943541262],[-11.385967396889367,318.0009229099451]],[[-9.640783550798549,342.276313667851],[-10.680712874155516,337.46645005206915],[-9.089479798257752,337.12241328343976],[-8.049550474900785,341.9322768992216]],[[-12.238380453011004,340.24771688080193],[-12.49771688080195,340.511619546989],[-12.761619546988996,340.25228311919807],[-12.50228311919805,339.988380453011]]],[[[543.2676931679446,348.83839731205035],[303.2680587087556,349.25727611986594],[303.05861930484775,229.25745889027144],[543.0582537640369,228.8385800824558]],[[1136.1714241458835,749.681531347352],[1002.6238397178333,662.290440877941],[1031.53517791824,618.1092851273079],[1165.0827623462903,705.5003755967189]],[[1029.9895188912844,761.9895371683249],[1030.010462831675,773.9895188912843],[1018.0104811087157,774.0104628316751],[1017.9895371683249,762.0104811087157]]]],"circle":{"cx":10.0,"cy":20.0,"r":5.0,"n":8},"circle_px":[[[15.0,20.0],[13.535533905932738,23.535533905932738],[10.0,25.0],[6.464466094067262,23.535533905932738],[5.0,20.0],[6.464466094067261,16.464466094067262],[9.999999999999998,15.0],[13.535533905932738,16.464466094067262]],[[111.96152422706632,149.2820323027551],[99.81739705342797,158.60054882853646],[84.64101615137756,156.60254037844385],[75.32249962559618,144.4584132048055],[77.32050807568878,129.2820323027551],[89.46463524932713,119.96351577697372],[104.64101615137754,121.96152422706632],[113.95953267715892,134.1056514007047]],[[-11.271811436986809,331.0819002593949],[-9.968442196723565,330.5286528406809],[-8.65561596709685,331.0590690674144],[-8.102368548382858,332.3624383076776],[-8.632784775116338,333.6752645373043],[-9.936154015379582,334.22851195601834],[-11.248980245006297,333.69809572928483],[-11.802227663720291,332.3947264890216]],[[843.5813953477926,528.3145246466727],[861.0809136991181,485.8575107039979],[903.476584260636,468.2098963299215],[945.9335982033108,485.70941468124704],[963.5812125773872,528.1050852427649],[946.0816942260616,570.5620991854396],[903.6860236645438,588.209713559516],[861.229009721869,570.7101952081905]]],"polygon":[[0.0,0.0],[10.0,0.0],[5.0,8.0]],"polygon_px":[[[0.0,0.0],[10.0,0.0],[5.0,8.0]],[[100.0,50.0],[134.64101615137756,70.0],[101.32050807568878,87.71281292110203]],[[-12.5,340.25],[-15.13902666187047,337.6566357220905],[-11.744821908607676,336.8420965315489]],[[1024.0,768.0],[904.0001827704054,768.2094394039078],[963.8325398620765,672.1048659182783]]],"signatures":[[0,"16#00000000"],[1,"16#00000001"],[-1,"16#FFFFFFFF"],[-1166534977,"16#BA7816BF"],[2147483647,"16#7FFFFFFF"],[-2147483648,"16#80000000"],[305419896,"16#12345678"]]}</script>
+<script type="module">
+import { Pose2D, rectCorners, roiPolygonPx, roiToPx, roiFromPx, pxOutline, normAngle } from "/static/studio/geometry.js";
+import { fmtSig } from "/static/js/common.js";
+
+const V = JSON.parse(document.getElementById("vectors").textContent);
+const TOL = 1e-9;
+const results = [];
+
+function flat(v, out = []) {
+  if (Array.isArray(v)) { for (const x of v) flat(x, out); } else { out.push(Number(v)); }
+  return out;
+}
+
+// Largest relative-or-absolute error between two nested numeric arrays (Infinity on shape mismatch).
+function maxErr(actual, expected) {
+  const a = flat(actual), e = flat(expected);
+  if (a.length !== e.length) return Infinity;
+  let m = 0;
+  for (let i = 0; i < a.length; i++) {
+    const err = Math.abs(a[i] - e[i]) / Math.max(1, Math.abs(e[i]));
+    if (!(err <= m)) m = Number.isNaN(err) ? Infinity : Math.max(m, err);
+  }
+  return m;
+}
+
+function check(name, actual, expected) {
+  const err = maxErr(actual, expected);
+  results.push({ name, ok: err <= TOL, err });
+}
+
+function checkTrue(name, ok) { results.push({ name, ok: !!ok, err: ok ? 0 : Infinity }); }
+
+function poseOf(d) { return new Pose2D(d.x, d.y, d.theta, d.scale); }
+function poseVals(p) { return [p.x, p.y, p.theta, p.scale]; }
+
+function run() {
+  V.poses.forEach((pd, i) => {
+    const pose = poseOf(pd);
+    const tag = "pose " + i;
+    check(tag + ": apply", pose.apply(V.points), V.apply[i]);
+    check(tag + ": inverse_apply", pose.inverseApply(V.points), V.inverse[i]);
+    check(tag + ": round trip", pose.inverseApply(pose.apply(V.points)), V.points);
+    const [lx, ly, lt] = V.compose_local;
+    check(tag + ": compose", poseVals(pose.compose(lx, ly, lt)), poseVals(poseOf(V.compose[i])));
+    const d = pose.toDict(), e = V.to_dict[i];
+    check(tag + ": to_dict", [d.x, d.y, d.theta_deg, d.px_per_mm], [e.x, e.y, e.theta_deg, e.px_per_mm]);
+    check(tag + ": from_dict(to_dict)", Pose2D.fromDict(d).apply(V.points), V.apply[i]);
+    V.rects.forEach((r, j) => {
+      const roi = { shape: "rect", cx: r.cx, cy: r.cy, w: r.w, h: r.h, angle_deg: r.angle_deg };
+      check(tag + ": rect " + j + " polygon_px", roiPolygonPx(roi, pose), V.rect_px[i][j]);
+      check(tag + ": rect " + j + " px editing outline", pxOutline(roiToPx(roi, pose)), V.rect_px[i][j]);
+      const back = roiFromPx(roiToPx(roi, pose), pose, 12);
+      check(tag + ": rect " + j + " px -> mm round trip", [back.cx, back.cy, back.w, back.h, normAngle(back.angle_deg)],
+            [r.cx, r.cy, r.w, r.h, normAngle(r.angle_deg)]);
+    });
+    const c = V.circle;
+    const croi = { shape: "circle", cx: c.cx, cy: c.cy, r: c.r };
+    check(tag + ": circle polygon_px (n=8)", roiPolygonPx(croi, pose, c.n), V.circle_px[i]);
+    // The px editing circle starts its outline at image angle 0, Python at part angle 0: compare centre and radius.
+    const cg = roiToPx(croi, pose), cp = V.circle_px[i];
+    const cc = [cp.reduce((s, q) => s + q[0], 0) / cp.length, cp.reduce((s, q) => s + q[1], 0) / cp.length];
+    check(tag + ": circle px editing centre and radius", [cg.cx, cg.cy, cg.r], [cc[0], cc[1], Math.hypot(cp[0][0] - cc[0], cp[0][1] - cc[1])]);
+    const proi = { shape: "polygon", points: V.polygon };
+    check(tag + ": polygon polygon_px", roiPolygonPx(proi, pose), V.polygon_px[i]);
+    check(tag + ": polygon px -> mm round trip", roiFromPx(roiToPx(proi, pose), pose, 12).points, V.polygon);
+  });
+  V.rects.forEach((r, j) => check("rect " + j + " corners_mm", rectCorners(r.cx, r.cy, r.w, r.h, r.angle_deg), V.rect_corners_mm[j]));
+  for (const [sig, text] of V.signatures) checkTrue("signature " + sig + " -> " + text, fmtSig(sig) === text);
+  const p = new Pose2D(100, 50, 30 * Math.PI / 180, 4).apply([[1, 0]])[0];
+  checkTrue("handedness: +theta turns +x toward +y (clockwise on screen)", p[1] > 50);
+}
+
+function render(error) {
+  const body = document.querySelector("#rows tbody");
+  for (const r of results) {
+    const tr = document.createElement("tr");
+    const err = r.err === Infinity ? "mismatch" : r.err.toExponential(1);
+    tr.innerHTML = "<td></td><td class='" + (r.ok ? "res-pass" : "res-fail") + "'>" + (r.ok ? "PASS" : "FAIL") +
+                   "</td><td class='num mono'>" + err + "</td>";
+    tr.firstChild.textContent = r.name;
+    body.appendChild(tr);
+  }
+  const failed = results.filter((r) => !r.ok).length;
+  const pass = !error && failed === 0 && results.length > 0;
+  const box = document.getElementById("overall");
+  box.className = "tile " + (pass ? "ok" : "ng");
+  box.textContent = pass ? "PASS - " + results.length + " checks" :
+    "FAIL - " + (error ? "exception: " + error : failed + " of " + results.length + " checks failed");
+  document.body.dataset.result = pass ? "PASS" : "FAIL";
+  document.title = (pass ? "PASS" : "FAIL") + " - studio geometry self-test";
+}
+
+try { run(); render(null); } catch (exc) { render(String(exc && exc.stack || exc)); }
+</script>
+</body>
+</html>
