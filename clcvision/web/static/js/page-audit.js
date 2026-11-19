@@ -22,7 +22,7 @@ async function load() {
     const res = await api("GET", "/api/audit?limit=300", undefined, { quiet: true });
     mount(root, el("div", { class: "stack" }, chainCard(res.chain), card(null, table([
       { label: "#", cls: "num", render: (e) => e.id },
-      { label: "Time", cls: "nowrap", render: (e) => fmtTime(e.at) },
+      { label: "Time", cls: "nowrap", render: (e) => fmtTime(e.at || e.ts) },
       { label: "Event", render: (e) => el("strong", {}, e.event) },
       { label: "User", render: (e) => e.user },
       { label: "Details", cls: "wrap", render: (e) => el("code", {}, JSON.stringify(e.details || {})) },

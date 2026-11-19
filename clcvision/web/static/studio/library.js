@@ -29,7 +29,8 @@ export class LibraryPane {
     this.regCanon = "";
     this.regRunning = false;
     this.sig = "";
-    this.colSel = el("select", { title: "Image collection", onchange: () => { this.collection = this.colSel.value; this.load(); } });
+    this.userPicked = false;
+    this.colSel = el("select", { title: "Image collection", onchange: () => { this.userPicked = true; this.collection = this.colSel.value; this.load(); } });
     this.filtSel = el("select", { title: "Filter", onchange: () => { this.filter = this.filtSel.value; this.refresh(); } },
       FILTERS.map(([v, l]) => el("option", { value: v }, l)));
     this.search = el("input", { type: "search", placeholder: "Filter by file name", oninput: () => {
@@ -39,7 +40,7 @@ export class LibraryPane {
     this.info = el("div", { class: "pf-small" });
     this.grid = el("div", { class: "lib-grid" });
     host.append(el("div", { class: "lib-filters" }, this.colSel, this.filtSel, this.search), this.info, this.grid);
-    on("program", () => this.refresh());
+    on("program", () => { if (!this.userPicked && this.loaded && !this.collection && this.defaultCollection()) this.load(); else this.refresh(); });
     on("image", () => this.refresh());
     on("role", () => this.refresh());
   }
@@ -51,6 +52,10 @@ export class LibraryPane {
       this.collections = data.collections || [];
       this.images = data.images || [];
       this.error = null;
+      if (!this.userPicked && !this.collection) {
+        const want = this.defaultCollection();
+        if (want) { this.collection = want; return this.load(); }
+      }
     } catch (err) {
       this.error = err;
       this.images = [];
@@ -63,6 +68,19 @@ export class LibraryPane {
     this.sig = "";
     this.refresh();
     emit("library", this.images);
+  }
+
+  // First visit: open the collection the program's own images live in (its regression OK set, else NG set),
+  // or the legacy captures for a program imported from the legacy app, instead of "All collections".
+  defaultCollection() {
+    const reg = regression() || {};
+    const idOf = (x) => (typeof x === "string" ? x : Object.values(x || {})[0]);
+    const ok = (reg.ok || []).map(idOf), ng = (reg.ng || []).map(idOf);
+    const hit = this.images.find((m) => ok.includes(m.id)) || this.images.find((m) => ng.includes(m.id));
+    if (hit && hit.collection) return hit.collection;
+    const res = (S.program && S.program.resources) || {};
+    if (res.legacy_recipe_key && this.collections.some((c) => c.id === "legacy-good")) return "legacy-good";
+    return "";
   }
 
   // Rebuild only when something shown here changed: thumbnails are not recreated on every program edit.
