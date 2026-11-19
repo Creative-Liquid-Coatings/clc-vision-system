@@ -47,7 +47,13 @@ def test_presence_round_trip(located):
     ngs = [img(center=(322, 238), hole=False, seed=50)]
     out = teach_tool(prog, "hole", oks(), ngs)
     lim = out.spec.limits["area_pct"]
-    assert lim.lo is not None and lim.hi is not None and lim.unit == "%"
+    vals = out.report["values"]["area_pct"]
+    # NG lies below the OK class: the limit moves to the midpoint (never tighter than mean - half) and a presence
+    # check becomes one-sided - more of the feature than the taught parts is not a defect.
+    assert lim.lo is not None and lim.hi is None and lim.unit == "%"
+    assert vals["rule"].startswith("midpoint")
+    assert lim.lo <= vals["mean"] - vals["half_width"] + 1e-6
+    assert max(vals["ng"]) < lim.lo < min(vals["ok"])
     rep = out.report
     assert rep["ok_pass"] == 4 and rep["ng_reject"] == 1 and rep["values"]["area_pct"]["margin"] > 0
     assert rep["values"]["area_pct"]["ng_inside"] == 0 and not rep["warnings"]

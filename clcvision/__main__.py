@@ -29,29 +29,23 @@ def _settings(args: argparse.Namespace) -> Settings:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    import uvicorn
-
     from .app_context import build_runtime
-    from .web.app import create_app
+    from .web.app import create_app, serve
 
     settings = _settings(args)
     rt = build_runtime(settings)
-    if not args.no_seed:
-        from .seed import seed_demo
-        seed_demo(rt.ctx)
-    app = create_app(rt.ctx, version=__version__)
-
-    @app.on_event("startup")
-    async def _start() -> None:  # pragma: no cover - exercised by the live server
+    try:
+        if not args.no_seed:
+            from .seed import seed_demo
+            summary = seed_demo(rt.ctx)
+            logging.getLogger("clcvision").info("demo seed: %s", summary.get("status"))
+        app = create_app(rt.ctx, version=__version__)
         rt.start()
-
-    @app.on_event("shutdown")
-    async def _stop() -> None:  # pragma: no cover
+        logging.getLogger("clcvision").info("CLC Vision %s on http://%s:%s (data %s)", __version__, settings.host,
+                                            settings.port, settings.data_dir)
+        serve(app, host=settings.host, port=settings.port)
+    finally:
         rt.stop()
-
-    logging.getLogger("clcvision").info("CLC Vision %s on http://%s:%s (data %s)", __version__, settings.host,
-                                        settings.port, settings.data_dir)
-    uvicorn.run(app, host=settings.host, port=settings.port, log_level="info", access_log=False)
     return 0
 
 

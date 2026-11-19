@@ -1,7 +1,8 @@
 """Assemble the real services into an AppContext (integration point owned by Jarvis).
 
-Construction order matters: store -> audit -> library -> drivers/fleet -> programs -> station <-> challenges -> PLC.
-Station and challenge service reference each other, so the challenge service is attached after construction.
+Construction order: store -> audit -> library -> drivers/fleet -> programs -> station <-> challenges -> PLC.
+The challenge service registers itself with the station; the PLC service starts its own threads (handshake
+engine, virtual PLC, Modbus mirror) in start() and stops them in stop().
 """
 from __future__ import annotations
 
@@ -17,28 +18,33 @@ log = logging.getLogger("clcvision")
 
 @dataclass
 class Runtime:
-    """AppContext plus the background parts that need an orderly start/stop."""
+    """AppContext plus the parts that need an orderly start/stop."""
     ctx: AppContext
-    closers: list[Any] = field(default_factory=list)
+    store: Any = None
+    started: bool = False
+    extra_closers: list[Any] = field(default_factory=list)
 
     def start(self) -> None:
-        for part in (self.ctx.plc,):
-            start = getattr(part, "start", None)
-            if callable(start):
-                start()
+        if self.started:
+            return
+        start = getattr(self.ctx.plc, "start", None)
+        if callable(start):
+            start()
+        self.started = True
 
     def stop(self) -> None:
-        for part in [self.ctx.plc, *self.closers]:
-            stop = getattr(part, "stop", None) or getattr(part, "close", None)
-            if callable(stop):
+        steps = [("plc", getattr(self.ctx.plc, "stop", None)),
+                 ("station", getattr(self.ctx.station, "close", None)),
+                 ("cameras", getattr(self.ctx.fleet, "close_all", None))]
+        steps += [(repr(c), getattr(c, "close", None)) for c in self.extra_closers]
+        steps.append(("store", getattr(self.store, "close", None)))
+        for name, fn in steps:
+            if callable(fn):
                 try:
-                    stop()
+                    fn()
                 except Exception:  # noqa: BLE001 - shutdown must continue
-                    log.exception("error while stopping %r", part)
-        try:
-            self.ctx.fleet.close_all()
-        except Exception:  # noqa: BLE001
-            log.exception("error while closing cameras")
+                    log.exception("error while stopping %s", name)
+        self.started = False
 
 
 def build_runtime(settings: Settings | None = None) -> Runtime:
@@ -56,17 +62,14 @@ def build_runtime(settings: Settings | None = None) -> Runtime:
     from .runtime.station import StationServiceImpl
     from .store.db import Store
 
-    store = Store(settings.data_dir / "clcvision.db")
+    store = Store.for_settings(settings)
     audit = AuditServiceImpl(store)
     library = ImageLibraryImpl(settings.data_dir / "library", audit=audit)
-    registry = DriverRegistry(settings)
-    fleet = FleetServiceImpl(settings, registry=registry, audit=audit)
-    programs = ProgramServiceImpl(store, audit, library=library, engine=engine)
+    fleet = FleetServiceImpl(settings, registry=DriverRegistry(settings), audit=audit)
+    programs = ProgramServiceImpl(store, audit, library, engine)
     station = StationServiceImpl(settings, fleet, programs, store, audit, engine, library)
-    challenges = ChallengeServiceImpl(settings, store, audit, station, programs, fleet, library=library)
-    if hasattr(station, "challenges"):
-        station.challenges = challenges
-    plc = PlcServiceImpl(settings, station, programs)
+    challenges = ChallengeServiceImpl(settings, store, audit, station, programs, fleet, library)
+    plc = PlcServiceImpl(settings, station, programs, challenges=challenges)
     ctx = AppContext(fleet=fleet, programs=programs, station=station, challenges=challenges, plc=plc,
                      audit=audit, library=library, settings=settings, engine=engine)
-    return Runtime(ctx=ctx, closers=[store])
+    return Runtime(ctx=ctx, store=store)

@@ -128,7 +128,13 @@ class TeachSession:
 
 def teach_limits(session: TeachSession, spec: ToolSpec, resources: dict[str, Any] | None = None,
                  names: set[str] | None = None) -> tuple[ToolSpec, dict[str, Any]]:
-    """Limits = OK mean +/- max(4 sigma, rel x |mean|, floor) for each teachable value of the tool."""
+    """Limits = OK mean +/- max(4 sigma, rel x |mean|, floor) for each teachable value of the tool.
+
+    Class separation (Keyence-style auto threshold): when NG samples lie clearly outside the statistical limit on
+    one side only, that side moves to the midpoint between the nearest OK and NG values - but never tighter than the
+    statistical limit, so OK parts never lose margin. Presence tools (presence.*) then become one-sided: having
+    more of the feature than the taught parts is not a defect, so the opposite limit is removed.
+    """
     cls = TOOL_CLASSES[spec.type]
     taught = [v for v in cls.VALUES if v.teach and (names is None or v.name in names)]
     measured: dict[str, dict[str, list[tuple[int, float]]]] = {v.name: {"ok": [], "ng": []} for v in taught}
@@ -155,14 +161,30 @@ def teach_limits(session: TeachSession, spec: ToolSpec, resources: dict[str, Any
         mean = float(ok.mean())
         std = float(ok.std(ddof=1)) if ok.size > 1 else 0.0
         half = max(4.0 * std, v.rel * abs(mean), v.floor)
-        lim = Limits(lo=round(mean - half, 6) if v.teach in ("both", "lo") else None,
-                     hi=round(mean + half, 6) if v.teach in ("both", "hi") else None, unit=v.unit)
-        limits[v.name] = lim
+        lo = round(mean - half, 6) if v.teach in ("both", "lo") else None
+        hi = round(mean + half, 6) if v.teach in ("both", "hi") else None
         ng = measured[v.name]["ng"]
+        rule = "statistical (mean +/- max(4 sigma, %g %% of mean, floor))" % (100 * v.rel)
+        below = [x for _, x in ng if lo is not None and x < lo]
+        above = [x for _, x in ng if hi is not None and x > hi]
+        one_sided = spec.type.startswith("presence.")
+        if below and not above:
+            lo = round(min(lo, (float(ok.min()) + max(below)) / 2.0), 6)
+            rule = "midpoint between OK and NG (NG below)"
+            if one_sided:
+                hi = None
+        elif above and not below:
+            hi = round(max(hi, (float(ok.max()) + min(above)) / 2.0), 6)
+            rule = "midpoint between OK and NG (NG above)"
+            if one_sided:
+                lo = None
+        lim = Limits(lo=lo, hi=hi, unit=v.unit)
+        limits[v.name] = lim
         dist = [outside(lim, x) for _, x in ng]
         report[v.name] = {"unit": v.unit, "ok": [x for _, x in measured[v.name]["ok"]], "ng": [x for _, x in ng],
                           "mean": mean, "std": std, "half_width": half, "lo": lim.lo, "hi": lim.hi,
-                          "margin": min(dist) if dist else None, "ng_inside": sum(1 for d in dist if d <= 0)}
+                          "margin": min(dist) if dist else None, "ng_inside": sum(1 for d in dist if d <= 0),
+                          "rule": rule}
     return spec.model_copy(update={"limits": limits}), report
 
 
