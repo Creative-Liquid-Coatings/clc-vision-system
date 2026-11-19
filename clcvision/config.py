@@ -5,7 +5,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_DATA_DIR = r"C:\Users\W4-E9\code\clc-vision-data"
+# Per-user default (on this PC: C:\Users\W4-E9\code\clc-vision-data); override with CLCV_DATA.
+DEFAULT_DATA_DIR = str(Path.home() / "code" / "clc-vision-data")
 
 
 @dataclass(frozen=True)

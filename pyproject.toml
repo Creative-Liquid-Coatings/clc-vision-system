@@ -4,9 +4,14 @@ version = "0.1.0"
 description = "CLC Vision System - next-generation inspection runtime (device layer) and web UI"
 requires-python = ">=3.11"
 dependencies = [
-  "numpy", "opencv-python", "fastapi", "uvicorn[standard]", "pydantic>=2", "httpx", "pillow",
-  "scipy", "zxing-cpp", "pymodbus>=3.6", "jinja2", "python-multipart", "pypylon", "genicam", "harvesters==1.4.3",
+  "numpy>=2.0", "opencv-python>=4.10", "fastapi>=0.110", "uvicorn[standard]>=0.30", "pydantic>=2.6",
+  "scipy>=1.12", "zxing-cpp>=2.2", "pymodbus>=3.6,<4", "jinja2>=3.1", "python-multipart>=0.0.9",
 ]
+
+[project.optional-dependencies]
+# Industrial cameras: Basler via pypylon (runtime bundled in the wheel), other GigE Vision via a GenTL producer.
+cameras = ["pypylon>=4", "genicam>=1.4", "harvesters==1.4.3"]
+dev = ["pytest>=8", "httpx>=0.27"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
