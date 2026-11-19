@@ -42,6 +42,7 @@ while ($true) {
   } catch {
     Log "server could not be started: $($_.Exception.Message)"; Start-Sleep -Seconds 10; continue
   }
+  $null = $srv.Handle          # keep the process handle so ExitCode is available after it exits
   $srv.Id | Out-File (Join-Path $logs "server.pid") -Encoding ascii
   Log "server started (pid $($srv.Id))"
   $srv.WaitForExit()

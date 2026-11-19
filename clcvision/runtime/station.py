@@ -364,6 +364,10 @@ class StationServiceImpl:
             if due.get("required"):
                 why = "; ".join(str(w.get("text", w)) if isinstance(w, dict) else str(w) for w in due.get("why", []))
                 out.append(reason(6001, NR_CHALLENGE, "Challenge parts required" + (f": {why}" if why else "")))
+        low_disk = self._disk_low()
+        if low_disk:
+            out.append(reason(5001, NR_STORAGE, low_disk, "Free disk space: move or archive old evidence (Diagnostics "
+                              "shows the free space); old OK images are deleted automatically by the retention policy"))
         if self._plc_health is not None:
             try:
                 healthy = self._plc_health()
@@ -372,6 +376,25 @@ class StationServiceImpl:
             if healthy is False:
                 out.append(reason(1001, NR_HEARTBEAT, "PLC heartbeat lost"))
         return out
+
+    def _disk_low(self) -> str | None:
+        """Free space where evidence is written, read at most every 10 s. Below CLCV_MIN_FREE_GB [2] the station is
+        Not Ready (5001): no evidence means no pass, so it stops before a write fails mid-shift."""
+        cache = self.__dict__.setdefault("_disk_cache", [-1e9, None])
+        now = time.monotonic()
+        if now - cache[0] < 10.0:
+            return cache[1]
+        msg: str | None = None
+        try:
+            from . import housekeeping
+            free = housekeeping.free_bytes(Path(self._settings.data_dir))
+            limit = housekeeping.RetentionPolicy.from_env().min_free_gb
+            if free < limit * 1e9:
+                msg = f"Disk almost full: {free / 1e9:.1f} GB free where evidence is stored (minimum {limit:g} GB)"
+        except Exception as exc:  # noqa: BLE001 - an unreadable disk is a storage problem as well
+            msg = f"Free disk space could not be read: {exc}"
+        cache[0], cache[1] = now, msg
+        return msg
 
     def _camera_reasons(self, program: Program, purpose: str, mode: str) -> list[Reason]:
         out: list[Reason] = []

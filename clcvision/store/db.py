@@ -335,6 +335,18 @@ class Store:
                         params)
         return int(row["n"]) if row is not None else 0
 
+    def result_classes(self, ids: list[int]) -> dict[int, tuple[int, bool]]:
+        """inspection id -> (total code, is a challenge result) for evidence retention; unknown ids are left out."""
+        out: dict[int, tuple[int, bool]] = {}
+        want = [int(i) for i in ids]
+        for start in range(0, len(want), 500):
+            chunk = want[start:start + 500]
+            rows = self._query(f"SELECT id, total, challenge_part FROM results WHERE id IN ({','.join('?' * len(chunk))})",
+                               chunk)
+            for r in rows:
+                out[int(r["id"])] = (int(r["total"]), bool(r["challenge_part"]))
+        return out
+
     def recent_cycle_times(self, limit: int = 200) -> list[float]:
         """Cycle times of the newest triggered (non-replay) results, oldest first, to seed statistics."""
         rows = self._query("SELECT cycle_ms FROM results WHERE cycle_ms IS NOT NULL AND source NOT IN "
