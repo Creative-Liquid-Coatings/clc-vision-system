@@ -352,9 +352,8 @@ class StationServiceImpl:
         if not self._initialized:
             out.append(reason(0, NR_STARTING, "Station is starting", "Wait for start-up to finish"))
         mode = self._mode
-        if purpose == PRODUCTION and mode != "production":
-            out.append(reason(0, NR_OFFLINE, "Station is in Test mode: results are TEST results and never release a "
-                              "part", "Switch to Production mode when the part is set up, approved and verified"))
+        # Test mode is a choice, not a problem: it adds no reason. The PLC interface decides whether a test-mode
+        # station is online for the PLC (only while a PLC owns the outputs), and every test-mode result is TEST.
         out.extend(prog_reasons)
         out.extend(reason(int(f["code"]), NR_FAULT, str(f["text"]), str(f.get("action", ""))) for f in self.faults())
         if program is not None:

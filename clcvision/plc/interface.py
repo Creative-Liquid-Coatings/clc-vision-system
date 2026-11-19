@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
 from collections import deque
@@ -82,12 +83,15 @@ class InterfaceEngine:
     def __init__(self, station: Any, programs: Any = None, challenges: Any = None, *,
                  clock: Callable[[], float] = time.monotonic, hb_timeout_s: float = m.HEARTBEAT_TIMEOUT_S,
                  buffer_depth: int = m.RESULT_BUFFER_DEPTH, status_refresh_s: float = 0.25,
-                 timeline: Timeline | None = None) -> None:
+                 timeline: Timeline | None = None, owner_release_s: float | None = None) -> None:
         self._station = station
         self._programs = programs
         self._challenges = challenges
         self._mono = clock
         self._hb_timeout = float(hb_timeout_s)
+        # a master that stops writing for this long is released (CLCV_PLC_RELEASE_S, default 5 s)
+        self._release_s = float(owner_release_s if owner_release_s is not None
+                                else os.environ.get("CLCV_PLC_RELEASE_S", "5"))
         self._depth = int(buffer_depth)
         self._refresh = float(status_refresh_s)
         self.timeline = timeline or Timeline()
@@ -245,9 +249,21 @@ class InterfaceEngine:
         return self._program_cache.get(key)
 
     # ------------------------------------------------------------------ the scan
+    def _release_silent_owner(self, now: float) -> None:
+        """A master that stopped writing (socket closed, PLC switched off, cable pulled) is released after
+        owner_release_s, so the next master or the test panel can take over without restarting the app. Latched
+        faults (1001 heartbeat lost) stay until a PLC resets them, as on a real line."""
+        if self._owner is None or self._last_write is None or now - self._last_write < self._release_s:
+            return
+        gone = self._owner
+        self.detach(gone)
+        self._last_write = None
+        self.timeline.add("ENG", "owner", None, f"{gone} released: no writes for {self._release_s:g} s")
+
     def step(self) -> None:
         with self._lock:
             now = self._mono()
+            self._release_silent_owner(now)
             out, prev = list(self._out), self._prev_out
             ctl, pctl = out[0] & 0xFFFFFFFF, prev[0] & 0xFFFFFFFF
 

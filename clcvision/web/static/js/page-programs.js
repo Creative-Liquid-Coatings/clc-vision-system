@@ -67,9 +67,16 @@ async function activate(p, b) {
   if (await act(b, () => api("POST", "/api/programs/" + p.number + "/" + p.revision + "/activate"), "Activated P" + p.number + " r" + p.revision)) load();
 }
 
+function header() {
+  const add = can("engineer") ? el("a", { class: "btn primary", href: "/programs/new/studio" }, "New part program")
+    : button("New part program", () => {}, { kind: "primary", disabled: true, why: needRole("engineer") });
+  return el("div", { class: "row gap-s wrap page-head" },
+    el("div", { class: "grow muted" }, "Draft > verified > approved by Quality > active in production. In Test mode any draft or verified revision can be tried on the real camera (Trial on station)."), add);
+}
+
 function render() {
   if (!items.length) {
-    mount(root, empty("No programs yet", "An engineer creates programs in Program Studio, or imports them from the legacy system."));
+    mount(root, header(), empty("No programs yet", "Create the first one with New part program, or import one from the old system."));
     return;
   }
   const blocks = [card(null, table(columns(true), items))];
@@ -77,7 +84,7 @@ function render() {
     blocks.push(card("Program " + number + " - all revisions", table(columns(false), revs)));
   }
   const active = items.find((p) => p.active || p.active_revision !== null && p.active_revision !== undefined);
-  mount(root, active ? null : el("div", { class: "banner warn" }, "No program is active on this station: activate an approved revision (engineer)."),
+  mount(root, header(), active ? null : el("div", { class: "banner info" }, "No program is active for production yet. To try a draft on the real camera now, use Trial on station."),
     el("div", { class: "stack" }, blocks));
 }
 

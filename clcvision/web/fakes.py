@@ -728,8 +728,6 @@ class FakeStation:
             ("program", "Approved program active", prog is not None, "No program is active.", "Open Programs and activate an approved program."),
             ("cameras", "Required cameras bound and VERIFIED", not bad, "Camera not verified: " + "; ".join(bad),
              "Cameras page: finish calibration and challenge, then verify the binding."),
-            ("mode", "Station in Production mode", self._mode == "production", "Station is in Test mode: results are TEST results.",
-             "A technician switches to Run on the Run screen."),
             ("plc", "PLC connected, heartbeat alive", plc_ok or sim, "PLC heartbeat lost (fault 1001).",
              "Check the PLC mode and cables, then Fault Reset (PLC / IO page)."),
             ("trigger_enable", "PLC TriggerEnable set", enabled or sim, "TriggerEnable is off (line inhibit).",

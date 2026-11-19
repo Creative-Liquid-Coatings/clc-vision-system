@@ -1,5 +1,5 @@
 // Shared page helpers for lane N4a pages (builds on /static/js/common.js; no framework, no build step).
-import { el, badge, fmtNum, fmtTime, api, toast } from "/static/js/common.js";
+import { el, badge, fmtNum, fmtTime, api, toast, currentUser } from "/static/js/common.js";
 
 export const ROLES = ["operator", "technician", "engineer", "quality", "admin"];
 export const role = () => document.body.dataset.role || "operator";
@@ -122,11 +122,48 @@ export async function act(button, fn, okMessage) {
   }
 }
 
+const ROLE_NEED = /^Requires (\w+) or above/;
+const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : "");
+
 export function button(label, onclick, opts = {}) {
   const b = el("button", { class: "btn" + (opts.kind ? " " + opts.kind : ""), type: "button", title: opts.title || null }, label);
+  const need = opts.disabled && typeof opts.why === "string" ? opts.why.match(ROLE_NEED) : null;
+  if (need) return lockButton(b, need[1], opts.why);
   if (opts.disabled) { b.disabled = true; if (opts.why) b.title = opts.why; }
   b.addEventListener("click", (e) => onclick(e, b));
   return b;
+}
+
+// A control the current role may not use stays clickable: it says why and offers to switch user, instead of
+// sitting greyed out with the reason hidden in a tooltip. The server still enforces every rule.
+export function lockButton(b, minRole, why) {
+  b.disabled = false;
+  b.classList.add("locked");
+  b.setAttribute("aria-disabled", "true");
+  b.title = why || needRole(minRole);
+  b.addEventListener("click", (e) => { e.preventDefault(); e.stopImmediatePropagation(); signIn(minRole); }, { capture: true });
+  return b;
+}
+
+// Switch user / role. Names go into the audit trail with every change.
+export function signIn(minRole) {
+  const user = currentUser();
+  const atLeast = (r) => ROLES.indexOf(r) >= ROLES.indexOf(minRole || "operator");
+  const name = el("input", { type: "text", value: user.name === "operator" ? "" : user.name, maxlength: "40", placeholder: "Your name", autocomplete: "off" });
+  const pick = atLeast(user.role) ? user.role : (minRole || "technician");
+  const sel = el("select", { "aria-label": "Role" }, ROLES.map((r) => { const o = el("option", { value: r }, cap(r)); if (r === pick) o.selected = true; return o; }));
+  const go = button("Switch", async () => {
+    if (!name.value.trim()) { toast("Enter your name: the audit trail records who changed what.", "warn"); name.focus(); return; }
+    try { await api("POST", "/api/me", { name: name.value.trim(), role: sel.value }); location.reload(); } catch (err) { /* api() showed it */ }
+  }, { kind: "primary" });
+  const body = el("div", { class: "stack" },
+    el("p", {}, minRole ? "This needs the " + cap(minRole) + " role or higher. You are signed in as " + cap(user.role) + "." :
+      "Choose your name and role. Operators can watch and run; technicians set up cameras and test; engineers create and teach programs; Quality approves."),
+    el("label", { class: "f" }, "Name", name), el("label", { class: "f" }, "Role", sel));
+  name.addEventListener("keydown", (e) => { if (e.key === "Enter") go.click(); });
+  const dlg = dialog(minRole ? "Sign in as " + cap(minRole) : "Switch user", body, [go]);
+  name.focus();
+  return dlg;
 }
 
 export function dialog(title, body, actions) {

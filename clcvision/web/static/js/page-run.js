@@ -1,6 +1,6 @@
 // Run screen: big judgement tile, evidence with overlays, per-check bars, first-fail action, counters, mode/trigger.
 import { el, api, fmtNum, fmtTime, badge, statusClass, fmtSig } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, cardHead, checkView, button, act, onLive, fmtAge } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, checkView, button, act, onLive, fmtAge, lockButton } from "/static/js/ui.js";
 import { evidenceViewer, highlight } from "/static/js/overlay.js";
 
 const root = document.getElementById("root");
@@ -23,6 +23,8 @@ function tile(st, r) {
   if (st.mode === "production" && !st.ready) {
     cls = st.state === "FAULT" ? "ne" : "nr"; text = st.state === "FAULT" ? "FAULT" : "NOT READY";
     sub = (st.not_ready[0] && st.not_ready[0].text) || "See the reasons above";
+  } else if (!st.active_program) {
+    cls = "nr"; text = "NO PROGRAM"; sub = st.mode === "production" ? "Load a program from the PLC or activate one" : "Set up a part to start testing";
   } else if (!r) {
     cls = "nr"; text = "NO RESULT"; sub = st.mode === "production" ? "Waiting for the PLC trigger" : "Press Trigger (F5) or trigger from the PLC";
   } else {
@@ -42,11 +44,11 @@ function banners(st, ch) {
       el("div", { class: "b-title" }, "TRIAL: program " + t.number + " r" + t.revision + " (" + t.state + ", not approved) on the real camera"),
       "Results are flagged TEST and never release a part. Production needs Quality to approve this revision, then activate it."), end));
   }
-  const reasons = st.not_ready || [];
-  if (reasons.length) {
+  const reasons = (st.not_ready || []).filter((r) => r.bit !== 1);
+  if (reasons.length && (st.mode === "production" || st.state === "FAULT")) {
     out.push(el("div", { class: "banner " + (st.state === "FAULT" ? "fault" : "warn"), role: "alert" },
       el("div", { class: "grow" },
-        el("div", { class: "b-title" }, st.state === "FAULT" ? "Station fault: production is held" : "Not ready: the PLC will not trigger this station"),
+        el("div", { class: "b-title" }, st.state === "FAULT" ? "Station fault" + (st.mode === "production" ? ": production is held" : "") : "Not ready for production: the PLC will not trigger this station"),
         el("ul", {}, reasons.map((r) => el("li", {}, r.text, r.action ? el("span", { class: "act" }, "  >  " + r.action) : null)))),
       el("a", { class: "btn", href: "/diagnostics" }, "Diagnostics")));
   }
@@ -57,6 +59,30 @@ function banners(st, ch) {
       "Plan the red-rabbit run before " + fmtTime(ch.due_at) + " to avoid a production stop."), el("a", { class: "btn", href: "/challenge" }, "Challenge")));
   }
   return out;
+}
+
+function linkBtn(label, href, kind, minRole) {
+  if (minRole && !can(minRole)) return button(label, () => {}, { kind, disabled: true, why: needRole(minRole) });
+  return el("a", { class: "btn" + (kind ? " " + kind : ""), href }, label);
+}
+
+// Test mode: what to do next, in plain words (no red banner; nothing is wrong with being in Test mode).
+function nextStep(st) {
+  if (st.mode === "production" || st.state === "FAULT") return null;
+  if (!st.active_program) {
+    return el("div", { class: "next-step" },
+      el("div", { class: "grow" }, el("div", { class: "b-title" }, "Set up a part to start testing"),
+        el("div", {}, "No part program is loaded yet. In Program Studio: pick or capture pictures of a good part, let Auto-detect propose the checks, teach them, then try the program here on the real camera.")),
+      el("div", { class: "row gap-s wrap" },
+        linkBtn("New part program", "/programs/new/studio", "primary", "engineer"),
+        el("a", { class: "btn", href: "/programs" }, "Existing programs"),
+        el("a", { class: "btn", href: "/cameras" }, "Cameras")));
+  }
+  const reasons = (st.not_ready || []).filter((r) => r.bit !== 1);
+  if (!reasons.length) return null;
+  return el("div", { class: "next-step" }, el("div", { class: "grow" }, el("div", { class: "b-title" }, "Before the next test"),
+    el("ul", {}, reasons.map((r) => el("li", {}, r.text, r.action ? el("span", { class: "act" }, "  >  " + r.action) : null)))),
+    el("a", { class: "btn", href: "/diagnostics" }, "Diagnostics"));
 }
 
 function evidencePanel(r, st) {
@@ -150,14 +176,16 @@ function controlsCard(st) {
     production: "Production: only the PLC triggers; only an approved program on a verified industrial camera passes parts." };
   const seg = el("div", { class: "seg", role: "group", "aria-label": "Station mode" }, ["test", "production"].map((m) => {
     const b = el("button", { type: "button", "aria-pressed": String(st.mode === m), title: TIPS[m] }, NAMES[m]);
-    b.disabled = !tech || st.mode === m;
-    if (!tech) b.title = needRole("technician");
+    if (!tech) return lockButton(b, "technician", needRole("technician"));
+    b.disabled = st.mode === m;
     b.addEventListener("click", () => setMode(m, b));
     return b;
   }));
   const offline = st.mode === "test";
-  const trig = button("Trigger  (F5)", (e, b) => doTrigger(b), { kind: "primary big", disabled: !(tech && offline),
-    why: !tech ? needRole("technician") : "The software trigger works in Test mode; in Production mode the PLC triggers." });
+  const noProg = !st.active_program;
+  const trig = button("Trigger  (F5)", (e, b) => doTrigger(b), { kind: "primary big", disabled: !(tech && offline) || noProg,
+    why: !tech ? needRole("technician") : noProg ? "No program loaded yet: set up a part first."
+      : "The software trigger works in Test mode; in Production mode the PLC triggers." });
   trig.id = "btn-trigger";
   const hint = st.mode === "production" ? "Production: the PLC triggers. Switch to Test mode to try changes with the software trigger."
     : "Test mode on the real camera: PLC and software triggers work; results are flagged TEST and never release a part.";
@@ -188,7 +216,7 @@ function render() {
   if (!data) return;
   const st = status || data.status;
   const r = data.result;
-  mount(root, ...banners(st, data.challenge),
+  mount(root, ...banners(st, data.challenge), nextStep(st),
     el("div", { class: "run-grid" },
       el("div", { class: "stack" }, evidencePanel(r, st), historyCard(data.recent)),
       el("div", { class: "stack" }, tile(st, r), firstFail(r), toolsCard(r), countersCard(st, data.cycle), controlsCard(st))));

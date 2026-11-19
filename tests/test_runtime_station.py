@@ -129,7 +129,7 @@ def test_usb_and_network_frames_in_test_mode_never_in_production(tmp_path):
     assert r.total == TotalStatus.OK and r.source == "software" and r.is_test and not r.passed()
     st = rig.station.status()
     assert st["counters"]["total"] == 0 and st["test_counters"]["total"] == 3
-    assert any(x["bit"] == 1 for x in st["not_ready_reasons"])        # offline: not a production station
+    assert not any(x["bit"] == 1 for x in st["not_ready_reasons"])    # Test mode is not a not-ready reason
     rig.close()
 
 

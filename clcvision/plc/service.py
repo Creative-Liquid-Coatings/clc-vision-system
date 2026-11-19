@@ -14,6 +14,8 @@ from ..runtime.services import ServiceError
 from . import map as m
 from .export import export_all
 from .interface import InterfaceEngine
+import os
+
 from .modbus import ModbusMirror
 from .virtual import VirtualPLC
 
@@ -28,12 +30,15 @@ class PlcServiceImpl:
     """PlcService Protocol implementation."""
 
     def __init__(self, settings: Any, station: Any, programs: Any, interface: InterfaceEngine | None = None, *,
-                 challenges: Any = None, modbus_host: str = "127.0.0.1") -> None:
+                 challenges: Any = None, modbus_host: str | None = None) -> None:
         self._settings = settings
         self.interface = interface or InterfaceEngine(station, programs, challenges)
         self.virtual = VirtualPLC(self.interface)
         port = int(getattr(settings, "modbus_port", 0) or 0)
-        self.modbus = ModbusMirror(self.interface, host=modbus_host, port=port) if port > 0 else None
+        # CLCV_MODBUS_HOST: where the PLC connects. 127.0.0.1 (default) accepts this PC only; for a real PLC set the
+        # address of the network card on the PLC network (or 0.0.0.0) and allow only the PLC through the firewall.
+        host = modbus_host or os.environ.get("CLCV_MODBUS_HOST", "127.0.0.1")
+        self.modbus = ModbusMirror(self.interface, host=host, port=port) if port > 0 else None
         self._started = False
 
     def start(self) -> None:

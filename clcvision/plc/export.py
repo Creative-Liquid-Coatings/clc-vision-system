@@ -7,6 +7,9 @@
   alignment caveat of QA 13 section 3.5 item 6 checked by code instead of by hand.
 * tags.csv: one row per member with assembly DINT/bit, module address (Vision:I.Data[n].b) and UDT path.
 * modbus_map.csv: register-level map of the Modbus mirror (low word first).
+* modbus_register_map.csv / .md (register_map_files, not part of export_all): the map a Modbus master programmer
+  needs, by tag: register and 1-based address, function code, word order, the bit inside the 16-bit register for
+  BOOLs, R or R/W, meaning and enumerated values (served by the PLC page next to the exports).
 """
 from __future__ import annotations
 
@@ -173,6 +176,121 @@ def modbus_csv() -> str:
                     reg = base + 2 * dint + off
                     w.writerow([table, reg, one + reg, word, dint, "", name, f.logix_type, access, f.description])
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------------------------- Modbus register map
+REGISTER_MAP_COLUMNS = ("Tag", "Direction", "Table", "FunctionCodes", "Register", "Address_1based", "MirrorHolding",
+                        "Word", "RegisterBit", "DINT", "DINTBit", "DataType", "Access", "Meaning", "Values")
+REGISTER_RULES = (
+    "Registers are 0-based (Address_1based = classic 3xxxx / 4xxxx notation); unit id: any.",
+    "Every DINT / REAL is two registers, LOW word first (word order CDAB); bytes inside a register are big-endian "
+    "as Modbus defines. REAL = IEEE-754 single. Text / SINT arrays: element 2j in bits 0-7, 2j+1 in bits 8-15.",
+    "BOOLs: DINT bit b lives in register 2 x DINT + (b // 16), RegisterBit = b % 16 (bits 16-31 are in the HIGH word).",
+    "Write the output assembly (holding 0-63) with FC16; write data words in an earlier request than the flag that "
+    "uses them. The first accepted write makes the master the owner; writes are refused with exception 04 while "
+    "another owner (the internal virtual PLC) holds the image.",
+    "Heartbeat: change PLC_Heartbeat every 100-250 ms; no change for 1 s = fault 1001 (PLC heartbeat lost), "
+    "outputs treated as 0, results in flight discarded. Watch VisionHeartbeat (changes every 100 ms) the same way.",
+    "Read the input assembly with FC4 (input registers 0-199, at most 125 per request: e.g. 0-99 and 100-199) or "
+    "with FC3 from the read-only holding mirror (MirrorHolding = 1000 + register).",
+)
+
+
+def _values(f: m.Field) -> str:
+    """Enumerated meaning of coded words (bit texts, reason codes, status names)."""
+    from ..model.status import TotalStatus
+    if f.name == "NotReadyReasons":
+        return "; ".join(f"bit {b} {', '.join(m.not_ready_text(1 << b))}" for b in range(32) if m.not_ready_text(1 << b))
+    if f.name == "OfflineReason":
+        return "; ".join(f"{k} {v}" for k, v in m.OFFLINE_REASONS.items())
+    if f.name == "VisionStatePackML":
+        return "; ".join(f"{v} {k}" for k, v in m.PACKML.items())
+    if f.name in ("Res.TotalStatusCode", "Cnt.ChallengeLastResultCode"):
+        return "; ".join(f"{s.value} {s.name}" for s in TotalStatus)
+    if f.name == "CmdResultCode":
+        return "; ".join(f"{k} {v}" for k, v in m.CMD_RESULT.items())
+    if f.name == "CmdCode":
+        return "; ".join(f"{k} {c.name}" for k, c in sorted(m.COMMAND_CODES.items()))
+    if f.name in ("FaultCode", "WarningCode"):
+        return "see the fault table (/api/plc/faults); 0 = none"
+    if f.name in ("InterfaceVersion", "InterfaceVersionExpected"):
+        return "16#0100 = v1.0"
+    return ""
+
+
+def modbus_register_map() -> list[dict[str, object]]:
+    """One row per register a Modbus master touches, by tag (both assemblies)."""
+    rows: list[dict[str, object]] = []
+    for direction, table, fcs, base, one, mirror, fields, access in (
+            ("PLC->Vision", "Holding", "FC3 read, FC16 write", HR_OUT_BASE, 40001, None, m.OUT_FIELDS, "R/W"),
+            ("Vision->PLC", "Input", "FC4 read (FC3 at MirrorHolding)", IR_BASE, 30001, HR_MIRROR_BASE, m.IN_FIELDS,
+             "R")):
+        for f in fields:
+            common = {"Direction": direction, "Table": table, "FunctionCodes": fcs, "Access": access,
+                      "Meaning": f.description, "Values": _values(f)}
+            if f.type == "BOOL":
+                reg = base + 2 * f.dint + f.bit // 16
+                rows.append({"Tag": f.name, **common, "Register": reg, "Address_1based": one + reg,
+                             "MirrorHolding": "" if mirror is None else mirror + reg,
+                             "Word": "low" if f.bit < 16 else "high", "RegisterBit": f.bit % 16, "DINT": f.dint,
+                             "DINTBit": f.bit, "DataType": "BOOL"})
+                continue
+            per = 4 if f.type == "SINT" else 1
+            for k in range(max(1, f.size_dints)):
+                if f.size_dints <= 1:
+                    tag = f.name
+                elif per == 4:
+                    tag = f"{f.name}[{4 * k}..{min(f.count, 4 * k + 4) - 1}]"
+                else:
+                    tag = f"{f.name}[{k}]"
+                dtype = f.logix_type if f.size_dints <= 1 else f"{f.type} (array of {f.count})"
+                for word, off in (("low", 0), ("high", 1)):
+                    reg = base + 2 * (f.dint + k) + off
+                    rows.append({"Tag": tag, **common, "Register": reg, "Address_1based": one + reg,
+                                 "MirrorHolding": "" if mirror is None else mirror + reg, "Word": word,
+                                 "RegisterBit": "", "DINT": f.dint + k, "DINTBit": "", "DataType": dtype})
+    return rows
+
+
+def modbus_register_map_csv() -> str:
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=REGISTER_MAP_COLUMNS, lineterminator="\r\n")
+    w.writeheader()
+    for row in modbus_register_map():
+        w.writerow(row)
+    return buf.getvalue()
+
+
+def modbus_register_map_md() -> str:
+    """Printable register map: rules first, then one table per direction (word rows of a DINT merged)."""
+    lines = [f"# CLC vision - Modbus TCP register map (interface v{m.INTERFACE_VERSION >> 8}.{m.INTERFACE_VERSION & 0xFF})",
+             "", *[f"- {rule}" for rule in REGISTER_RULES]]
+    for direction, title in (("PLC->Vision", "Output assembly, PLC -> vision (holding registers, R/W)"),
+                             ("Vision->PLC", "Input assembly, vision -> PLC (input registers, R)")):
+        lines += ["", f"## {title}", "", "| Tag | Register (1-based) | Word / bit | DINT.bit | Type | Meaning |",
+                  "|---|---|---|---|---|---|"]
+        rows = [r for r in modbus_register_map() if r["Direction"] == direction]
+        i = 0
+        while i < len(rows):
+            r = rows[i]
+            if r["DataType"] == "BOOL":
+                where = f"{r['Register']} ({r['Address_1based']})"
+                wb = f"{r['Word']} word, bit {r['RegisterBit']}"
+                db = f"{r['DINT']}.{r['DINTBit']}"
+                i += 1
+            else:
+                hi = rows[i + 1]
+                where = f"{r['Register']}-{hi['Register']} ({r['Address_1based']}-{hi['Address_1based']})"
+                wb, db = "low, high", str(r["DINT"])
+                i += 2
+            meaning = str(r["Meaning"]) + (f" Values: {r['Values']}." if r["Values"] else "")
+            lines.append(f"| {r['Tag']} | {where} | {wb} | {db} | {r['DataType']} | {meaning.replace('|', '/')} |")
+    return "\n".join(lines) + "\n"
+
+
+def register_map_files() -> dict[str, str]:
+    """The Modbus register map downloads (kept out of export_all, whose file set is part of the service API)."""
+    return {"modbus_register_map.csv": modbus_register_map_csv(), "modbus_register_map.md": modbus_register_map_md()}
 
 
 def export_all() -> dict[str, str]:

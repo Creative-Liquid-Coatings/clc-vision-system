@@ -161,3 +161,16 @@ dialog.wide { max-width: min(1500px, 96vw); }
 .ctl-row input[type=range] { width: 100%; }
 .stack-s > * + * { margin-top: 6px; }
 
+
+/* Locked controls (role too low): clickable, explain why and offer to switch user */
+.btn.locked { opacity: .62; cursor: help; }
+.btn.locked::after { content: " \1F512"; font-size: .85em; }
+.seg button.locked { opacity: .62; cursor: help; }
+/* Test mode next-step card */
+.next-step { display: flex; gap: 14px; align-items: flex-start; flex-wrap: wrap; padding: 14px 16px; margin-bottom: 12px;
+  border: 1px solid #bfdbfe; border-left: 5px solid #2563eb; border-radius: 8px; background: #eff6ff; }
+.next-step .b-title { font-weight: 700; font-size: 1.05em; margin-bottom: 4px; }
+.next-step ul { margin: 4px 0 0; padding-left: 18px; }
+.page-head { align-items: center; margin-bottom: 10px; }
+.tb-signin { margin-left: 6px; }
+

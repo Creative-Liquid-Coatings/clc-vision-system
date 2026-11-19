@@ -1,4 +1,5 @@
-// PLC / IO: live assemblies (1 s), heartbeats, handshake logic-analyser trace, virtual PLC panel, fault codes, exports.
+// PLC / IO: who the PLC master is, live assemblies (1 s), heartbeats, handshake logic-analyser trace, virtual PLC
+// panel, fault codes, exports (incl. the Modbus register map).
 // The panel is built once (inputs keep their values); only the live sections are redrawn on each poll.
 import { el, api, svgEl, fmtNum, toast } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, button, act } from "/static/js/ui.js";
@@ -8,7 +9,8 @@ const OPERATOR_OK = new Set(["ack", "fault_reset"]);
 let snap = null;
 let faults = [];
 let pollTimer = null;
-const live = { conn: el("div"), inBits: el("div"), inWords: el("div"), outBits: el("div"), outWords: el("div"), trace: el("div", { class: "timeline" }), faults: el("div") };
+const MAP = "/api/plc/export/modbus_register_map";
+const live = { master: el("div"), note: el("div", { class: "small muted" }), conn: el("div"), inBits: el("div"), inWords: el("div"), outBits: el("div"), outWords: el("div"), trace: el("div", { class: "timeline" }), faults: el("div") };
 
 function bits(list) {
   if (!list.length) return empty("No bits reported.");
@@ -54,8 +56,31 @@ function trace(events, nowMs) {
     "Blue = PLC outputs, green = vision inputs. Strict lock-step: TriggerReady stays off until ResultAck."));
 }
 
+function ago(ms) {
+  if (ms === null || ms === undefined) return "-";
+  return ms < 10000 ? fmtNum(ms, 0) + " ms ago" : fmtNum(ms / 1000, 1) + " s ago";
+}
+
+// The PLC master: who owns the output assembly, from where, and whether it is alive.
+function renderMaster() {
+  const m = snap.master || {}, owner = m.owner, ok = !!m.heartbeat_ok;
+  const peers = Array.isArray(m.peers) ? (m.peers.length ? m.peers.join(", ") : "no Modbus client connected") : "-";
+  const head = owner
+    ? el("div", {}, lamp(ok, !ok), " ", el("strong", {}, m.kind), " owns the output assembly",
+      ok ? "" : el("strong", { class: "ng-text" }, " - heartbeat lost"))
+    : el("div", {}, lamp(false, false), " ", el("strong", {}, "No PLC master"), " - outputs read as 0. Start the virtual PLC or connect a Modbus master.");
+  mount(live.master, el("div", {}, head, el("div", { class: "grid-2 collapse-md", style: { marginTop: "8px" } },
+    kv([["Owner", owner || "none"],
+      ["Client address", owner === "virtual" ? "inside the app" : peers],
+      ["Modbus server", m.endpoint ? "Modbus TCP " + m.endpoint : "not running"]]),
+    kv([["Heartbeat counter", m.heartbeat_counter ?? "-"], ["Heartbeat changed", ago(m.heartbeat_age_ms)],
+      ["Last write", ago(m.last_write_age_ms) + (m.writes !== null && m.writes !== undefined ? " (" + m.writes + " writes)" : "")]]))));
+  mount(live.note, owner === "modbus" ? "An external Modbus master owns the outputs: these buttons are refused while it holds them." : "");
+}
+
 function renderLive() {
   if (!snap) return;
+  renderMaster();
   const c = snap.connection || {}, hb = snap.heartbeat || {};
   mount(live.conn, kv([
     ["Connection", el("span", {}, lamp(c.state === "connected", c.state !== "connected"), " ", c.state || "-", c.transport ? " - " + c.transport : "")],
@@ -92,7 +117,7 @@ function panel() {
   const prog = el("input", { type: "number", min: "1", max: "999", value: String((window.clcvStatus && window.clcvStatus.active_program && window.clcvStatus.active_program.number) || 1), style: { width: "80px" }, "aria-label": "Program number" });
   const part = el("input", { type: "number", min: "0", placeholder: "next", style: { width: "100px" }, "aria-label": "Part sequence number" });
   return card(cardHead("Virtual PLC", el("span", { class: "small muted" }, "Demo / commissioning stand-in for the line PLC; every action is audited")),
-    el("div", { class: "vpanel" },
+    live.note, el("div", { class: "vpanel" },
       el("fieldset", {}, el("legend", {}, "PLC"), b("Start", "start"), b("Stop", "stop", null, "danger"), b("Power-up reset", "reset")),
       el("fieldset", {}, el("legend", {}, "Heartbeat"), b("On", "heartbeat_on"), b("Off", "heartbeat_off", null, "danger")),
       el("fieldset", {}, el("legend", {}, "Program"), prog, b("Load", "load_program", () => ({ number: Number(prog.value) }))),
@@ -123,7 +148,11 @@ async function start() {
   try {
     [snap, faults] = await Promise.all([api("GET", "/api/plc", undefined, { quiet: true }), api("GET", "/api/plc/faults", undefined, { quiet: true }).then((r) => r.items)]);
   } catch (err) { mount(root, errorBox(err, start)); return; }
+  const mapLinks = el("span", { class: "small" }, "Modbus register map: ",
+    el("a", { href: MAP + ".csv", download: "modbus_register_map.csv" }, "CSV"), " / ",
+    el("a", { href: MAP + ".md", download: "modbus_register_map.md" }, "Markdown"));
   mount(root, el("div", { class: "stack" },
+    card(cardHead("PLC master", mapLinks), live.master),
     el("div", { class: "grid-2 collapse-md" }, card("Connection and heartbeats", live.conn), panel()),
     card(cardHead("Handshake trace", el("span", { class: "small muted" }, "last transitions, live")), live.trace),
     el("div", { class: "grid-2 collapse-md" },

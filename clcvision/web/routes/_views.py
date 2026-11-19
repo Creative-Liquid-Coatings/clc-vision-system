@@ -380,9 +380,27 @@ def plc_view(raw: Any) -> dict[str, Any]:
                 "last_packet_age_ms": ages.get("plc")}
     view["connection"] = conn
     hb = data.get("heartbeat")
+    owner = data.get("owner") or (conn.get("owner") if isinstance(conn, Mapping) else None)
     if not isinstance(hb, Mapping) or not hb:
         vplc = data.get("virtual_plc") if isinstance(data.get("virtual_plc"), Mapping) else {}
+        out = data.get("output") if isinstance(data.get("output"), Mapping) else {}
         hb = {"plc_ok": bool(hb_ok), "plc_age_ms": ages.get("plc"), "vision_age_ms": ages.get("vision"),
-              "plc_counter": vplc.get("heartbeat")}
+              "plc_counter": vplc.get("heartbeat") if owner == "virtual" else out.get("PLC_Heartbeat")}
     view["heartbeat"] = hb
+    if not view.get("fault") and isinstance(data.get("fault_code"), Mapping):
+        view["fault"] = data["fault_code"]               # the page reads 'fault'; the runtime calls it fault_code
+    # Who drives the output assembly (lane P): the page shows it first so a second master is never a surprise.
+    info = data.get("master_info") if isinstance(data.get("master_info"), Mapping) else {}
+    modbus = data.get("modbus") if isinstance(data.get("modbus"), Mapping) else {}
+    view.pop("master_info", None)
+    view["master"] = {
+        "owner": owner or None,
+        "kind": {"modbus": "Modbus TCP master", "virtual": "Virtual PLC (built in)"}.get(str(owner), str(owner))
+        if owner else "none",
+        "peers": info.get("peers"),
+        "endpoint": f"{modbus.get('host')}:{modbus.get('port')}" if modbus.get("running") else None,
+        "heartbeat_ok": hb.get("plc_ok"), "heartbeat_counter": hb.get("plc_counter"),
+        "heartbeat_age_ms": hb.get("plc_age_ms"), "last_write_age_ms": info.get("last_write_age_ms"),
+        "writes": info.get("writes"),
+    }
     return view

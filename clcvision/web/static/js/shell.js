@@ -1,6 +1,7 @@
 // Shell: top bar (mode, state, active program + signature), user switch and the single live event stream.
 // Pages listen for window events "clcv:status" and "clcv:result" instead of opening their own streams.
-import { api, toast, fmtSig, statusClass } from "/static/js/common.js";
+import { api, toast, fmtSig, statusClass, el } from "/static/js/common.js";
+import { signIn } from "/static/js/ui.js";
 
 const $ = (id) => document.getElementById(id);
 let lastState = null;
@@ -14,10 +15,12 @@ export function renderTopbar(st) {
   if (!st) return;
   const mode = String(st.mode || "unknown").toUpperCase();
   setBadge($("tb-mode"), mode, mode === "PRODUCTION" ? "s-info" : "s-warn");
-  const state = String(st.state || "UNKNOWN").toUpperCase();
-  setBadge($("tb-state"), state.replaceAll("_", " "), statusClass(state));
-  const reasons = (st.not_ready || []).map((r) => r.text).join("; ");
-  $("tb-state").title = reasons ? "Not ready: " + reasons : "Station state";
+  let state = String(st.state || "UNKNOWN").toUpperCase();
+  let cls = statusClass(state);
+  if (String(st.mode) === "test" && state === "NOT_READY") { state = st.active_program ? "CHECK SETUP" : "NO PROGRAM"; cls = "s-warn"; }
+  setBadge($("tb-state"), state.replaceAll("_", " "), cls);
+  const reasons = (st.not_ready || []).filter((r) => r.bit !== 1).map((r) => r.text).join("; ");
+  $("tb-state").title = reasons ? (st.mode === "production" ? "Not ready for production: " : "Needed before testing: ") + reasons : "Station state";
   const p = st.active_program;
   $("tb-prog").textContent = p ? ("P" + p.number + " r" + p.revision + "  " + (p.name || "")) : "No program active";
   $("tb-sig").textContent = p ? (p.signature !== null && p.signature !== undefined ? fmtSig(p.signature) : (p.signature_hex || "")) : "";
@@ -60,6 +63,10 @@ $("tb-user").addEventListener("submit", async (e) => {
   } catch (err) { /* api() already showed the reason and action */ }
 });
 $("tb-role").addEventListener("change", () => $("tb-user").requestSubmit());
+$("tb-user").title = "Who is using the station; every change is recorded with this name. Operators watch and run; technicians and engineers set up.";
+if ((document.body.dataset.role || "operator") === "operator") {
+  $("tb-user").after(el("button", { type: "button", class: "btn sm primary tb-signin", onclick: () => signIn() }, "Sign in"));
+}
 
 api("GET", "/api/station/status", undefined, { quiet: true }).then((st) => { window.clcvStatus = st; renderTopbar(st); })
   .catch(() => setBadge($("tb-state"), "NO STATUS", "s-fault"));
