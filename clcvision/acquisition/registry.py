@@ -17,12 +17,13 @@ from ..model.camera import CameraIdentity, CameraInfo, DriverInfo
 from .base import CameraDriver, CameraHandle
 from .common import CameraUnavailableError, TimedCall
 
-DISCOVERY_LIMIT_S: dict[str, float] = {"replay": 2.0, "synthetic": 2.0, "uvc": 3.5, "pylon": 8.0, "gentl": 8.0}
+DISCOVERY_LIMIT_S: dict[str, float] = {"replay": 2.0, "synthetic": 2.0, "uvc": 3.5, "pylon": 8.0, "gentl": 8.0,
+                                       "netcam": 6.0}
 """Per-driver discovery limits. UVC probing has its own 3 s budget inside the driver."""
 
 DEFAULT_LIMIT_S = 5.0
 
-PRIORITY: tuple[str, ...] = ("pylon", "gentl", "uvc", "synthetic", "replay")
+PRIORITY: tuple[str, ...] = ("pylon", "gentl", "uvc", "netcam", "synthetic", "replay")
 """When two drivers report the same serial (a Basler camera seen by pylon and by a GenTL producer), the
 earlier driver in this list owns it: the vendor SDK gives better diagnostics than the generic path."""
 
@@ -71,6 +72,11 @@ def _build_uvc(settings: Any) -> CameraDriver:
     return UVCDriver()
 
 
+def _build_netcam(settings: Any) -> CameraDriver:
+    from .netcam import NetCamDriver
+    return NetCamDriver(Path(settings.data_dir) / "fleet" / "network_cameras.json")
+
+
 def _build_pylon(settings: Any) -> CameraDriver:
     from .pylon import PylonDriver
     return PylonDriver()
@@ -84,7 +90,8 @@ def _build_gentl(settings: Any) -> CameraDriver:
 _BUILDERS: tuple[tuple[str, str, Callable[[Any], CameraDriver]], ...] = (
     ("replay", "Replay folders", _build_replay),
     ("synthetic", "Simulation camera", _build_synthetic),
-    ("uvc", "USB webcams (UVC, development only)", _build_uvc),
+    ("uvc", "USB cameras (UVC)", _build_uvc),
+    ("netcam", "Network cameras (HTTP)", _build_netcam),
     ("pylon", "Basler pylon (GigE / USB3 Vision)", _build_pylon),
     ("gentl", "GenTL producers (GenICam)", _build_gentl),
 )

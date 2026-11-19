@@ -138,8 +138,12 @@ function countersCard(st, cyc) {
 
 function controlsCard(st) {
   const tech = can("technician");
+  const NAMES = { run: "Run (production)", setup: "Setup / trial", simulation: "Simulated camera" };
+  const TIPS = { run: "Production: the PLC triggers; only verified industrial cameras may pass parts.",
+    setup: "Set up and trial a part on the real camera (USB cameras too). Results are flagged TEST and never release a part.",
+    simulation: "Development on the simulated or replay camera. Results are flagged TEST." };
   const seg = el("div", { class: "seg", role: "group", "aria-label": "Station mode" }, ["run", "setup", "simulation"].map((m) => {
-    const b = el("button", { type: "button", "aria-pressed": String(st.mode === m) }, m[0].toUpperCase() + m.slice(1));
+    const b = el("button", { type: "button", "aria-pressed": String(st.mode === m), title: TIPS[m] }, NAMES[m]);
     b.disabled = !tech || st.mode === m;
     if (!tech) b.title = needRole("technician");
     b.addEventListener("click", () => setMode(m, b));
@@ -149,8 +153,9 @@ function controlsCard(st) {
   const trig = button("Trigger  (F5)", (e, b) => doTrigger(b), { kind: "primary big", disabled: !(tech && offline),
     why: !tech ? needRole("technician") : "The software trigger works in Setup or Simulation; in Run mode the PLC triggers." });
   trig.id = "btn-trigger";
-  const hint = st.mode === "run" ? "Run mode: the PLC triggers. Switch to Setup to test with the software trigger."
-    : "Offline (" + st.mode + "): results are flagged TEST and never release a part.";
+  const hint = st.mode === "run" ? "Run mode: the PLC triggers. Switch to Setup / trial to test with the software trigger."
+    : st.mode === "setup" ? "Setup / trial on the real camera: PLC and software triggers work; results are flagged TEST and never release a part."
+    : "Simulated camera: results are flagged TEST and never release a part.";
   return card("Station", el("div", { class: "controls" }, seg, trig), el("div", { class: "controls hint", style: { marginTop: "8px" } }, hint));
 }
 

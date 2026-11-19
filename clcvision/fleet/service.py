@@ -304,6 +304,89 @@ class FleetServiceImpl:
                                "Check trigger mode (free-run or software trigger), cable and lighting.")
         return frame
 
+    # ------------------------------------------------------------------ live view and manual settings
+    PREVIEW_WAIT_MS = 3000
+
+    def preview(self, serial: str) -> Frame:
+        """Newest frame for the live view. Streaming cameras (USB, network) stay open, shared with triggers, and
+        answer without waiting for a new frame; other drivers fall back to a snapshot."""
+        with self._lock:
+            self._require_record(serial)
+        handle = self._open_serial(serial, serial)
+        latest = getattr(handle, "latest", None)
+        if not callable(latest):
+            return self.snapshot(serial)
+        frame = latest(self.PREVIEW_WAIT_MS)
+        if frame is None or frame.image.size == 0:
+            raise ServiceError("preview-failed", f"Camera {serial} has not delivered an image yet.",
+                               "Wait a few seconds; if it stays black, check the cable or the other program.")
+        return frame
+
+    def controls(self, serial: str) -> dict[str, Any]:
+        """Current format, modes and adjustable controls (with ranges and auto flags) of an opened camera."""
+        with self._lock:
+            record = self._require_record(serial)
+        handle = self._open_serial(serial, serial)
+        fn = getattr(handle, "controls", None)
+        info = dict(fn()) if callable(fn) else {"controls": {}, "note": "This driver has no adjustable controls."}
+        info.update(serial=serial, model=record.identity.model if record.identity else None,
+                    driver_id=record.identity.driver_id if record.identity else None)
+        return info
+
+    def set_controls(self, serial: str, features: dict[str, Any], user: str) -> AppliedSettings:
+        """Write settings now (live tuning). Programs keep their own copy; see apply_profile for the run path."""
+        handle = self._open_serial(serial, serial)
+        with self._serial_lock(serial):
+            try:
+                applied = handle.apply_profile(CameraProfile(role="live", imaging_class="manual",
+                                                             features=dict(features)))
+            except Exception as exc:  # noqa: BLE001
+                self._drop_handle(serial, handle)
+                raise ServiceError("apply-failed", f"Camera {serial}: settings could not be written: {exc}",
+                                   "Retry; the camera is reopened automatically.") from exc
+        self._audit("fleet.set_controls", user, {
+            "serial": serial, "requested": _jsonable(applied.requested), "read_back": _jsonable(applied.read_back),
+            "mismatches": {k: [_jsonable(a), _jsonable(b)] for k, (a, b) in applied.mismatches.items()}},
+            required=False)
+        return applied
+
+    def release(self, serial: str) -> bool:
+        """Close a camera opened only for the live view; bound cameras stay open for triggers."""
+        with self._lock:
+            if any(b.serial == serial for b in self._state.bindings.values()):
+                return False
+        self._release_if_unbound(serial)
+        return True
+
+    def add_network_camera(self, url: str, name: str, fps: float, user: str) -> dict[str, Any]:
+        driver = self._registry.driver("netcam")
+        if driver is None or not hasattr(driver, "add"):
+            raise ServiceError("netcam-unavailable", "The network camera driver is not available.", "Check the log.")
+        try:
+            entry = driver.add(url, name, fps)
+        except ValueError as exc:
+            raise ServiceError("bad-url", str(exc), "Example: http://192.168.1.50/snapshot.jpg") from exc
+        found = self._registry.discover_driver("netcam")
+        self._seen(found, full=False)
+        self._audit("fleet.netcam_added", user, {"serial": entry["serial"], "url": entry["url"],
+                                                 "name": entry["name"]}, required=False)
+        hit = next((c for c in found if c.identity.serial == entry["serial"]), None)
+        entry["reachable"] = bool(hit and hit.reachable)
+        entry["details"] = _jsonable(hit.details) if hit else {}
+        return entry
+
+    def remove_network_camera(self, serial: str, user: str) -> bool:
+        driver = self._registry.driver("netcam")
+        with self._lock:
+            if any(b.serial == serial for b in self._state.bindings.values()):
+                raise ServiceError("camera-bound", f"Camera {serial} is bound to a station role.",
+                                   "Unbind it (or replace it) before removing it.")
+        self._release_if_unbound(serial)
+        ok = bool(driver is not None and hasattr(driver, "remove") and driver.remove(serial))
+        if ok:
+            self._audit("fleet.netcam_removed", user, {"serial": serial}, required=False)
+        return ok
+
     def apply_profile(self, station: str, role: str, profile: CameraProfile) -> AppliedSettings:
         binding = self._require_binding(station, role)
         handle = self._open_serial(binding.serial, binding.key)

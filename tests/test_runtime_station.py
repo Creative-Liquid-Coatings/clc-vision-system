@@ -116,16 +116,19 @@ def test_development_camera_blocked_in_run_mode(tmp_path):
     rig.close()
 
 
-def test_non_production_frames_only_in_simulation(tmp_path):
+def test_non_production_frames_in_setup_trial_and_simulation_never_in_run(tmp_path):
     rig = Rig(tmp_path, mode="setup")
-    rig.fleet.status["main"] = FrameStatus.NON_PRODUCTION
+    rig.fleet.status["main"] = FrameStatus.NON_PRODUCTION       # USB / network camera: fine for a trial
     r = rig.station.trigger()
-    assert r.total == TotalStatus.NOT_EVALUATED and 2003 in _codes(r) and r.is_test
+    assert r.total == TotalStatus.OK and r.is_test and not r.passed()
+    rig.station.set_mode("run", "eng")
+    r = rig.station.trigger(test=True)
+    assert r.total == TotalStatus.NOT_EVALUATED and 2003 in _codes(r)
     rig.station.set_mode("simulation", "eng")
     r = rig.station.trigger()
     assert r.total == TotalStatus.OK and r.source == "simulation" and r.is_test and not r.passed()
     st = rig.station.status()
-    assert st["counters"]["total"] == 0 and st["test_counters"]["total"] == 2
+    assert st["counters"]["total"] == 0 and st["test_counters"]["total"] == 3
     assert any(x["bit"] == 1 for x in st["not_ready_reasons"])        # offline: not a production station
     rig.close()
 

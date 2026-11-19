@@ -4,9 +4,9 @@ Lane 08 sections 2.2.1 and 4.4, lane 10 sections 2.6 and 4.1, QA lane 13 section
 * Every accepted trigger stores exactly one InspectionResult, whatever happens (camera error, engine exception,
   evidence failure). Station-level failures are reported as NOT_EVALUATED with a pseudo tool "_station" whose
   message/action carry the reason, so the operator always sees *why*.
-* Modes: "run" (production), "setup" (engineering on real cameras; results are test results) and "simulation"
-  (development cameras / replay allowed; results are test results with source "simulation"). Only run-mode,
-  non-test, non-challenge results count as production and can pass a part.
+* Modes: "run" (production), "setup" (setup and trials on real cameras, including USB and network cameras;
+  results are test results) and "simulation" (simulated and replay cameras; results are test results with source
+  "simulation"). Only run-mode, non-test, non-challenge results count as production and can pass a part.
 * In run mode a production trigger while not ready yields NOT_EVALUATED with the not-ready reasons; it never
   grabs, never runs tools and never passes.
 * Not-ready reasons are computed live and carry the lane 10 fault code and NotReadyReasons bit, so the web
@@ -29,7 +29,7 @@ from typing import Any
 import numpy as np
 
 from ..acquisition.base import Frame, FrameStatus
-from ..model.camera import BindingState
+from ..model.camera import BindingState, CameraProfile
 from ..model.program import Program, format_signature
 from ..model.results import InspectionResult, ToolResult
 from ..model.status import ToolStatus, TotalStatus
@@ -567,11 +567,13 @@ class StationServiceImpl:
                                   f"'{role}' is bound to {b.serial}", role=role)
             return None
         if status == FrameStatus.NON_PRODUCTION:
-            if mode == "simulation":
+            # USB / network / replay cameras: fine for setup and trials (results are test results), never for
+            # production. Run mode refuses them here and in the readiness reasons.
+            if mode in ("simulation", "setup"):
                 return None
-            return reason(2003, NR_CAMERA, f"Role '{role}' delivered a non-production image (development or replay "
-                          "camera); accepted only in simulation mode",
-                          "Bind an industrial camera, or switch to Simulation mode for development", role)
+            return reason(2003, NR_CAMERA, f"Role '{role}' delivered a non-production image (USB, network or replay "
+                          "camera); accepted in Setup / trial and Simulation mode only",
+                          "Bind an industrial camera for production, or switch to Setup / trial mode", role)
         if status == FrameStatus.TIMEOUT:
             return reason(2004, NR_CAMERA, f"No image after trigger from role '{role}' (timeout)", role=role)
         if status == FrameStatus.CONFIG_MISMATCH:
@@ -580,10 +582,11 @@ class StationServiceImpl:
 
     def _acquire_and_execute(self, run: _Run, program: Program, purpose: str, mode: str) -> InspectionResult:
         roles = [c.role for c in program.cameras]
+        settings_problems = self._ensure_profiles(program, mode)
         t_grab = time.perf_counter()
         grabs = self._grab_all(roles, timeout_ms=max(500, int(program.max_cycle_ms)))
         run.timings["grab"] = _ms(t_grab)
-        problems: list[Reason] = []
+        problems: list[Reason] = list(settings_problems)
         images: dict[str, np.ndarray] = {}
         for role in roles:
             got = grabs[role]
@@ -604,6 +607,45 @@ class StationServiceImpl:
             return self._save_evidence(run, program, self._not_evaluated(run, program, problems), images)
         budget = max(1, int(program.max_cycle_ms - (time.perf_counter() - run.t0) * 1000.0))
         return self._execute(run, program, images, budget)
+
+    def _ensure_profiles(self, program: Program, mode: str) -> list[Reason]:
+        """Settings follow the program: write each camera role's stored settings (exposure, gain, ...) to its camera
+        once per change of program revision or camera, before the grab. A camera that reads back different values
+        is a 2002 fault in run mode (retried on every trigger) and a logged warning in setup / simulation."""
+        keys: dict[str, tuple[Any, ...]] = self.__dict__.setdefault("_profile_keys", {})
+        problems: list[Reason] = []
+        for cam in program.cameras:
+            if not cam.features:
+                continue
+            try:
+                b = self._fleet.binding(self._station_id, cam.role)
+            except Exception:  # noqa: BLE001 - reported by the camera readiness reasons
+                continue
+            if b is None:
+                continue
+            key = (program.number, program.revision, cam.role, b.serial)
+            if keys.get(cam.role) == key:
+                continue
+            profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
+                                    strobe=dict(cam.strobe))
+            try:
+                applied = self._fleet.apply_profile(self._station_id, cam.role, profile)
+            except Exception as exc:  # noqa: BLE001
+                problems.append(reason(2002, NR_SETTINGS, f"Camera settings for role '{cam.role}' could not be "
+                                       f"written: {exc}", "Check the camera on the Cameras page, then retry.",
+                                       cam.role))
+                continue
+            if applied.ok or mode != "run":
+                keys[cam.role] = key
+            if not applied.ok:
+                bad = "; ".join(f"{k}: asked {v[0]}, camera reports {v[1]}" for k, v in sorted(applied.mismatches.items()))
+                log.warning("camera settings for P%s r%s role %s read back differently: %s", program.number,
+                            program.revision, cam.role, bad)
+                if mode == "run":
+                    problems.append(reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{cam.role}' "
+                                           f"({bad})", "Open Cameras > Live view, check the settings, then retry.",
+                                           cam.role))
+        return problems
 
     def _execute(self, run: _Run, program: Program, images: dict[str, np.ndarray],
                  budget_ms: int | None) -> InspectionResult:

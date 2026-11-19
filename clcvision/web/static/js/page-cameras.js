@@ -2,6 +2,7 @@
 // snapshot preview, profile apply with read-back, and imaging health against the commissioning baseline.
 import { el, api, badge, fmtNum, statusClass, toast } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, stateBadge, button, act, dialog, fmtAge, loading } from "/static/js/ui.js";
+import { openLive, addNetworkCamera } from "/static/js/page-cameras-live.js";
 
 const root = document.getElementById("root");
 let ov = null;
@@ -95,9 +96,17 @@ function bindingsCard() {
       { label: "Actions", render: (b) => el("div", { class: "row wrap gap-s" },
           (b.transitions || []).map((s) => button("> " + s, (e, btn) => transition(b, s, btn), { disabled: !TECH(), why: needRole("technician") })),
           button("Replace...", () => replaceWizard(b), { disabled: !TECH(), why: needRole("technician") }),
+          button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !camOf(b.serial), why: needRole("technician") }),
           button("Snapshot", (e, btn) => snapshot(b.serial, btn), { disabled: !TECH(), why: needRole("technician") }),
           button("Apply profile", (e, btn) => applyProfile(b, btn), { disabled: !TECH() || !req.has(b.role), why: !TECH() ? needRole("technician") : "This role is not used by the active program." })) },
     ], ov.bindings, { empty: empty("No camera is bound to this station.", "Press Discover, then bind a camera to each role the program uses.") }));
+}
+
+function connection(c) {
+  const d = c.details || {};
+  if (c.identity.driver_id === "uvc") return "USB" + (d.vid ? " " + d.vid + ":" + d.pid : "") + (d.index !== undefined ? "  (index " + d.index + ")" : "");
+  if (c.identity.driver_id === "netcam") return d.url || c.identity.interface || "-";
+  return (c.identity.ip || "-") + " / " + (c.identity.mac || "-");
 }
 
 function camerasCard() {
@@ -105,17 +114,21 @@ function camerasCard() {
     const r = await act(btn, () => api("POST", "/api/cameras/discover"), (x) => x.items.length + " camera(s) found");
     if (r) { discovered = r.items; render(); }
   }, { kind: "primary", disabled: !TECH(), why: needRole("technician") });
+  const addNet = button("Add network camera", () => addNetworkCamera(() => load()), { disabled: !TECH(), why: needRole("technician") });
   const rows = cams();
-  return card(cardHead("Cameras on the network", disc), table([
-    { label: "Identity", render: (c) => el("span", { class: "badge " + (c.identity.strength === "strong" ? "s-ok" : "s-warn"), title: c.identity.strength === "strong" ? "GenICam serial (+ MAC)" : "No serial: development only, never production" }, c.identity.strength) },
-    { label: "Serial", render: (c) => el("span", { class: "mono" }, c.identity.serial) },
-    { label: "Camera", cls: "wrap", render: (c) => c.identity.vendor + " " + c.identity.model + (c.identity.firmware ? " (" + c.identity.firmware + ")" : "") },
-    { label: "IP / MAC", cls: "wrap", render: (c) => el("span", { class: "small mono" }, (c.identity.ip || "-") + " / " + (c.identity.mac || "-")) },
+  return card(cardHead("Cameras", el("div", { class: "row gap-s" }, addNet, disc)), table([
+    { label: "Identity", render: (c) => el("span", { class: "badge " + (c.identity.strength === "strong" ? "s-ok" : "s-warn"), title: c.identity.strength === "strong" ? "GenICam serial (+ MAC)" : "No serial number: setup and trials only, never production" }, c.identity.strength) },
+    { label: "Camera", cls: "wrap", render: (c) => el("div", {}, el("strong", {}, c.identity.model || "?"), el("div", { class: "small muted" }, c.identity.vendor + (c.identity.firmware ? " (" + c.identity.firmware + ")" : "")),
+        el("div", { class: "small mono muted" }, c.identity.serial)) },
+    { label: "Resolution", render: (c) => { const d = c.details || {}; return d.max_resolution ? el("div", {}, d.max_resolution, el("div", { class: "small muted" }, (d.megapixels ?? "?") + " MP")) : "-"; } },
+    { label: "Connection", cls: "wrap", render: (c) => el("span", { class: "small mono" }, connection(c)) },
     { label: "Driver", render: (c) => c.identity.driver_id },
     { label: "Status", render: (c) => camStatus(c.status) },
-    { label: "Bound", render: (c) => c.binding ? c.binding.role : el("span", { class: "muted" }, "unbound") },
-    { label: "", render: (c) => button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable" }) },
-  ], rows, { empty: empty("No cameras known yet.", "Press Discover to scan the camera network.") }));
+    { label: "Bound", render: (c) => c.binding ? el("span", {}, c.binding.role, el("div", { class: "small muted" }, c.binding.state || "")) : el("span", { class: "muted" }, "unbound") },
+    { label: "", render: (c) => el("div", { class: "row gap-s" },
+        button("Live view", () => openLive(c, { bindings: ov.bindings, onChange: load }), { kind: "primary", disabled: !TECH() || c.reachable === false, why: !TECH() ? needRole("technician") : "Camera not reachable" }),
+        button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable" })) },
+  ], rows, { empty: empty("No cameras known yet.", "Press Discover to look for USB, network and industrial cameras.") }));
 }
 
 function healthCard() {
@@ -153,6 +166,11 @@ async function load() {
     const [o, h] = await Promise.all([api("GET", "/api/cameras", undefined, { quiet: true }), api("GET", "/api/cameras/health", undefined, { quiet: true })]);
     ov = o; health = h.items || [];
     render();
+    const want = new URLSearchParams(location.search).get("live");      // deep link: /cameras?live=<serial>
+    if (want && !load.opened) {
+      const c = camOf(want);
+      if (c) { load.opened = true; openLive(c, { bindings: ov.bindings, onChange: load }); }
+    }
   } catch (err) { mount(root, errorBox(err, load)); }
 }
 mount(root, loading());

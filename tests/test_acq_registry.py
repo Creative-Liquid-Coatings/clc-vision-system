@@ -64,7 +64,7 @@ def test_default_registry_builds_all_drivers(monkeypatch, tmp_path):
     monkeypatch.setenv("GENICAM_GENTL64_PATH", str(tmp_path))
     reg = DriverRegistry(Settings(data_dir=tmp_path))
     infos = {i.driver_id: i for i in reg.infos()}
-    assert set(infos) == {"replay", "synthetic", "uvc", "pylon", "gentl"}
+    assert set(infos) == {"replay", "synthetic", "uvc", "netcam", "pylon", "gentl"}
     assert infos["synthetic"].ready and not infos["uvc"].ready and not infos["gentl"].ready
     start = time.monotonic()
     cams = reg.discover_all()

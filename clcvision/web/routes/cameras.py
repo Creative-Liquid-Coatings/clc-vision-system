@@ -1,8 +1,10 @@
 """Camera fleet: drivers, discovery, station bindings (with replacement), snapshots, profiles and health."""
 from __future__ import annotations
 
+import time
 from typing import Any
 
+import cv2
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
@@ -41,6 +43,21 @@ class StateBody(BaseModel):
 class ProfileBody(BaseModel):
     role: str
     program_number: int | None = None
+
+
+class ControlsBody(BaseModel):
+    features: dict[str, Any]
+
+
+class NetcamBody(BaseModel):
+    url: str
+    name: str = ""
+    fps: float = 5.0
+
+
+class SaveSettingsBody(BaseModel):
+    program_number: int
+    role: str = "main"
 
 
 def binding_view(b: Binding) -> dict[str, Any]:
@@ -170,6 +187,84 @@ def apply_profile(body: ProfileBody, request: Request) -> dict[str, Any]:
                        for k, v in sorted(applied.mismatches.items())],
         "settings_sha256": applied.settings_sha256, "profile_sha256": profile.settings_sha256(), "ok": applied.ok,
     }
+
+
+# ---------------------------------------------------------------------- live view and manual settings
+@router.get("/live/{serial}.jpg")
+def live_jpeg(serial: str, request: Request, w: int = 1280, q: int = 75) -> Response:
+    """Newest frame for the live view (the page polls this a few times per second; nothing is stored)."""
+    require_at_least(request, "technician")
+    frame = get_ctx(request).fleet.preview(serial)
+    img = frame.image
+    width = max(160, min(int(w), 3840))
+    if img.shape[1] > width:
+        img = cv2.resize(img, (width, int(round(img.shape[0] * width / img.shape[1]))), interpolation=cv2.INTER_AREA)
+    age_ms = max(0.0, (time.time_ns() - int(frame.timestamp_ns)) / 1e6)
+    headers = {"Cache-Control": "no-store", "X-Frame-Id": str(frame.frame_id), "X-Frame-Age-Ms": f"{age_ms:.0f}",
+               "X-Frame-Size": f"{frame.image.shape[1]}x{frame.image.shape[0]}", "X-Frame-Status": frame.status.name}
+    return Response(encode_jpeg(img, quality=max(30, min(int(q), 95))), media_type="image/jpeg", headers=headers)
+
+
+@router.get("/{serial}/controls")
+def get_controls(serial: str, request: Request) -> dict[str, Any]:
+    require_at_least(request, "technician")
+    return jsonable(get_ctx(request).fleet.controls(serial))
+
+
+@router.post("/{serial}/controls")
+def set_controls(serial: str, body: ControlsBody, request: Request) -> dict[str, Any]:
+    """Write settings to the camera now and report what it read back (recorded in the audit trail)."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    applied = ctx.fleet.set_controls(serial, dict(body.features), user["name"])
+    return {"ok": applied.ok, "requested": jsonable(applied.requested), "read_back": jsonable(applied.read_back),
+            "mismatches": [{"feature": k, "requested": jsonable(v[0]), "read_back": jsonable(v[1])}
+                           for k, v in sorted(applied.mismatches.items())],
+            "controls": jsonable(ctx.fleet.controls(serial))}
+
+
+@router.post("/{serial}/release")
+def release(serial: str, request: Request) -> dict[str, Any]:
+    require_at_least(request, "technician")
+    return {"released": bool(get_ctx(request).fleet.release(serial))}
+
+
+@router.post("/{serial}/save-to-program")
+def save_to_program(serial: str, body: SaveSettingsBody, request: Request) -> dict[str, Any]:
+    """Copy the camera's current settings into a program's camera role (a draft revision: approval rules apply)."""
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    role = clean_text(body.role, "role", max_len=40, required=True)
+    info = ctx.fleet.controls(serial)
+    from ...acquisition.dshow import features_from_controls
+    features = features_from_controls(info.get("controls") or {})
+    fmt = info.get("format") or {}
+    for key, name in (("width", "Width"), ("height", "Height"), ("pixel_format", "PixelFormat")):
+        if fmt.get(key):
+            features[name] = fmt[key]
+    program = ctx.programs.get(int(body.program_number))
+    if not any(c.role == role for c in program.cameras):
+        raise ServiceError("role_not_in_program", f"Program {program.number} has no camera role '{role}'.",
+                           "Add the role in Program Studio or pick another program.")
+    cams = [c.model_copy(update={"features": dict(features)}) if c.role == role else c for c in program.cameras]
+    saved = ctx.programs.save_draft(program.model_copy(update={"cameras": cams}), user["name"])
+    return {"program": {"number": saved.number, "revision": saved.revision, "state": saved.state},
+            "role": role, "features": jsonable(features)}
+
+
+@router.post("/network")
+def add_network_camera(body: NetcamBody, request: Request) -> dict[str, Any]:
+    """Add an HTTP snapshot / MJPEG camera (development and trials; identity = URL)."""
+    user = require_at_least(request, "technician")
+    url = clean_text(body.url, "url", max_len=400, required=True)
+    name = clean_text(body.name or "", "name", max_len=80)
+    return jsonable(get_ctx(request).fleet.add_network_camera(url, name, float(body.fps or 5.0), user["name"]))
+
+
+@router.delete("/network/{serial}")
+def remove_network_camera(serial: str, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "technician")
+    return {"removed": bool(get_ctx(request).fleet.remove_network_camera(serial, user["name"]))}
 
 
 @router.get("/health")
