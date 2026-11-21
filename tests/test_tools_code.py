@@ -169,3 +169,15 @@ def test_find_prefers_a_printed_label_to_a_blank_one():
     img = _place(_place(_clutter(seed=13), blank, 500, 400), _label("CLC-P-77", scale=1), 1300, 600)
     res = run_tool(img, tool("f", "code.find", _whole(img)))
     assert res.status == ToolStatus.OK and abs(res.pose.x - 1300) < 50 and abs(res.pose.y - 600) < 25
+
+
+def test_find_prefers_a_printed_label_to_a_busier_corner_of_the_part():
+    # Live miss on the grey arch liner (2 of 13 frames): a ribbed 21 x 24 px corner of the part (texture, score 0.62-0.70)
+    # beat the label (0.26-0.43) under a "labels count double" weighting. Any printed label now ranks first.
+    bg = np.clip(_clutter(seed=14).astype(np.int16) - 45, 0, 255).astype(np.uint8)    # darker than any label
+    corner = np.full((24, 21), 30, np.uint8)
+    corner[:, ::3] = 100                                    # ribbed and busy but not bright: texture, not a label
+    img = _place(_place(bg, corner, 560, 670), _label("26233A63034582AW000050", scale=1), 680, 750)
+    res = run_tool(img, tool("f", "code.find", _whole(img)))
+    assert res.status == ToolStatus.OK and res.values["kind"] == "label"
+    assert abs(res.pose.x - 680) < 50 and abs(res.pose.y - 750) < 25

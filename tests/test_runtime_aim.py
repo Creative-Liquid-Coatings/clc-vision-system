@@ -59,8 +59,9 @@ class PtzFleet:
     """One PTZ camera on role main. Frames are rendered from the world for the Pan/Tilt/Zoom/Focus last applied;
     after a move the next moving grabs see a camera still on its way."""
 
-    def __init__(self, scene: np.ndarray, *, moving: int = 3, station: str = "station-1") -> None:
+    def __init__(self, scene: np.ndarray, *, moving: int = 3, pan_limit: int = 170, station: str = "station-1") -> None:
         self.scene = scene
+        self.pan_limit = pan_limit
         self.state: dict[str, Any] = {"Pan": 0, "Tilt": 0, "Zoom": 0, "Focus": 9000}
         self.moving = moving
         self.left = 0
@@ -85,13 +86,17 @@ class PtzFleet:
             raise RuntimeError("camera unplugged")
         feats = dict(profile.features)
         self.applied.append(feats)
-        read, bad = dict(feats), {}
-        if "Pan" in feats and abs(int(feats["Pan"])) > 170:
-            read["Pan"] = int(np.sign(feats["Pan"]) * 170)
-            bad["Pan"] = (feats["Pan"], read["Pan"])
-        if any(k in read and read[k] != self.state.get(k) for k in ("Pan", "Tilt", "Zoom")):
+        target = dict(feats)
+        if "Pan" in feats and abs(int(feats["Pan"])) > self.pan_limit:
+            target["Pan"] = int(np.sign(feats["Pan"]) * self.pan_limit)
+        read = dict(target)
+        if any(k in target and target[k] != self.state.get(k) for k in ("Pan", "Tilt", "Zoom")):
             self.left = self.moving
-        self.state.update(read)
+            for k in ("Pan", "Tilt", "Zoom"):       # like the ValueHD: it reports where the motors are now
+                if k in read:
+                    read[k] = self.state.get(k)
+        self.state.update(target)
+        bad = {k: (v, read.get(k)) for k, v in feats.items() if read.get(k) != v}
         return AppliedSettings(feats, read, bad, f"hash-{len(self.applied)}")
 
     def view(self) -> np.ndarray:
@@ -273,6 +278,7 @@ def test_station_aims_brackets_focus_reads_and_returns_home(make_station):
     assert tools["code"].values["text"] == TEXT
     aimed = [a for a in rig.fleet.applied if a.get("Zoom") == 12000]
     assert aimed[0]["Pan"] == -4 and aimed[0]["Tilt"] == -2 and aimed[0]["Focus"] == 3550
+    assert aimed[1] == aimed[0]                                              # same command again: position check
     focus = [a["Focus"] for a in rig.fleet.applied[rig.fleet.applied.index(aimed[0]):] if set(a) == {"Focus"}]
     assert focus == aimmod.focus_steps(aim_spec())[1:]                       # one pass, always downwards
     assert rig.fleet.applied[-1] == {k: v for k, v in HOME.items() if k != "Width"}   # sent home, format untouched
@@ -310,3 +316,34 @@ def test_station_camera_failure_during_the_aim_is_not_evaluated(make_station):
     rig.fleet.fail_apply = True
     res = rig.station.trigger(user="alice")
     assert res.total == TotalStatus.NOT_EVALUATED
+
+
+def test_station_camera_that_stops_short_of_the_target_is_not_evaluated(make_station):
+    rig = make_station(world(), ptz_program(), pan_limit=2)                 # the aim needs Pan -4
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.NOT_EVALUATED
+    station = by_id(res)["_station"]
+    assert "did not reach Pan=-4 (it reports -2)" in station.message
+
+
+def test_off_target_tolerates_the_live_position_jitter():
+    assert aimmod.off_target({"Pan": -9, "Tilt": -7, "Zoom": 11950}, {"Pan": -9, "Tilt": -7, "Zoom": 12000}) == {}
+    assert aimmod.off_target({"Pan": -9, "Zoom": 0}, {"Pan": -9, "Zoom": 12000}) == {"Zoom": (12000, 0)}
+    assert aimmod.off_target({}, {"Tilt": 3}) == {"Tilt": (3, None)}
+
+
+def test_station_averages_frames_at_the_best_focus_after_coming_back_from_above(make_station):
+    rig = make_station(world(), ptz_program(average=3))
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.OK and by_id(res)["code"].values["text"] == TEXT
+    focus = [a["Focus"] for a in rig.fleet.applied if set(a) == {"Focus"}]
+    steps = aimmod.focus_steps(aim_spec())
+    assert focus[:len(steps) - 1] == steps[1:]                               # the bracket, downwards
+    assert focus[len(steps) - 1:] == [steps[0], BEST_FOCUS]                  # back above, then down onto the best
+
+
+def test_average_of_one_takes_the_sharpest_bracket_frame_as_is(make_station):
+    rig = make_station(world(), ptz_program(average=1))
+    rig.station.trigger(user="alice")
+    focus = [a["Focus"] for a in rig.fleet.applied if set(a) == {"Focus"}]
+    assert focus == aimmod.focus_steps(aim_spec())[1:]

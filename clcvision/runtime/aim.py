@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import cv2
@@ -42,6 +42,24 @@ SHARP_FRACTION = 0.5         # focus is judged on the central half of the image,
 FORMAT_KEYS = frozenset({"PixelFormat", "Width", "Height", "AcquisitionFrameRate"})   # = acquisition.uvc
 GRAB_TIMEOUT_MS = 1000
 HOME_KEYS = ("Pan", "Tilt", "Zoom")
+POSITION_TOLERANCE = {"Pan": 1.0, "Tilt": 1.0, "Zoom": 200.0}   # a PTZ webcam reports its live motor position
+
+
+def off_target(read_back: dict[str, Any], wanted: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
+    """Position keys the camera is not at (beyond POSITION_TOLERANCE): {key: (wanted, reported)}. A PTZ webcam
+    reads back where its motors are, not where they were sent, so only check this once the image is still."""
+    out: dict[str, tuple[Any, Any]] = {}
+    for key, want in wanted.items():
+        if key not in POSITION_TOLERANCE:
+            continue
+        got = read_back.get(key)
+        try:
+            ok = abs(float(got) - float(want)) <= POSITION_TOLERANCE[key]
+        except (TypeError, ValueError):
+            ok = False
+        if not ok:
+            out[key] = (want, got)
+    return out
 
 
 def aimed_roles(program: Program) -> dict[str, AimSpec]:
@@ -135,6 +153,7 @@ class AimShot:
     bracket: list[tuple[int, float]] = field(default_factory=list)
     settle_ms: float | None = None
     total_ms: float = 0.0
+    averaged: int = 1
     error: str = ""
     home_error: str = ""
 
@@ -151,7 +170,7 @@ class AimShooter:
         self._station = station_id
         self._sleep = sleep
         self._clock = clock
-        self._homing: dict[str, int] = {}        # overview role -> max_settle_ms of the shot that moved it
+        self._homing: dict[str, tuple[int, CameraRole]] = {}   # overview role -> (max_settle_ms, its CameraRole)
 
     # ------------------------------------------------------------------ public
     def homing(self) -> list[str]:
@@ -159,12 +178,19 @@ class AimShooter:
 
     def wait_home(self, role: str) -> str | None:
         """Block until a camera returning to its overview settings is still; error text if it does not settle."""
-        limit = self._homing.pop(role, None)
-        if limit is None:
+        pending = self._homing.pop(role, None)
+        if pending is None:
             return None
+        limit, home = pending
         frame, waited = self._wait_still(role, 0, limit)
         if frame is None:
             return f"the camera of role '{role}' was still moving {waited:.0f} ms after returning from an aimed shot"
+        features = home_controls(home.features)          # the camera is still now: confirm it is home
+        applied = self._fleet.apply_profile(self._station, role, CameraProfile(
+            role=role, imaging_class=home.imaging_class, features=features, strobe=home.strobe))
+        missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
+        if missed:
+            return f"the camera of role '{role}' did not return to " + _describe(missed)
         return None
 
     def shoot(self, cam: CameraRole, home: CameraRole, target_px: tuple[float, float],
@@ -183,25 +209,24 @@ class AimShooter:
         moved = False
         best: Frame | None = None
         try:
-            refused = self._apply(aim.camera_role, cam, features, ("Pan", "Tilt", "Zoom"))
+            self._apply(aim.camera_role, cam, features)
             moved = True
-            if refused:
-                shot.error = refused
-                return None, shot
             frame, waited = self._wait_still(aim.camera_role, aim.settle_ms, aim.max_settle_ms)
             shot.settle_ms = round(waited, 1)
             if frame is None:
                 shot.error = f"image still moving {waited:.0f} ms after turning to the target"
+                return None, shot
+            applied = self._apply(aim.camera_role, cam, features)     # same values: confirms where it stopped
+            missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
+            if missed:
+                shot.error = "the camera did not reach " + _describe(missed)
                 return None, shot
             best, best_s = frame, sharpness(frame.image)
             shot.focus, shot.sharpness = (steps[0] if steps else None), round(best_s, 1)
             if steps:
                 shot.bracket.append((steps[0], round(best_s, 1)))
             for value in steps[1:]:
-                refused = self._apply(aim.camera_role, cam, {"Focus": value}, ())
-                if refused:
-                    shot.error = refused
-                    return None, shot
+                self._apply(aim.camera_role, cam, {"Focus": value})
                 frame = self._fresh(aim.camera_role)
                 if frame is None:
                     continue
@@ -210,6 +235,8 @@ class AimShooter:
                 if s > best_s:
                     best, best_s = frame, s
                     shot.focus, shot.sharpness = value, round(s, 1)
+            if aim.average > 1:
+                best = self._average(aim, cam, steps, shot) or best
             return best, shot
         except Exception as exc:  # camera service errors become a NOT_EVALUATED reason
             log.exception("aimed shot for role %s failed", cam.role)
@@ -222,13 +249,35 @@ class AimShooter:
             log.info("aimed shot %s", shot.to_dict())
 
     # ------------------------------------------------------------------ internals
-    def _apply(self, role: str, cam: CameraRole, features: dict[str, Any], must_match: tuple[str, ...]) -> str:
+    def _average(self, aim: AimSpec, cam: CameraRole, steps: list[int], shot: AimShot) -> Frame | None:
+        """Mean of aim.average frames at the best focus. The bracket has gone past it, so the focus first goes
+        back above it and then comes down onto it again (the drive's backlash only repeats from one side).
+        Averaging lowers sensor noise and MJPEG blocking: at 4.4 px per module (ValueHD, zoom 12000) single
+        frames read 6 of 12 times, 4-frame means 3 of 3."""
+        role = aim.camera_role
+        if steps and shot.focus is not None and shot.focus != steps[-1]:
+            self._apply(role, cam, {"Focus": steps[0]})
+            self._fresh(role)
+            self._apply(role, cam, {"Focus": shot.focus})
+        first = self._fresh(role)
+        frames = [first] if first is not None else []
+        while len(frames) < aim.average:
+            frame = self._grab(role)
+            if frame is None:
+                break
+            frames.append(frame)
+        if not frames:
+            return None
+        stack = np.stack([f.image.astype(np.float32) for f in frames])
+        mean = np.clip(np.rint(stack.mean(axis=0)), 0, np.iinfo(frames[-1].image.dtype).max)
+        shot.averaged = len(frames)
+        return replace(frames[-1], image=mean.astype(frames[-1].image.dtype),
+                       meta={**frames[-1].meta, "averaged_frames": len(frames)})
+
+    # ------------------------------------------------------------------ camera
+    def _apply(self, role: str, cam: CameraRole, features: dict[str, Any]) -> Any:
         profile = CameraProfile(role=role, imaging_class=cam.imaging_class, features=features)
-        applied = self._fleet.apply_profile(self._station, role, profile)
-        bad = {k: v for k, v in (applied.mismatches or {}).items() if k in must_match}
-        if bad:
-            return "the camera did not accept " + ", ".join(f"{k}={v[0]} (read back {v[1]})" for k, v in bad.items())
-        return ""
+        return self._fleet.apply_profile(self._station, role, profile)
 
     def _grab(self, role: str) -> Frame | None:
         frame = self._fleet.grab(self._station, role, timeout_ms=GRAB_TIMEOUT_MS)
@@ -269,12 +318,13 @@ class AimShooter:
         try:
             profile = CameraProfile(role=role, imaging_class=home.imaging_class, features=features,
                                     strobe=home.strobe)
-            applied = self._fleet.apply_profile(self._station, role, profile)
+            self._fleet.apply_profile(self._station, role, profile)
         except Exception as exc:  # reported; the station re-applies the full profile next time
             log.exception("returning role %s home failed", role)
             return f"{type(exc).__name__}: {exc}"
-        self._homing[role] = aim.max_settle_ms
-        bad = {k: v for k, v in (applied.mismatches or {}).items() if k in HOME_KEYS}
-        if bad:
-            return "the camera did not return to " + ", ".join(f"{k}={v[0]}" for k, v in bad.items())
+        self._homing[role] = (aim.max_settle_ms, home)       # wait_home confirms the position once it is still
         return ""
+
+
+def _describe(missed: dict[str, tuple[Any, Any]]) -> str:
+    return ", ".join(f"{k}={want} (it reports {got})" for k, (want, got) in missed.items())

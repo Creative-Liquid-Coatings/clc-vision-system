@@ -267,7 +267,6 @@ class CodeRead(BaseTool):
             raise ToolFailure(ToolStatus.NG, 21, f"read {barcode.text!r}, expected /{pattern.pattern}/")
 
 
-LABEL_BONUS = 2.0              # code.find: a label with something printed on it beats bare texture of equal score
 EDGE_LEVEL = 30                # code.find: morphological gradient (grey levels) that counts as code-like texture
 
 
@@ -298,8 +297,11 @@ class CodeFind(BaseTool):
     patches (codes printed or marked on the part). Only candidates centred inside the ROI count, so fixture the ROI
     to the part.
     Each candidate gets a code-likeness score: the share of its inside (its own border excluded) that is busy
-    light-and-dark texture. A blank label scores low; one with a code or print scores high. Labels count double;
-    on a tie the larger candidate wins.
+    light-and-dark texture. A blank label scores low; one with a code or print scores high.
+    Any label above min_score ranks before any bare texture, because codes on parts sit on labels far more often
+    than they are marked straight onto the part. A weighting was tried first: on the grey arch liner it let a
+    busy 21 x 24 px part corner (score 0.62-0.70) beat the label (0.26-0.43) in 2 of 13 live frames.
+    Within a kind, the higher score wins; on a tie, the larger candidate.
     Pose: the chosen candidate's centre in image px, angle 0. This is the point an aimed shot turns to.
     Values: count (candidates in the ROI), score (code-likeness of the chosen one, 0-1), x_px / y_px (its centre),
     w_px / h_px (its size), kind (label or texture).
@@ -312,7 +314,7 @@ class CodeFind(BaseTool):
     CATEGORY = "identify"
     DESCRIPTION = "Finds where a code or its label is on the part, for an aimed close-up shot."
     PARAMS = (
-        ParamSpec("min_score", "float", 0.05, "Least code-likeness (0-1) for a candidate to count",
+        ParamSpec("min_score", "float", 0.1, "Least code-likeness (0-1) for a candidate to count",
                   minimum=0.0, maximum=1.0),
     )
     VALUES = (
@@ -332,7 +334,7 @@ class CodeFind(BaseTool):
         gray = img.gray_u8(region.box)
         x0, y0 = region.box[0], region.box[1]
         mask = region.mask
-        found: list[tuple[float, int, str, Box, float]] = []
+        found: list[tuple[int, float, int, str, Box, float]] = []
         for kind, (bx0, by0, bx1, by1), _ in code_blobs(gray):
             cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
             if mask is not None and not mask[min(cy, mask.shape[0] - 1), min(cx, mask.shape[1] - 1)]:
@@ -340,15 +342,15 @@ class CodeFind(BaseTool):
             score = code_likeness(_interior(gray, (bx0, by0, bx1, by1)))
             if score < params["min_score"]:
                 continue
-            rank = score * (LABEL_BONUS if kind == "label" else 1.0)
-            found.append((rank, (bx1 - bx0) * (by1 - by0), kind, (bx0, by0, bx1, by1), score))
-        found.sort(key=lambda f: (-f[0], -f[1]))
+            found.append((0 if kind == "label" else 1, -score, -(bx1 - bx0) * (by1 - by0), kind, (bx0, by0, bx1, by1),
+                          score))
+        found.sort(key=lambda f: f[:3])
         out.set("count", len(found))
-        for _, _, kind, (bx0, by0, bx1, by1), _ in found[1:]:
+        for _, _, _, kind, (bx0, by0, bx1, by1), _ in found[1:]:
             out.draw("polygon", _box_corners(bx0 + x0, by0 + y0, bx1 + x0, by1 + y0), kind, style="info")
         if not found:
             raise ToolFailure(ToolStatus.NG, 1, "no label or code-like spot in the ROI")
-        _, _, kind, (bx0, by0, bx1, by1), score = found[0]
+        _, _, _, kind, (bx0, by0, bx1, by1), score = found[0]
         x, y = x0 + (bx0 + bx1 - 1) / 2.0, y0 + (by0 + by1 - 1) / 2.0
         out.set("score", score)
         out.set("x_px", x)
