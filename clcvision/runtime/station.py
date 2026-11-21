@@ -300,7 +300,23 @@ class StationServiceImpl:
             self._store.kv_set(KV_TRIAL, entry)
             self._audit.log("station.trial_start", user, entry)
         self._emit_status()
+        self._prepare_cameras(prog)
         return self.status()
+
+    def _prepare_cameras(self, program: Program) -> None:
+        """Write the program's camera settings when it is armed instead of on the first trigger, so the first part
+        does not wait for the changeover. Skipped while an inspection runs; the trigger checks again and reports."""
+        if not self._trigger_lock.acquire(blocking=False):
+            return
+        try:
+            problems = self._ensure_profiles(program, self._mode)
+            if problems:
+                log.info("camera settings for P%s r%s not ready when armed: %s", program.number, program.revision,
+                         "; ".join(str(getattr(p, "message", p)) for p in problems))
+        except Exception as exc:  # noqa: BLE001 - the trigger retries and reports the camera problem
+            log.warning("could not prepare the cameras for P%s r%s: %s", program.number, program.revision, exc)
+        finally:
+            self._trigger_lock.release()
 
     def clear_trial(self, user: str, why: str = "ended") -> bool:
         entry = self._store.kv_get(KV_TRIAL)
@@ -693,7 +709,11 @@ class StationServiceImpl:
         home_problems = self._wait_home(aims)
         if home_problems:
             return self._save_evidence(run, program, self._not_evaluated(run, program, home_problems), {})
+        t_settings = time.perf_counter()
         settings_problems = self._ensure_profiles(program, mode)
+        settings_ms = _ms(t_settings)
+        if settings_ms >= 1.0:
+            run.timings["settings"] = settings_ms
         t_grab = time.perf_counter()
         grabs = self._grab_all(roles, timeout_ms=max(500, int(program.max_cycle_ms)))
         run.timings["grab"] = _ms(t_grab)
@@ -720,7 +740,9 @@ class StationServiceImpl:
             aim_problems = self._aimed_shots(run, program, aims, images, mode, purpose)
             if aim_problems:
                 return self._save_evidence(run, program, self._not_evaluated(run, program, aim_problems), images)
-        budget = max(1, int(program.max_cycle_ms - (time.perf_counter() - run.t0) * 1000.0))
+        # writing a new program's camera settings (exposure, white balance, PTZ view: about 2 s on the ValueHD) is a
+        # changeover, not inspection time: the first part after a program change failed as TIMEOUT (budget 1 ms)
+        budget = max(1, int(program.max_cycle_ms - ((time.perf_counter() - run.t0) * 1000.0 - settings_ms)))
         return self._execute(run, program, images, budget)
 
     def _wait_home(self, aims: dict[str, Any]) -> list[Reason]:

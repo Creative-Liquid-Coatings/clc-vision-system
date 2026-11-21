@@ -6,6 +6,7 @@ read without zoom) and 4 px at zoom 12000, and the close-up is sharp only within
 from __future__ import annotations
 
 import itertools
+import time
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +78,7 @@ class PtzFleet:
         self.applied: list[dict[str, Any]] = []
         self.fail_apply = False
         self.drop_focus = 0              # this many focus-only commands are ignored by the focus drive
+        self.apply_delay_s = 0.0         # every settings write takes this long (a slow changeover)
         self.rng = np.random.default_rng(1)
         self._ids = itertools.count(1)
         self.binding_ = Binding(station, "main", "PTZ0001", BindingState.VERIFIED,
@@ -96,6 +98,8 @@ class PtzFleet:
             raise RuntimeError("camera unplugged")
         feats = dict(profile.features)
         self.applied.append(feats)
+        if self.apply_delay_s:
+            time.sleep(self.apply_delay_s)
         if set(feats) == {"Focus"} and self.drop_focus > 0:      # the focus drive misses the command
             self.drop_focus -= 1
             return AppliedSettings(feats, dict(feats), {}, f"hash-{len(self.applied)}")
@@ -432,3 +436,29 @@ def test_a_softer_label_is_adopted_after_one_retry(make_station):
     assert rig.station._aim.last["code"].retried                                 # the first time: one more pass
     rig.station.trigger(user="alice")
     assert not rig.station._aim.last["code"].retried                             # then this level is normal
+
+
+
+# ------------------------------------------------------------------ a camera changeover is not inspection time
+def settings_program(max_cycle_ms: int = 400) -> Program:
+    return Program(number=32, name="Settings first", max_cycle_ms=max_cycle_ms,
+                   cameras=[CameraRole(role="main", features=dict(HOME))], tools=[tool("find", "code.find", WHOLE)],
+                   resources={"regression": {"ok": [], "ng": []}})
+
+
+def test_arming_a_trial_writes_the_camera_settings_before_the_first_part(make_station):
+    rig = make_station(world(), settings_program())
+    assert rig.fleet.applied and rig.fleet.applied[0] == dict(HOME)            # written when the trial was armed
+    before = len(rig.fleet.applied)
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    assert len(rig.fleet.applied) == before and "settings" not in res.timings_ms   # the first part waits for nothing
+
+
+def test_a_slow_camera_changeover_does_not_eat_the_inspection_budget(make_station):
+    rig = make_station(world(), settings_program(max_cycle_ms=400))
+    rig.fleet.apply_delay_s = 0.6
+    rig.station._profile_keys.clear()            # as after a camera swap: the settings are written on this trigger
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]   # was TIMEOUT
+    assert res.timings_ms["settings"] >= 600
