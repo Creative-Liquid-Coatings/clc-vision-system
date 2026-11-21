@@ -771,6 +771,7 @@ class StationServiceImpl:
                 if shot.homed:
                     homed.add(aim.camera_role)
                 run.timings[f"aim_{role}"] = float(shot.total_ms)
+                run.timings[f"aim_{role}_settle"] = float(shot.settle_ms or 0.0)
                 if shot.home_error:
                     self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
                     log.warning("role %s did not return cleanly after the aimed shot: %s", aim.camera_role,

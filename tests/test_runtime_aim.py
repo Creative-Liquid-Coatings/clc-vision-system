@@ -76,6 +76,7 @@ class PtzFleet:
         self.left = 0
         self.applied: list[dict[str, Any]] = []
         self.fail_apply = False
+        self.drop_focus = 0              # this many focus-only commands are ignored by the focus drive
         self.rng = np.random.default_rng(1)
         self._ids = itertools.count(1)
         self.binding_ = Binding(station, "main", "PTZ0001", BindingState.VERIFIED,
@@ -95,6 +96,9 @@ class PtzFleet:
             raise RuntimeError("camera unplugged")
         feats = dict(profile.features)
         self.applied.append(feats)
+        if set(feats) == {"Focus"} and self.drop_focus > 0:      # the focus drive misses the command
+            self.drop_focus -= 1
+            return AppliedSettings(feats, dict(feats), {}, f"hash-{len(self.applied)}")
         target = dict(feats)
         if "Pan" in feats and abs(int(feats["Pan"])) > self.pan_limit:
             target["Pan"] = int(np.sign(feats["Pan"]) * self.pan_limit)
@@ -402,3 +406,29 @@ def test_a_tour_cut_short_still_sends_the_camera_home(make_station):
     res = rig.station.trigger(user="alice")
     assert res.total == TotalStatus.NOT_EVALUATED
     assert rig.fleet.applied[-1].get("Zoom") == 0 and rig.station._aim.homing() == ["main"]
+
+
+
+# ------------------------------------------------------------------ a focus drive that misses: focus once more
+def test_a_blurred_bracket_is_focused_again_and_the_code_still_reads(make_station):
+    rig = make_station(world(), ptz_program())
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK            # sets this target's sharpness
+    steps = aimmod.focus_steps(aim_spec())
+    rig.fleet.drop_focus = len(steps)              # the whole first bracket stays at the first step: blurred
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    shot = rig.station._aim.last["code"]
+    assert shot.retried and abs(shot.focus - BEST_FOCUS) <= 50
+    assert len(shot.bracket) == 2 * len(steps)
+    assert res.timings_ms["aim_code_settle"] >= 0
+
+
+def test_a_softer_label_is_adopted_after_one_retry(make_station):
+    rig = make_station(world(), ptz_program())
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    assert not rig.station._aim.last["code"].retried
+    rig.fleet.scene = cv2.GaussianBlur(rig.fleet.scene, (0, 0), 2.5)            # softer print from now on
+    rig.station.trigger(user="alice")
+    assert rig.station._aim.last["code"].retried                                 # the first time: one more pass
+    rig.station.trigger(user="alice")
+    assert not rig.station._aim.last["code"].retried                             # then this level is normal

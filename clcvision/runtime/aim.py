@@ -43,6 +43,10 @@ FORMAT_KEYS = frozenset({"PixelFormat", "Width", "Height", "AcquisitionFrameRate
 GRAB_TIMEOUT_MS = 1000
 HOME_KEYS = ("Pan", "Tilt", "Zoom")
 FOCUS_SETTLE_S = 0.25        # after the last focus write of a return home (it comes down from above)
+FOCUS_STABLE = 0.08          # two frames whose sharpness agrees this closely: the focus drive has stopped
+FOCUS_SETTLE_GRABS = 8       # at most this many extra frames waiting for it
+FOCUS_RETRY_RATIO = 0.5      # a bracket this much blurrier than this target's recent shots is focused again
+FOCUS_REF_DECAY = 0.97       # the reference sharpness comes down slowly when labels get softer
 POSITION_TOLERANCE = {"Pan": 1.0, "Tilt": 1.0, "Zoom": 200.0}   # a PTZ webcam reports its live motor position
 
 
@@ -156,6 +160,7 @@ class AimShot:
     total_ms: float = 0.0
     averaged: int = 1
     homed: bool = False          # the camera was sent home after this shot (last of a tour, or a failure)
+    retried: bool = False        # the whole focus bracket was blurred and was run again
     error: str = ""
     home_error: str = ""
 
@@ -173,6 +178,8 @@ class AimShooter:
         self._sleep = sleep
         self._clock = clock
         self._homing: dict[str, tuple[int, CameraRole, int]] = {}  # role -> (max_settle_ms, CameraRole, overshoot)
+        self._sharp_ref: dict[tuple[str, str, int], float] = {}     # (role, target tool, zoom) -> recent best sharpness
+        self.last: dict[str, AimShot] = {}                          # role -> its last shot (diagnostics)
 
     # ------------------------------------------------------------------ public
     def homing(self) -> list[str]:
@@ -241,26 +248,23 @@ class AimShooter:
             if missed:
                 shot.error = "the camera did not reach " + _describe(missed)
                 return None, shot
-            if steps and aim.focus_overshoot:
-                self._apply(aim.camera_role, cam, {"Focus": steps[0]})      # come down onto the first step
-                frame = self._fresh(aim.camera_role)
-                if frame is None:
-                    shot.error = "no image after setting the focus"
-                    return None, shot
-            best, best_s = frame, sharpness(frame.image)
-            shot.focus, shot.sharpness = (steps[0] if steps else None), round(best_s, 1)
+            # with an overshoot the sweep comes down onto the first step itself; without one, the image taken on
+            # arrival is already at the first step
+            best, best_s = self._sweep(aim, cam, steps, shot, None if steps and aim.focus_overshoot else frame)
+            if best is None:
+                shot.error = "no image after setting the focus"
+                return None, shot
             if steps:
-                shot.bracket.append((steps[0], round(best_s, 1)))
-            for value in steps[1:]:
-                self._apply(aim.camera_role, cam, {"Focus": value})
-                frame = self._fresh(aim.camera_role)
-                if frame is None:
-                    continue
-                s = sharpness(frame.image)
-                shot.bracket.append((value, round(s, 1)))
-                if s > best_s:
-                    best, best_s = frame, s
-                    shot.focus, shot.sharpness = value, round(s, 1)
+                key = (cam.role, aim.target_tool, aim.zoom)
+                ref = self._sharp_ref.get(key)
+                if ref and best_s < FOCUS_RETRY_RATIO * ref:
+                    # the whole bracket was blurred: the focus drive missed or had not finished a move
+                    shot.retried = True
+                    self._apply(aim.camera_role, cam, {"Focus": steps[0] + aim.focus_overshoot})
+                    best, best_s = self._sweep(aim, cam, steps, shot, None, best, best_s)
+                    if best_s < FOCUS_RETRY_RATIO * ref:
+                        ref = best_s                  # no sharper image there: this target is softer, adopt it
+                self._sharp_ref[key] = max(best_s, (ref or 0.0) * FOCUS_REF_DECAY)
             if aim.average > 1:
                 best = self._average(aim, cam, steps, shot) or best
             return best, shot
@@ -273,6 +277,7 @@ class AimShooter:
                 shot.home_error = self._start_homing(aim.camera_role, home, aim)
                 shot.homed = True
             shot.total_ms = round((self._clock() - t0) * 1000.0, 1)
+            self.last[cam.role] = shot
             log.info("aimed shot %s", shot.to_dict())
 
     # ------------------------------------------------------------------ internals
@@ -311,6 +316,47 @@ class AimShooter:
         if frame.image is None or int(frame.status) not in (int(FrameStatus.OK), int(FrameStatus.NON_PRODUCTION)):
             return None
         return frame
+
+    def _sweep(self, aim: AimSpec, cam: CameraRole, steps: list[int], shot: AimShot, first: Frame | None,
+               best: Frame | None = None, best_s: float = -1.0) -> tuple[Frame | None, float]:
+        """Step the focus down through steps and keep the sharpest frame (best/best_s carry over from an earlier
+        pass). first: an image already taken at steps[0], or the only image when there are no steps."""
+        role = aim.camera_role
+        for i, value in enumerate(steps or [None]):
+            if i == 0 and first is not None:
+                frame, s = first, sharpness(first.image)
+            else:
+                if value is not None:
+                    self._apply(role, cam, {"Focus": value})
+                frame, s = self._focused(role)
+                if frame is None:
+                    continue
+            if value is not None:
+                shot.bracket.append((value, round(s, 1)))
+            if s > best_s:
+                best, best_s = frame, s
+                shot.focus, shot.sharpness = value, round(s, 1)
+        return best, best_s
+
+    def _focused(self, role: str) -> tuple[Frame | None, float]:
+        """A frame taken once the focus drive has stopped: frames are grabbed until two in a row agree in sharpness
+        within FOCUS_STABLE. One or two frames after a focus write can still be mid-move; on CLC03-IT017 a whole
+        bracket came back blurred that way (1 close-up in 10)."""
+        self._grab(role)                         # exposed before or during the write
+        frame = self._grab(role)
+        if frame is None:
+            return None, 0.0
+        s = sharpness(frame.image)
+        for _ in range(FOCUS_SETTLE_GRABS):
+            nxt = self._grab(role)
+            if nxt is None:
+                break
+            s_next = sharpness(nxt.image)
+            stable = abs(s_next - s) <= FOCUS_STABLE * max(s, s_next, 1e-6)
+            frame, s = nxt, s_next
+            if stable:
+                break
+        return frame, s
 
     def _fresh(self, role: str) -> Frame | None:
         """A frame exposed after the last setting change (the focus drive needs a frame or two to get there)."""
