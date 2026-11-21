@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import Settings
+from .runtime.power import disable_power_throttling
 
 
 def _settings(args: argparse.Namespace) -> Settings:
@@ -33,6 +34,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .web.app import create_app, serve
 
     settings = _settings(args)
+    if disable_power_throttling():          # Windows EcoQoS made the station 3-5x slower (runtime/power.py)
+        logging.getLogger("clcvision").info("Windows power throttling disabled for the station process")
     rt = build_runtime(settings)
     try:
         from .acquisition.registry import dev_cameras_enabled
