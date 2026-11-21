@@ -165,15 +165,16 @@ class PatternModel:
     def top_level(self) -> int:
         return len(self.levels) - 1
 
-    def find(self, image: np.ndarray, max_matches: int = 1) -> list[Match]:
-        """Best matches (sorted by score) of the template anywhere in 'image' (2-D grey)."""
+    def find(self, image: np.ndarray, max_matches: int = 1, max_candidates: int = MAX_CANDIDATES) -> list[Match]:
+        """Best matches (sorted by score) of the template anywhere in 'image' (2-D grey). max_candidates bounds
+        the copies tracked through the pyramid: raise it to count many copies (presence.pattern_count)."""
         img = np.ascontiguousarray(image, np.float32)
         pyramid = [img]
         for _ in range(self.top_level):
             pyramid.append(cv2.pyrDown(pyramid[-1]))
-        cands = self._top_candidates(pyramid[-1])
+        cands = self._top_candidates(pyramid[-1], max_candidates)
         for level in range(self.top_level - 1, 0, -1):
-            cands = self._track(pyramid[level], level, cands)
+            cands = self._track(pyramid[level], level, cands, max_candidates)
         cands = cands[:FINAL_CANDIDATES] if max_matches == 1 else cands
         matches = [m for m in (self._final(pyramid[0], c) for c in cands) if m is not None]
         matches.sort(key=lambda m: -m.score)
@@ -192,7 +193,7 @@ class PatternModel:
             return [0.0]
         return sorted({self._clamp(angle - step), self._clamp(angle), self._clamp(angle + step)})
 
-    def _top_candidates(self, top: np.ndarray) -> list[tuple[float, float, float, float]]:
+    def _top_candidates(self, top: np.ndarray, limit: int = MAX_CANDIDATES) -> list[tuple[float, float, float, float]]:
         factor = 2 ** self.top_level
         cands: list[tuple[float, float, float, float]] = []
         for angle, rot in zip(self.top_angles, self.top_rotated):
@@ -204,13 +205,14 @@ class PatternModel:
             ys, xs = np.nonzero(peaks)
             if len(xs) == 0:
                 continue
-            order = np.argsort(-res[ys, xs])[:TOP_PEAKS_PER_ANGLE]
+            order = np.argsort(-res[ys, xs])[:max(TOP_PEAKS_PER_ANGLE, limit)]
             for i in order:
                 origin = (np.array([xs[i], ys[i]], np.float64) + rot.offset) * factor
                 cands.append((float(origin[0]), float(origin[1]), angle, float(res[ys[i], xs[i]])))
-        return self._nms(cands)
+        return self._nms(cands, limit)
 
-    def _nms(self, cands: list[tuple[float, float, float, float]]) -> list[tuple[float, float, float, float]]:
+    def _nms(self, cands: list[tuple[float, float, float, float]],
+             limit: int = MAX_CANDIDATES) -> list[tuple[float, float, float, float]]:
         cands = sorted(cands, key=lambda c: -c[3])
         if cands:
             cands = [c for c in cands if c[3] >= cands[0][3] - CANDIDATE_DROP]
@@ -219,11 +221,11 @@ class PatternModel:
         for c in cands:
             if all(math.hypot(c[0] - k[0], c[1] - k[1]) > min_dist for k in kept):
                 kept.append(c)
-                if len(kept) == MAX_CANDIDATES:
+                if len(kept) == limit:
                     break
         return kept
 
-    def _track(self, image: np.ndarray, level: int, cands):
+    def _track(self, image: np.ndarray, level: int, cands, limit: int = MAX_CANDIDATES):
         lev, factor = self.levels[level], 2 ** level
         out = []
         for x, y, angle, _score in cands:
@@ -234,7 +236,7 @@ class PatternModel:
                     best = (float(hit[0][0] * factor), float(hit[0][1] * factor), a, hit[1])
             if best is not None:
                 out.append(best)
-        return self._nms(out)
+        return self._nms(out, limit)
 
     def _final(self, image: np.ndarray, cand) -> Match | None:
         lev = self.levels[0]

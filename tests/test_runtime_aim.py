@@ -38,7 +38,10 @@ TEXT = "PTZ-OK-0042"
 LABEL_AT = (130.0, 190.0)        # label centre in the home overview (px)
 
 
-def world(label: bool = True, seed: int = 4) -> np.ndarray:
+SECOND_AT = (380.0, 80.0)         # a print-only label (no code), upper right
+
+
+def world(label: bool = True, seed: int = 4, second_label: bool = False) -> np.ndarray:
     rng = np.random.default_rng(seed)
     h, w = OV_H * WORLD, OV_W * WORLD
     ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
@@ -52,6 +55,12 @@ def world(label: bool = True, seed: int = 4) -> np.ndarray:
         y0 = int(LABEL_AT[1] * WORLD - lab.shape[0] / 2)
         x0 = int(LABEL_AT[0] * WORLD - lab.shape[1] / 2)
         img[y0:y0 + lab.shape[0], x0:x0 + lab.shape[1]] = lab
+    if second_label:
+        lab = np.full((90, 200), 225, np.uint8)
+        for k in range(4):
+            lab[18 + 16 * k:26 + 16 * k, 20:180:3] = 40                     # lines of print
+        y0, x0 = int(SECOND_AT[1] * WORLD - 45), int(SECOND_AT[0] * WORLD - 100)
+        img[y0:y0 + 90, x0:x0 + 200] = lab
     return img
 
 
@@ -347,3 +356,49 @@ def test_average_of_one_takes_the_sharpest_bracket_frame_as_is(make_station):
     rig.station.trigger(user="alice")
     focus = [a["Focus"] for a in rig.fleet.applied if set(a) == {"Focus"}]
     assert focus == aimmod.focus_steps(aim_spec())[1:]
+
+
+
+# ------------------------------------------------------------------ label tour: one aimed role per label found
+def tour_program(**aim: Any) -> Program:
+    def find(k: int):
+        return tool(f"find_{k}", "code.find", WHOLE, params={"kinds": "labels", "order": "position", "rank": k})
+
+    def reader(k: int):
+        return tool(f"code_{k}", "code.read", WHOLE, camera_role=f"label_{k}",
+                    params={"search": "anywhere", "formats": ["DataMatrix"], "presence": "if_present"})
+    cams = [CameraRole(role="main", features=dict(HOME))]
+    cams += [CameraRole(role=f"label_{k}", aim=aim_spec(target_tool=f"find_{k}", focus_overshoot=300, **aim))
+             for k in (1, 2)]
+    tools = [find(1), find(2), reader(1), reader(2),
+             tool("codes", "code.summary", WHOLE, params={"expected_regex": r"PTZ-OK-\d{4}"})]
+    return Program(number=33, name="Label tour", max_cycle_ms=60000, cameras=cams, tools=tools,
+                   resources={"regression": {"ok": [], "ng": []}})
+
+
+def test_station_tours_every_label_reads_all_codes_and_goes_home_once(make_station):
+    rig = make_station(world(second_label=True), tour_program())
+    res = rig.station.trigger(user="alice")
+    tools = by_id(res)
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    assert tools["codes"].values["count"] == 1 and tools["codes"].values["texts"] == TEXT
+    assert tools["code_1"].values["count"] == 0                             # the print-only label: nothing to read
+    applied = rig.fleet.applied
+    zoomed = [i for i, a in enumerate(applied) if a.get("Zoom") == 12000]
+    assert len({(applied[i]["Pan"], applied[i]["Tilt"]) for i in zoomed}) == 2     # two labels visited
+    assert applied[zoomed[0]]["Focus"] == 3550 + 300 and applied[zoomed[0] + 2] == {"Focus": 3550}  # from above
+    homes = [i for i, a in enumerate(applied) if a.get("Zoom") == 0 and "Width" not in a]
+    assert len(homes) == 1 and homes[0] > zoomed[-1]                        # home once, after the last label
+    assert applied[homes[0]]["Focus"] == HOME["Focus"] + 300                # lands above; wait_home comes down
+    again = rig.station.trigger(user="alice")
+    assert again.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.reason, t.message) for t in again.tools
+                                           if t.status != ToolStatus.OK]
+    assert {"Focus": HOME["Focus"]}.items() <= rig.fleet.applied[homes[0] + 1].items() or any(
+        a.get("Focus") == HOME["Focus"] and a.get("Zoom") == 0 for a in rig.fleet.applied[homes[0] + 1:])
+
+
+def test_a_tour_cut_short_still_sends_the_camera_home(make_station):
+    rig = make_station(world(second_label=True), tour_program(), pan_limit=3)   # the upper label needs Pan 5
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.NOT_EVALUATED
+    assert rig.fleet.applied[-1].get("Zoom") == 0 and rig.station._aim.homing() == ["main"]

@@ -16,8 +16,8 @@ from ..model.geometry import Pose2D
 from ..model.program import Limits, ROISpec
 from ..model.status import ToolStatus
 from .base import ToolContext
-from .common import (R_NOT_TAUGHT, BaseTool, FrameImage, ParamSpec, ResultBuilder, ToolFailure, ValueSpec,
-                     binarize, local_frame, region_from_polygon, register_tool, roi_polygon)
+from .common import (R_NOT_TAUGHT, BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure,
+                     ValueSpec, binarize, local_frame, region_from_polygon, register_tool, roi_polygon)
 from .matching import PatternModel
 from .resources import LruCache, digest, png_b64_decode
 
@@ -250,3 +250,74 @@ class BlobLocate(BaseTool):
         length = 0.5 * math.sqrt(mom["m00"])
         t = math.radians(angle + params["ref_angle_deg"])
         out.draw("line", [[cx, cy], [cx + length * math.cos(t), cy + length * math.sin(t)]])
+
+
+@register_tool
+class PatternCount(BaseTool):
+    """presence.pattern_count - how many copies of a taught pattern (a clip, a fastener) are in the ROI, wherever
+    they sit (added 2026-11-21).
+
+    The pattern is the template taught by the locate.pattern tool named in param model. That tool may be
+    disabled: it then only holds the template. Every match scoring at least min_score whose reference point lies
+    inside the ROI counts, at any position and within +/- angle_range_deg of the template's rotation. So clips
+    are found wherever they are on the part instead of in fixed spots; fixture the ROI to the part locator so it
+    follows the part.
+    Values: count, lowest_score (of the counted matches), positions ("x,y; ..." image px, top to bottom).
+    Teach: exact count from the OK images (numeric rule).
+    Reasons: 1 count out of limits -> clip or feature missing or extra (check the part); 94 model not taught;
+    93 model param empty.
+    Measured on CLC03-IT017 (ValueHD, black arch panel, zoom 4000): 2 metal clips in a 1100 x 850 px ROI.
+    """
+
+    TYPE = "presence.pattern_count"
+    LABEL = "Pattern count"
+    CATEGORY = "presence"
+    DESCRIPTION = "Counts copies of a taught pattern (clips, fasteners) anywhere in the ROI."
+    PARAMS = (
+        ParamSpec("model", "str", "", "Tool id of the locate.pattern tool whose taught template is counted"),
+        ParamSpec("min_score", "float", 0.6, "Least correlation (0-1) for a match to count", minimum=0.0,
+                  maximum=1.0),
+        ParamSpec("angle_range_deg", "float", 15.0, "Rotation range (+/-) around the template's rotation", "deg",
+                  minimum=0.0, maximum=180.0),
+        ParamSpec("max_count", "int", 12, "Most copies looked for", minimum=1, maximum=50),
+        ParamSpec("pyramid_levels", "int", None, "Pyramid reductions (empty = automatic; more = faster, coarser)",
+                  minimum=0, maximum=5, nullable=True),
+    )
+    VALUES = (
+        ValueSpec("count", "", "Copies of the pattern in the ROI", teach="both", floor=0.5, rel=0.0,
+                  action="Clip or feature missing or extra: check the part."),
+        ValueSpec("lowest_score", "", "Correlation of the weakest counted copy",
+                  action="A clip is damaged, tilted or partly hidden: check the part."),
+        ValueSpec("positions", "", "Image positions of the copies (x,y; ...)", numeric=False),
+    )
+    DEFAULT_LIMITS = {"count": Limits(lo=1)}
+
+    def evaluate(self, ctx: ToolContext, img: FrameImage, params: dict[str, Any], out: ResultBuilder) -> None:
+        model_id = params["model"]
+        if not model_id:
+            raise ParamError("param model must name the locate.pattern tool that holds the template")
+        res = template_resource(ctx.resources, model_id)
+        model = pattern_model(res, ctx.px_per_mm, params["angle_range_deg"], params["pyramid_levels"])
+        region = self.region(ctx, img, out)
+        x0, y0 = region.box[0], region.box[1]
+        matches = model.find(img.gray(region.box), max_matches=params["max_count"],
+                             max_candidates=params["max_count"])
+        mask = region.mask
+        kept = []
+        for match in matches:
+            if match.score < params["min_score"]:
+                continue
+            ix, iy = round(match.x), round(match.y)
+            if mask is not None and not (0 <= iy < mask.shape[0] and 0 <= ix < mask.shape[1] and mask[iy, ix]):
+                continue
+            kept.append(match)
+        kept.sort(key=lambda k: (k.y, k.x))
+        out.set("count", len(kept))
+        out.set("lowest_score", min((k.score for k in kept), default=0.0))
+        out.set("positions", "; ".join(f"{k.x + x0:.0f},{k.y + y0:.0f}" for k in kept))
+        w, h = model.size
+        ref = np.asarray(model.levels[0].ref)
+        corners = np.array([[-0.5, -0.5], [w - 0.5, -0.5], [w - 0.5, h - 0.5], [-0.5, h - 0.5]])
+        for i, k in enumerate(kept, 1):
+            outline = (corners - ref) @ _rotation(k.angle_deg).T + np.array([k.x + x0, k.y + y0])
+            out.draw("polygon", outline, f"{i} {k.score:.2f}")

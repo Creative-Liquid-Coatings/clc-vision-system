@@ -42,6 +42,7 @@ SHARP_FRACTION = 0.5         # focus is judged on the central half of the image,
 FORMAT_KEYS = frozenset({"PixelFormat", "Width", "Height", "AcquisitionFrameRate"})   # = acquisition.uvc
 GRAB_TIMEOUT_MS = 1000
 HOME_KEYS = ("Pan", "Tilt", "Zoom")
+FOCUS_SETTLE_S = 0.25        # after the last focus write of a return home (it comes down from above)
 POSITION_TOLERANCE = {"Pan": 1.0, "Tilt": 1.0, "Zoom": 200.0}   # a PTZ webcam reports its live motor position
 
 
@@ -154,6 +155,7 @@ class AimShot:
     settle_ms: float | None = None
     total_ms: float = 0.0
     averaged: int = 1
+    homed: bool = False          # the camera was sent home after this shot (last of a tour, or a failure)
     error: str = ""
     home_error: str = ""
 
@@ -170,7 +172,7 @@ class AimShooter:
         self._station = station_id
         self._sleep = sleep
         self._clock = clock
-        self._homing: dict[str, tuple[int, CameraRole]] = {}   # overview role -> (max_settle_ms, its CameraRole)
+        self._homing: dict[str, tuple[int, CameraRole, int]] = {}  # role -> (max_settle_ms, CameraRole, overshoot)
 
     # ------------------------------------------------------------------ public
     def homing(self) -> list[str]:
@@ -181,7 +183,7 @@ class AimShooter:
         pending = self._homing.pop(role, None)
         if pending is None:
             return None
-        limit, home = pending
+        limit, home, overshoot = pending
         frame, waited = self._wait_still(role, 0, limit)
         if frame is None:
             return f"the camera of role '{role}' was still moving {waited:.0f} ms after returning from an aimed shot"
@@ -191,10 +193,28 @@ class AimShooter:
         missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
         if missed:
             return f"the camera of role '{role}' did not return to " + _describe(missed)
+        if overshoot and "Focus" in features:
+            self._sleep(FOCUS_SETTLE_S)                  # the focus came home from above: let it get there
         return None
 
+    def settle(self, role: str, max_ms: float = 8000.0) -> bool:
+        """Wait until a camera that was just sent to new Pan/Tilt/Zoom/Focus values shows a still image (a program's
+        own view on activation). False if it is still moving after max_ms."""
+        try:
+            frame, _ = self._wait_still(role, 300, max_ms)
+        except Exception:  # a camera that cannot be grabbed here is reported by the grab itself
+            log.exception("waiting for role %s to settle failed", role)
+            return True
+        return frame is not None
+
+    def return_home(self, role: str, home: CameraRole, aim: AimSpec) -> str:
+        """Send a camera back to its overview settings (a tour cut short); the next wait_home confirms it."""
+        return self._start_homing(role, home, aim)
+
     def shoot(self, cam: CameraRole, home: CameraRole, target_px: tuple[float, float],
-              shape: tuple[int, ...]) -> tuple[Frame | None, AimShot]:
+              shape: tuple[int, ...], *, go_home: bool = True) -> tuple[Frame | None, AimShot]:
+        """One aimed shot. go_home=False keeps the camera zoomed in for the next target of a tour (it still
+        goes home after a failure)."""
         aim = cam.aim
         if aim is None:
             raise ValueError(f"camera role '{cam.role}' has no aim")
@@ -204,7 +224,7 @@ class AimShooter:
         steps = focus_steps(aim)
         features: dict[str, Any] = {"Pan": pan, "Tilt": tilt, "Zoom": aim.zoom}
         if steps:
-            features.update({"FocusAuto": "Off", "Focus": steps[0]})
+            features.update({"FocusAuto": "Off", "Focus": steps[0] + aim.focus_overshoot})
         features.update(aim.features)
         moved = False
         best: Frame | None = None
@@ -221,6 +241,12 @@ class AimShooter:
             if missed:
                 shot.error = "the camera did not reach " + _describe(missed)
                 return None, shot
+            if steps and aim.focus_overshoot:
+                self._apply(aim.camera_role, cam, {"Focus": steps[0]})      # come down onto the first step
+                frame = self._fresh(aim.camera_role)
+                if frame is None:
+                    shot.error = "no image after setting the focus"
+                    return None, shot
             best, best_s = frame, sharpness(frame.image)
             shot.focus, shot.sharpness = (steps[0] if steps else None), round(best_s, 1)
             if steps:
@@ -243,8 +269,9 @@ class AimShooter:
             shot.error = f"{type(exc).__name__}: {exc}"
             return None, shot
         finally:
-            if moved:
+            if moved and (go_home or shot.error):
                 shot.home_error = self._start_homing(aim.camera_role, home, aim)
+                shot.homed = True
             shot.total_ms = round((self._clock() - t0) * 1000.0, 1)
             log.info("aimed shot %s", shot.to_dict())
 
@@ -256,7 +283,7 @@ class AimShooter:
         frames read 6 of 12 times, 4-frame means 3 of 3."""
         role = aim.camera_role
         if steps and shot.focus is not None and shot.focus != steps[-1]:
-            self._apply(role, cam, {"Focus": steps[0]})
+            self._apply(role, cam, {"Focus": max(steps[0], shot.focus + aim.focus_overshoot)})
             self._fresh(role)
             self._apply(role, cam, {"Focus": shot.focus})
         first = self._fresh(role)
@@ -315,6 +342,8 @@ class AimShooter:
         features = home_controls(home.features)
         if not features:
             return f"role '{role}' stores no overview settings to return to"
+        if aim.focus_overshoot and "Focus" in features:     # land above; wait_home brings it down onto its value
+            features = {**features, "Focus": features["Focus"] + aim.focus_overshoot}
         try:
             profile = CameraProfile(role=role, imaging_class=home.imaging_class, features=features,
                                     strobe=home.strobe)
@@ -322,7 +351,7 @@ class AimShooter:
         except Exception as exc:  # reported; the station re-applies the full profile next time
             log.exception("returning role %s home failed", role)
             return f"{type(exc).__name__}: {exc}"
-        self._homing[role] = (aim.max_settle_ms, home)       # wait_home confirms the position once it is still
+        self._homing[role] = (aim.max_settle_ms, home, aim.focus_overshoot)   # wait_home confirms the position
         return ""
 
 

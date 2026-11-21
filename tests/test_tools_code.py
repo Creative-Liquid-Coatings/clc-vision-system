@@ -181,3 +181,86 @@ def test_find_prefers_a_printed_label_to_a_busier_corner_of_the_part():
     res = run_tool(img, tool("f", "code.find", _whole(img)))
     assert res.status == ToolStatus.OK and res.values["kind"] == "label"
     assert abs(res.pose.x - 680) < 50 and abs(res.pose.y - 750) < 25
+
+
+# ---------------------------------------------------------------- label tour targets, optional codes, the summary
+def _dark_clutter(seed):
+    return np.clip(_clutter(seed=seed).astype(np.int16) - 45, 0, 255).astype(np.uint8)
+
+
+def test_find_ranks_labels_top_to_bottom_for_a_label_tour():
+    img = _place(_place(_dark_clutter(21), _label("CLC-TOP-1", scale=1), 1300, 300), _label("CLC-LOW-2", scale=1),
+                 500, 800)
+    picks = [run_tool(img, tool("f", "code.find", _whole(img), params={"kinds": "labels", "order": "position",
+                                                                        "rank": k})) for k in (1, 2, 3)]
+    assert picks[0].status == ToolStatus.OK and abs(picks[0].pose.y - 300) < 30
+    assert picks[1].status == ToolStatus.OK and abs(picks[1].pose.y - 800) < 30
+    assert picks[2].status == ToolStatus.NG and picks[2].reason == 2
+
+
+
+def test_find_min_area_keeps_metal_clips_out_of_the_labels():
+    clip = np.full((30, 46), 210, np.uint8)
+    cv2.fillPoly(clip, [np.array([[16, 7], [30, 15], [16, 23]], np.int32)], 30)     # a U-nut: bright, with a hole
+    img = _place(_place(_dark_clutter(22), _label("CLC-ONLY-1", scale=1), 600, 500), clip, 1500, 400)
+    params = {"kinds": "labels", "order": "position"}
+    loose = run_tool(img, tool("f", "code.find", _whole(img), params=params))
+    strict = run_tool(img, tool("f", "code.find", _whole(img), params={**params, "min_area_mm2": 2500 / S ** 2}))
+    assert loose.values["count"] == 2 and abs(loose.pose.y - 400) < 30           # the clip ranks first by position
+    assert strict.values["count"] == 1 and abs(strict.pose.y - 500) < 30
+
+
+def _code_on_label(text, scale=8):
+    code = code_image(text, "DataMatrix", scale)
+    img = np.full((code.shape[0] + 120, code.shape[1] + 120), 228, np.uint8)
+    img[60:60 + code.shape[0], 60:60 + code.shape[1]] = code
+    return img
+
+
+IF_PRESENT = {"search": "anywhere", "formats": ["DataMatrix", "QRCode"], "presence": "if_present"}
+
+
+def test_if_present_passes_a_label_with_no_code_and_reads_one_that_has_one():
+    blank = np.full((400, 600), 90, np.uint8)
+    blank[150:230, 180:420] = 226
+    blank[170:176, 200:400] = 40                                    # print, but no code
+    none = run_tool(blank, tool("c", "code.read", _whole(blank), params=IF_PRESENT))
+    assert none.status == ToolStatus.OK and none.values["count"] == 0
+    img = _code_on_label("CLC-IFP-0001")
+    read = run_tool(img, tool("c", "code.read", _whole(img), params=IF_PRESENT))
+    assert read.status == ToolStatus.OK and read.values["text"] == "CLC-IFP-0001"
+    assert read.values["texts"] == "CLC-IFP-0001"
+
+
+def test_if_present_leaves_a_damaged_code_to_the_summary():
+    img = _code_on_label("CLC-IFP-0002")
+    ys, xs = np.nonzero(img < 128)
+    cx, cy, half = (xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2, (xs.max() - xs.min()) / 2
+    side = int(1.2 * half) // 8 * 8
+    bad = img.copy()
+    y0, x0 = int(cy - side / 2), int(cx - side / 2)
+    bad[y0:y0 + side, x0:x0 + side] = 228                             # the centre of the code wiped out
+    res = run_tool(bad, tool("c", "code.read", _whole(bad), params=IF_PRESENT))
+    assert res.status == ToolStatus.OK and res.values["count"] == 0      # the summary's count then fails the part
+
+
+def test_summary_lists_every_code_read_on_the_part_once():
+    from clcvision import engine
+    from clcvision.model.program import CameraRole, Program
+    a, b = _code_on_label("CLC-SUM-0001"), np.full((300, 300), 90, np.uint8)
+
+    def prog(regex=None):
+        tools = [tool("read_a", "code.read", _whole(a), params=IF_PRESENT),
+                 tool("read_a2", "code.read", _whole(a), params=IF_PRESENT),
+                 tool("read_b", "code.read", _whole(b), camera_role="second", params=IF_PRESENT),
+                 tool("codes", "code.summary", _whole(a), params={"expected_regex": regex})]
+        return Program(number=8, name="sum", tools=tools,
+                       cameras=[CameraRole(role="main"), CameraRole(role="second")])
+
+    def summary(p, images):
+        return {t.tool_id: t for t in engine.execute(p, images, px_per_mm={"main": S, "second": S}).tools}["codes"]
+    ok = summary(prog(r"CLC-SUM-\d{4}"), {"main": a, "second": b})
+    assert ok.status == ToolStatus.OK and ok.values["count"] == 1 and ok.values["texts"] == "CLC-SUM-0001"
+    assert summary(prog(r"OTHER-\d+"), {"main": a, "second": b}).reason == 21
+    none = summary(prog(), {"main": np.full_like(a, 90), "second": b})
+    assert none.status == ToolStatus.NG and none.values["count"] == 0

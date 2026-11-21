@@ -749,6 +749,7 @@ class StationServiceImpl:
         found = {r.tool_id: r for r in first.tools}
         cams = {c.role: c for c in program.cameras}
         problems: list[Reason] = []
+        plan: list[tuple[str, Any, tuple[float, float], Any]] = []
         for role, aim in aims.items():
             target = found.get(aim.target_tool)
             if target is None or not target_ok(target):
@@ -760,25 +761,39 @@ class StationServiceImpl:
                                        f"'{aim.camera_role}'", "Aim at a locating tool on the overview role, such as "
                                        "code.find", role))
                 continue
-            frame, shot = self._aim.shoot(cams[role], home, point, images[aim.camera_role].shape)
-            run.timings[f"aim_{role}"] = float(shot.total_ms)
-            if shot.home_error:
-                self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
-                log.warning("role %s did not return cleanly after the aimed shot: %s", aim.camera_role,
-                            shot.home_error)
-            if frame is None:
-                problems.append(reason(2004, NR_CAMERA, f"No aimed image for role '{role}': {shot.error}",
-                                       "Check the camera's aim settings in the program and that nothing blocks "
-                                       "the camera, then trigger again", role))
-                continue
-            problem = self._frame_problem(aim.camera_role, frame, mode, purpose)
-            if problem is not None:
-                problems.append(problem)
-                continue
-            images[role] = frame.image
-            run.serials[role] = str(frame.camera_serial or "")
-            run.hashes[role] = str(frame.settings_hash or "")
-            run.live_ok = run.live_ok and int(frame.status) == int(FrameStatus.OK)
+            plan.append((role, aim, point, home))
+        homed: set[str] = set()
+        try:
+            for i, (role, aim, point, home) in enumerate(plan):
+                # a tour: the camera stays zoomed in between targets and goes home after its last one
+                last = all(later.camera_role != aim.camera_role for _, later, _, _ in plan[i + 1:])
+                frame, shot = self._aim.shoot(cams[role], home, point, images[aim.camera_role].shape, go_home=last)
+                if shot.homed:
+                    homed.add(aim.camera_role)
+                run.timings[f"aim_{role}"] = float(shot.total_ms)
+                if shot.home_error:
+                    self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
+                    log.warning("role %s did not return cleanly after the aimed shot: %s", aim.camera_role,
+                                shot.home_error)
+                if frame is None:
+                    problems.append(reason(2004, NR_CAMERA, f"No aimed image for role '{role}': {shot.error}",
+                                           "Check the camera's aim settings in the program and that nothing blocks "
+                                           "the camera, then trigger again", role))
+                    continue
+                problem = self._frame_problem(aim.camera_role, frame, mode, purpose)
+                if problem is not None:
+                    problems.append(problem)
+                    continue
+                images[role] = frame.image
+                run.serials[role] = str(frame.camera_serial or "")
+                run.hashes[role] = str(frame.settings_hash or "")
+                run.live_ok = run.live_ok and int(frame.status) == int(FrameStatus.OK)
+        finally:
+            for _, aim, _, home in plan:
+                if aim.camera_role not in homed:      # a tour cut short: never leave the camera zoomed in
+                    homed.add(aim.camera_role)
+                    if self._aim.return_home(aim.camera_role, home, aim):
+                        self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
         run.timings["aim"] = _ms(t0)
         return problems
 
@@ -808,6 +823,11 @@ class StationServiceImpl:
                 problems.append(reason(2002, NR_SETTINGS, f"Camera settings for role '{cam.role}' could not be "
                                        f"written: {exc}", "Check the camera on the Cameras page, then retry.",
                                        cam.role))
+                continue
+            if any(k in cam.features for k in ("Pan", "Tilt", "Zoom", "Focus")) and not self._aim.settle(cam.role):
+                problems.append(reason(2004, NR_CAMERA, f"The camera of role '{cam.role}' was still moving after "
+                                       "turning to the program's view", "Check that nothing blocks the camera, then "
+                                       "trigger again", cam.role))
                 continue
             if applied.ok or mode != "production":
                 keys[cam.role] = key

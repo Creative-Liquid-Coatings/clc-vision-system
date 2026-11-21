@@ -33,6 +33,7 @@ from .common import BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, 
 
 PASSES = ("plain", "clahe", "inverted", "upscale2x")
 SEARCH_MODES = ("roi", "anywhere")
+PRESENCE_MODES = ("required", "if_present")
 MAX_CANDIDATES = 12            # candidate crops decoded per image (labels first, then dense-edge patches)
 UPSCALE_MAX_PX = 1_000_000     # "anywhere": the whole-ROI 2x pass only runs on ROIs up to about 1 MP
 LABEL_MIN_GREY = 110.0         # a label must be at least this bright (0-255)
@@ -210,6 +211,9 @@ class CodeRead(BaseTool):
                   nullable=True),
         ParamSpec("search", "enum", "roi", "Decode the ROI as one image, or find codes anywhere in it (labels, "
                   "code-like patches) first", choices=SEARCH_MODES),
+        ParamSpec("presence", "enum", "required", "required: no code is NG. if_present: no code is OK (count 0), "
+                  "for one close-up of a label tour; judge the part's codes with code.summary",
+                  choices=PRESENCE_MODES),
     )
     VALUES = (
         ValueSpec("text", "", "Decoded text", numeric=False),
@@ -218,6 +222,7 @@ class CodeRead(BaseTool):
         ValueSpec("module_px", "px", "Estimated module size", action="Check print scale and focus."),
         ValueSpec("decode_pass", "", "Image pass that decoded (plain, clahe, inverted, upscale2x, label, texture)",
                   numeric=False),
+        ValueSpec("texts", "", "Every code decoded in the ROI (' | ' between codes)", numeric=False),
     )
     REASONS = {
         20: ("No code decoded", "Label missing, damaged, out of focus or wrong format: check label, focus, lighting."),
@@ -252,11 +257,18 @@ class CodeRead(BaseTool):
         decoded.sort(key=lambda item: (item[1][:, 1].min(), item[1][:, 0].min()))
         out.set("count", len(decoded))
         if not decoded:
+            if params["presence"] == "if_present":
+                # Nothing decoded on this image is not a fault by itself: code.summary judges the part's total.
+                # (Failing "seen but unreadable" symbols was tried: zxing also reports checksum failures on
+                # regular print, which would fail good parts.)
+                out.set("decode_pass", "none")
+                return
             raise ToolFailure(ToolStatus.NG, 20, "tried " + ", ".join(tried))
         chosen = decoded[0]
         if pattern is not None:
             chosen = next((d for d in decoded if pattern.fullmatch(d[0].text)), decoded[0])
         barcode, corners = chosen
+        out.set("texts", " | ".join(b.text for b, _ in decoded))
         out.set("text", barcode.text)
         out.set("format", _format_name(barcode.format))
         out.set("module_px", module_size(barcode, corners, gray))
@@ -302,11 +314,14 @@ class CodeFind(BaseTool):
     than they are marked straight onto the part. A weighting was tried first: on the grey arch liner it let a
     busy 21 x 24 px part corner (score 0.62-0.70) beat the label (0.26-0.43) in 2 of 13 live frames.
     Within a kind, the higher score wins; on a tie, the larger candidate.
+    kinds = labels keeps labels only; order = position ranks top to bottom; rank picks the k-th candidate, so
+    code.find tools with rank 1, 2, 3 give the targets of a label tour (one aimed role per label).
     Pose: the chosen candidate's centre in image px, angle 0. This is the point an aimed shot turns to.
     Values: count (candidates in the ROI), score (code-likeness of the chosen one, 0-1), x_px / y_px (its centre),
     w_px / h_px (its size), kind (label or texture).
     Default limits: count >= 1.
-    Reasons: 1 count out of limits -> no label or code on the part (label missing or covered: check the part).
+    Reasons: 1 count out of limits -> no label or code on the part (label missing or covered: check the part);
+    2 fewer candidates than rank.
     """
 
     TYPE = "code.find"
@@ -316,7 +331,17 @@ class CodeFind(BaseTool):
     PARAMS = (
         ParamSpec("min_score", "float", 0.1, "Least code-likeness (0-1) for a candidate to count",
                   minimum=0.0, maximum=1.0),
+        ParamSpec("kinds", "enum", "any", "Candidates: labels and bare code-like texture, or labels only",
+                  choices=("any", "labels")),
+        ParamSpec("order", "enum", "score", "Rank by code-likeness (labels first) or by position (top to bottom)",
+                  choices=("score", "position")),
+        ParamSpec("rank", "int", 1, "Which candidate gives the pose: 1 = first, 2 = second, ...", minimum=1,
+                  maximum=20),
+        ParamSpec("min_area_mm2", "float", 0.0, "Smallest candidate area: keeps bright hardware such as metal clips "
+                  "from counting as labels", "mm2", minimum=0.0),
     )
+    REASONS = {2: ("Fewer candidates than the rank",
+                   "Fewer labels or codes on the part than expected: check the part.")}
     VALUES = (
         ValueSpec("count", "", "Code candidates in the ROI", action="Label missing or covered: check the part."),
         ValueSpec("score", "", "Code-likeness of the chosen candidate (0-1)"),
@@ -336,6 +361,10 @@ class CodeFind(BaseTool):
         mask = region.mask
         found: list[tuple[int, float, int, str, Box, float]] = []
         for kind, (bx0, by0, bx1, by1), _ in code_blobs(gray):
+            if params["kinds"] == "labels" and kind != "label":
+                continue
+            if (bx1 - bx0) * (by1 - by0) / ctx.px_per_mm ** 2 < params["min_area_mm2"]:
+                continue
             cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
             if mask is not None and not mask[min(cy, mask.shape[0] - 1), min(cx, mask.shape[1] - 1)]:
                 continue
@@ -344,13 +373,20 @@ class CodeFind(BaseTool):
                 continue
             found.append((0 if kind == "label" else 1, -score, -(bx1 - bx0) * (by1 - by0), kind, (bx0, by0, bx1, by1),
                           score))
-        found.sort(key=lambda f: f[:3])
+        if params["order"] == "position":        # reading order: top to bottom, then left to right
+            found.sort(key=lambda f: ((f[4][1] + f[4][3]) / 2.0, (f[4][0] + f[4][2]) / 2.0))
+        else:
+            found.sort(key=lambda f: f[:3])
+        pick = params["rank"] - 1
         out.set("count", len(found))
-        for _, _, _, kind, (bx0, by0, bx1, by1), _ in found[1:]:
-            out.draw("polygon", _box_corners(bx0 + x0, by0 + y0, bx1 + x0, by1 + y0), kind, style="info")
+        for i, (_, _, _, kind, (bx0, by0, bx1, by1), _) in enumerate(found):
+            if i != pick:
+                out.draw("polygon", _box_corners(bx0 + x0, by0 + y0, bx1 + x0, by1 + y0), kind, style="info")
         if not found:
             raise ToolFailure(ToolStatus.NG, 1, "no label or code-like spot in the ROI")
-        _, _, _, kind, (bx0, by0, bx1, by1), score = found[0]
+        if pick >= len(found):
+            raise ToolFailure(ToolStatus.NG, 2, f"only {len(found)} candidate(s), none ranked {pick + 1}")
+        _, _, _, kind, (bx0, by0, bx1, by1), score = found[pick]
         x, y = x0 + (bx0 + bx1 - 1) / 2.0, y0 + (by0 + by1 - 1) / 2.0
         out.set("score", score)
         out.set("x_px", x)
@@ -364,3 +400,60 @@ class CodeFind(BaseTool):
 
 def _box_corners(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
     return np.array([[x0, y0], [x1 - 1, y0], [x1 - 1, y1 - 1], [x0, y1 - 1]], np.float64)
+
+
+@register_tool
+class CodeSummary(BaseTool):
+    """code.summary - every code read on the part, from all code.read tools before it (added 2026-11-21).
+
+    For codes read on several images, such as a label tour (one aimed close-up per label, CameraRole.aim), where
+    any single close-up may rightly hold no code. Put this tool LAST in the program: it collects the decoded
+    codes of the code.read tools listed in param tools (empty = every code.read result before it) and judges the
+    part on the total. Repeats of one code (two overlapping close-ups) count once.
+    Values: count (distinct codes), texts (" | " between codes), formats.
+    Default limits: count >= 1; teach sets the exact count of the OK parts.
+    Reasons: 1 count out of limits -> fewer or more codes read than expected (label missing, covered or
+    unreadable); 21 no code matches expected_regex -> wrong label or part number.
+    """
+
+    TYPE = "code.summary"
+    LABEL = "Codes on the part"
+    CATEGORY = "identify"
+    DESCRIPTION = "Lists every code read on the part and checks how many there are."
+    PARAMS = (
+        ParamSpec("tools", "str_list", [], "code.read tool ids to collect (empty = all before this tool)"),
+        ParamSpec("expected_regex", "str", None, "At least one code must match this (empty = any)", nullable=True),
+    )
+    VALUES = (
+        ValueSpec("count", "", "Distinct codes read on the part", teach="both", floor=0.5, rel=0.0,
+                  action="Label missing, covered or unreadable: check the part."),
+        ValueSpec("texts", "", "Every code read (' | ' between codes)", numeric=False),
+        ValueSpec("formats", "", "Their formats", numeric=False),
+    )
+    REASONS = {21: ("No code matches", "Wrong label or part number: quarantine the part, check the label stock.")}
+    DEFAULT_LIMITS = {"count": Limits(lo=1)}
+
+    def evaluate(self, ctx: ToolContext, img: FrameImage, params: dict[str, Any], out: ResultBuilder) -> None:
+        try:
+            pattern = re.compile(params["expected_regex"]) if params["expected_regex"] is not None else None
+        except re.error as exc:
+            raise ParamError(f"expected_regex is not a valid regular expression: {exc}") from exc
+        wanted = list(params["tools"])
+        texts: list[str] = []
+        formats: list[str] = []
+        for tool_id, res in ctx.upstream.items():
+            if wanted and tool_id not in wanted:
+                continue
+            values = res.values or {}
+            if "decode_pass" not in values or not (res.status == ToolStatus.OK or values.get("judgement") == "OK"):
+                continue                                  # not a code.read result, or nothing trustworthy in it
+            found = [t for t in str(values.get("texts") or values.get("text") or "").split(" | ") if t]
+            for text in found:
+                if text not in texts:
+                    texts.append(text)
+                    formats.append(str(values.get("format") or ""))
+        out.set("count", len(texts))
+        out.set("texts", " | ".join(texts))
+        out.set("formats", " | ".join(formats))
+        if pattern is not None and texts and not any(pattern.fullmatch(t) for t in texts):
+            raise ToolFailure(ToolStatus.NG, 21, f"read {' | '.join(texts)!r}, expected /{pattern.pattern}/")

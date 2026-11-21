@@ -89,6 +89,7 @@ class AimSpec(BaseModel):
     tilt_px_per_deg: float
     features: dict[str, Any] = Field(default_factory=dict)   # extra settings for the zoomed shot, e.g. Gain
     average: int = Field(default=1, ge=1, le=16)   # frames averaged at the best focus (less noise and MJPEG blocking)
+    focus_overshoot: int = Field(default=0, ge=0)  # focus written this far above first, so each focus move ends downwards
     settle_ms: int = Field(default=500, ge=0)                  # minimum wait after the move
     max_settle_ms: int = Field(default=8000, gt=0)             # still moving after this: no aimed image (fault 2004)
 
