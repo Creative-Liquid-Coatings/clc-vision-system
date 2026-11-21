@@ -25,6 +25,8 @@ import cv2
 import numpy as np
 import zxingcpp
 
+from ..model.geometry import Pose2D
+from ..model.program import Limits
 from ..model.status import ToolStatus
 from .base import ToolContext
 from .common import BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure, ValueSpec, register_tool
@@ -121,6 +123,14 @@ def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
 
 def code_candidates(gray: np.ndarray, max_candidates: int = MAX_CANDIDATES) -> list[tuple[str, tuple[int, int, int, int]]]:
     """Where a code may be: ("label" | "texture", (x0, y0, x1, y1)) crops with a quiet-zone margin."""
+    return [(kind, box) for kind, _, box in code_blobs(gray, max_candidates)]
+
+
+Box = tuple[int, int, int, int]
+
+
+def code_blobs(gray: np.ndarray, max_candidates: int = MAX_CANDIDATES) -> list[tuple[str, Box, Box]]:
+    """Code candidates as (kind, blob box, crop box with a quiet-zone margin); boxes are (x0, y0, x1, y1)."""
     h, w = gray.shape[:2]
     max_area = 0.25 * h * w
     found: list[tuple[str, tuple[int, int, int, int]]] = []
@@ -131,13 +141,13 @@ def code_candidates(gray: np.ndarray, max_candidates: int = MAX_CANDIDATES) -> l
     otsu, _ = cv2.threshold(grad, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     edges = cv2.morphologyEx((grad >= max(otsu, 25.0)).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     found += [("texture", box) for box in _compact_blobs(edges, 150, max_area, 0.55)]
-    boxes: list[tuple[str, tuple[int, int, int, int]]] = []
+    boxes: list[tuple[str, Box, Box]] = []
     for kind, (x, y, bw, bh) in found:
         pad = int(0.25 * max(bw, bh)) + 6
         box = (max(0, x - pad), max(0, y - pad), min(w, x + bw + pad), min(h, y + bh + pad))
-        if any(_iou(box, other) > 0.5 for _, other in boxes):
+        if any(_iou(box, other) > 0.5 for _, _, other in boxes):
             continue
-        boxes.append((kind, box))
+        boxes.append((kind, (x, y, x + bw, y + bh), box))
         if len(boxes) >= max_candidates:
             break
     return boxes
@@ -255,3 +265,100 @@ class CodeRead(BaseTool):
             out.draw("polygon", c + np.array([x0, y0]), b.text)
         if pattern is not None and not pattern.fullmatch(barcode.text):
             raise ToolFailure(ToolStatus.NG, 21, f"read {barcode.text!r}, expected /{pattern.pattern}/")
+
+
+LABEL_BONUS = 2.0              # code.find: a label with something printed on it beats bare texture of equal score
+EDGE_LEVEL = 30                # code.find: morphological gradient (grey levels) that counts as code-like texture
+
+
+def code_likeness(crop: np.ndarray) -> float:
+    """Share (0-1) of the crop that is busy light-and-dark texture: high for a code or a printed label, low for a
+    bare label or a plain surface."""
+    if crop.size == 0:
+        return 0.0
+    grad = cv2.morphologyEx(crop, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    return float(np.mean(grad >= EDGE_LEVEL))
+
+
+def _interior(gray: np.ndarray, box: Box, shrink: float = 0.12) -> np.ndarray:
+    """The inside of a candidate: its own border (the edge of a label) would make any label look busy."""
+    x0, y0, x1, y1 = box
+    dx, dy = max(1, int((x1 - x0) * shrink)), max(1, int((y1 - y0) * shrink))
+    return gray[y0 + dy:y1 - dy, x0 + dx:x1 - dx]
+
+
+@register_tool
+class CodeFind(BaseTool):
+    """code.find - where is the code? Finds the most code-like spot in the ROI without decoding it (added 2026-11-21).
+
+    For a code too small to decode in the overview image, such as an 18 x 18 Data Matrix at about 1 px per module
+    in a picture of the whole part. code.find locates it; an aimed shot (CameraRole.aim, runtime/aim.py) then
+    zooms in on it, and code.read decodes the close-up.
+    Candidates are those of code.read search "anywhere": bright compact rectangles (labels) and compact dense-edge
+    patches (codes printed or marked on the part). Only candidates centred inside the ROI count, so fixture the ROI
+    to the part.
+    Each candidate gets a code-likeness score: the share of its inside (its own border excluded) that is busy
+    light-and-dark texture. A blank label scores low; one with a code or print scores high. Labels count double;
+    on a tie the larger candidate wins.
+    Pose: the chosen candidate's centre in image px, angle 0. This is the point an aimed shot turns to.
+    Values: count (candidates in the ROI), score (code-likeness of the chosen one, 0-1), x_px / y_px (its centre),
+    w_px / h_px (its size), kind (label or texture).
+    Default limits: count >= 1.
+    Reasons: 1 count out of limits -> no label or code on the part (label missing or covered: check the part).
+    """
+
+    TYPE = "code.find"
+    LABEL = "Code finder"
+    CATEGORY = "identify"
+    DESCRIPTION = "Finds where a code or its label is on the part, for an aimed close-up shot."
+    PARAMS = (
+        ParamSpec("min_score", "float", 0.05, "Least code-likeness (0-1) for a candidate to count",
+                  minimum=0.0, maximum=1.0),
+    )
+    VALUES = (
+        ValueSpec("count", "", "Code candidates in the ROI", action="Label missing or covered: check the part."),
+        ValueSpec("score", "", "Code-likeness of the chosen candidate (0-1)"),
+        ValueSpec("x_px", "px", "Centre x of the chosen candidate"),
+        ValueSpec("y_px", "px", "Centre y of the chosen candidate"),
+        ValueSpec("w_px", "px", "Width of the chosen candidate"),
+        ValueSpec("h_px", "px", "Height of the chosen candidate"),
+        ValueSpec("kind", "", "label or texture", numeric=False),
+    )
+    DEFAULT_LIMITS = {"count": Limits(lo=1)}
+    PROVIDES_POSE = True
+
+    def evaluate(self, ctx: ToolContext, img: FrameImage, params: dict[str, Any], out: ResultBuilder) -> None:
+        region = self.region(ctx, img, out)
+        gray = img.gray_u8(region.box)
+        x0, y0 = region.box[0], region.box[1]
+        mask = region.mask
+        found: list[tuple[float, int, str, Box, float]] = []
+        for kind, (bx0, by0, bx1, by1), _ in code_blobs(gray):
+            cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
+            if mask is not None and not mask[min(cy, mask.shape[0] - 1), min(cx, mask.shape[1] - 1)]:
+                continue
+            score = code_likeness(_interior(gray, (bx0, by0, bx1, by1)))
+            if score < params["min_score"]:
+                continue
+            rank = score * (LABEL_BONUS if kind == "label" else 1.0)
+            found.append((rank, (bx1 - bx0) * (by1 - by0), kind, (bx0, by0, bx1, by1), score))
+        found.sort(key=lambda f: (-f[0], -f[1]))
+        out.set("count", len(found))
+        for _, _, kind, (bx0, by0, bx1, by1), _ in found[1:]:
+            out.draw("polygon", _box_corners(bx0 + x0, by0 + y0, bx1 + x0, by1 + y0), kind, style="info")
+        if not found:
+            raise ToolFailure(ToolStatus.NG, 1, "no label or code-like spot in the ROI")
+        _, _, kind, (bx0, by0, bx1, by1), score = found[0]
+        x, y = x0 + (bx0 + bx1 - 1) / 2.0, y0 + (by0 + by1 - 1) / 2.0
+        out.set("score", score)
+        out.set("x_px", x)
+        out.set("y_px", y)
+        out.set("w_px", float(bx1 - bx0))
+        out.set("h_px", float(by1 - by0))
+        out.set("kind", kind)
+        out.pose = Pose2D(x, y, 0.0, float(ctx.px_per_mm))
+        out.draw("polygon", _box_corners(bx0 + x0, by0 + y0, bx1 + x0, by1 + y0), f"code? ({kind})")
+
+
+def _box_corners(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
+    return np.array([[x0, y0], [x1 - 1, y0], [x1 - 1, y1 - 1], [x0, y1 - 1]], np.float64)

@@ -40,6 +40,7 @@ from ..plc.map import (NR_CAMERA, NR_CHALLENGE, NR_FAULT, NR_HEARTBEAT, NR_OFFLI
 from ..store.codec import to_jsonable
 from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIVATION, KV_MODE, KV_TEST_COUNTERS,
                         Store, iso, utc_now)
+from .aim import AimShooter, aimed_roles, overview_program, target_ok, target_point
 from .evidence import EvidenceWriter, overlay_path
 from .services import ServiceError
 
@@ -152,6 +153,7 @@ class StationServiceImpl:
         self._library = library
         self._clock = clock or utc_now
         self._evidence = evidence or EvidenceWriter(Path(settings.data_dir))
+        self._aim = AimShooter(fleet, self._station_id)   # aimed follow-up shots (CameraRole.aim)
         self._lock = threading.RLock()          # in-memory state below
         self._trigger_lock = threading.Lock()   # held for a whole trigger: BUSY
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
@@ -400,6 +402,8 @@ class StationServiceImpl:
         index: dict[str, str] | None = None
         for cam in program.cameras:
             role = cam.role
+            if cam.aim is not None:          # taken by the camera of the aim's overview role, checked there
+                continue
             try:
                 b = self._fleet.binding(self._station_id, role)
             except Exception as exc:  # noqa: BLE001
@@ -684,7 +688,11 @@ class StationServiceImpl:
         return reason(2004, NR_CAMERA, f"Incomplete image from role '{role}' ({status.name})", role=role)
 
     def _acquire_and_execute(self, run: _Run, program: Program, purpose: str, mode: str) -> InspectionResult:
-        roles = [c.role for c in program.cameras]
+        aims = aimed_roles(program)
+        roles = [c.role for c in program.cameras if c.role not in aims]   # aimed roles come after phase 1
+        home_problems = self._wait_home(aims)
+        if home_problems:
+            return self._save_evidence(run, program, self._not_evaluated(run, program, home_problems), {})
         settings_problems = self._ensure_profiles(program, mode)
         t_grab = time.perf_counter()
         grabs = self._grab_all(roles, timeout_ms=max(500, int(program.max_cycle_ms)))
@@ -708,8 +716,71 @@ class StationServiceImpl:
         self._emit("acquired", {"inspection_id": run.iid, "part_seq": run.part_seq, "roles": sorted(images)})
         if problems:
             return self._save_evidence(run, program, self._not_evaluated(run, program, problems), images)
+        if aims:
+            aim_problems = self._aimed_shots(run, program, aims, images, mode, purpose)
+            if aim_problems:
+                return self._save_evidence(run, program, self._not_evaluated(run, program, aim_problems), images)
         budget = max(1, int(program.max_cycle_ms - (time.perf_counter() - run.t0) * 1000.0))
         return self._execute(run, program, images, budget)
+
+    def _wait_home(self, aims: dict[str, Any]) -> list[Reason]:
+        """A camera that took an aimed shot must be back at its overview settings, and still, before the next
+        overview grab (it returns while the result is reported)."""
+        problems: list[Reason] = []
+        for role in sorted({a.camera_role for a in aims.values()} | set(self._aim.homing())):
+            err = self._aim.wait_home(role)
+            if err:
+                self.__dict__.setdefault("_profile_keys", {}).pop(role, None)
+                problems.append(reason(2004, NR_CAMERA, f"No overview image: {err}",
+                                       "Check that nothing blocks the camera's movement, then trigger again", role))
+        return problems
+
+    def _aimed_shots(self, run: _Run, program: Program, aims: dict[str, Any], images: dict[str, np.ndarray],
+                     mode: str, purpose: str) -> list[Reason]:
+        """Phase 1 finds each aim target in the overview images; the camera then takes the aimed shots, which
+        join images. The full program runs afterwards on all images (see runtime/aim.py)."""
+        t0 = time.perf_counter()
+        try:
+            first = self._engine.execute(overview_program(program), images, px_per_mm=None, time_budget_ms=None)
+        except Exception as exc:  # engine failure is a fault, never a crash
+            log.exception("aim target search failed")
+            return [reason(4002, NR_FAULT, f"Inspection engine error while looking for the aim target: "
+                           f"{type(exc).__name__}: {exc}")]
+        found = {r.tool_id: r for r in first.tools}
+        cams = {c.role: c for c in program.cameras}
+        problems: list[Reason] = []
+        for role, aim in aims.items():
+            target = found.get(aim.target_tool)
+            if target is None or not target_ok(target):
+                continue                       # nothing to aim at: the executor reports this role's tools
+            point = target_point(target)
+            home = cams.get(aim.camera_role)
+            if point is None or home is None or aim.camera_role not in images:
+                problems.append(reason(4002, NR_FAULT, f"Aim target '{aim.target_tool}' gives no position on role "
+                                       f"'{aim.camera_role}'", "Aim at a locating tool on the overview role, such as "
+                                       "code.find", role))
+                continue
+            frame, shot = self._aim.shoot(cams[role], home, point, images[aim.camera_role].shape)
+            run.timings[f"aim_{role}"] = float(shot.total_ms)
+            if shot.home_error:
+                self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
+                log.warning("role %s did not return cleanly after the aimed shot: %s", aim.camera_role,
+                            shot.home_error)
+            if frame is None:
+                problems.append(reason(2004, NR_CAMERA, f"No aimed image for role '{role}': {shot.error}",
+                                       "Check the camera's aim settings in the program and that nothing blocks "
+                                       "the camera, then trigger again", role))
+                continue
+            problem = self._frame_problem(aim.camera_role, frame, mode, purpose)
+            if problem is not None:
+                problems.append(problem)
+                continue
+            images[role] = frame.image
+            run.serials[role] = str(frame.camera_serial or "")
+            run.hashes[role] = str(frame.settings_hash or "")
+            run.live_ok = run.live_ok and int(frame.status) == int(FrameStatus.OK)
+        run.timings["aim"] = _ms(t0)
+        return problems
 
     def _ensure_profiles(self, program: Program, mode: str) -> list[Reason]:
         """Settings follow the program: write each camera role's stored settings (exposure, gain, ...) to its camera
@@ -718,7 +789,7 @@ class StationServiceImpl:
         keys: dict[str, tuple[Any, ...]] = self.__dict__.setdefault("_profile_keys", {})
         problems: list[Reason] = []
         for cam in program.cameras:
-            if not cam.features:
+            if not cam.features or cam.aim is not None:      # aimed roles: settings per shot (runtime/aim.py)
                 continue
             try:
                 b = self._fleet.binding(self._station_id, cam.role)

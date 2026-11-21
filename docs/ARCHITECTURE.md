@@ -66,6 +66,14 @@ could be built in parallel against in-memory fakes (`web/fakes.py`).
 1. Trigger (PLC bit, software button, or virtual PLC) -> station BUSY.
 2. Grab every camera role of the active program (in parallel); each frame carries serial, frame id, timestamp,
    settings hash and a status. An unusable frame ends the cycle as NOT_EVALUATED with a fault code.
+2a. Aimed follow-up shots (`runtime/aim.py`, `CameraRole.aim`, added 2026-11-21). Some details are too small
+   for the overview image, such as a code anywhere on a large part. For these:
+   - The overview tools run first. A locating tool such as `code.find` gives the target.
+   - The PTZ camera of the overview role turns and zooms onto the target. It steps the focus downwards across
+     the calibrated window and keeps the sharpest frame as the aimed role's image.
+   - The camera then starts back to its overview settings; the next trigger waits until it is still.
+   - The whole program then runs on all images, so a Studio re-run on the stored images gives the same result.
+   - No target: the aimed tools are NOT_EXECUTED and the part is NG. A camera that never settles: NOT_EVALUATED (2004).
 3. Execute the program: tools in dependency order; a locating tool's pose places every dependent ROI;
    exceptions become ERROR; a failed locator makes its dependents NOT_EXECUTED (explicit, never "0").
 4. Judge: any gating ERROR -> NOT_EVALUATED; any gating NG -> NG; else OK. First fail and a reason code

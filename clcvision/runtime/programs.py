@@ -171,6 +171,7 @@ class ProgramServiceImpl:
 
     def _regress_one(self, program: Program, entry: Any, expected: TotalStatus) -> dict[str, Any]:
         roles = [c.role for c in program.cameras]
+        aimed = {c.role for c in program.cameras if c.aim is not None}   # no aimed image when the target is NG
         item: dict[str, Any] = {"image": entry, "expected": expected.name, "actual": TotalStatus.NOT_EVALUATED.name,
                                 "pass": False, "first_fail": None, "reason_code": None, "time_ms": 0.0,
                                 "message": ""}
@@ -181,12 +182,12 @@ class ProgramServiceImpl:
         else:
             item["message"] = "multi-camera programs need {role: image id} regression entries"
             return item
-        missing = [r for r in roles if r not in mapping]
+        missing = [r for r in roles if r not in mapping and r not in aimed]
         if missing:
             item["message"] = f"no image for camera role(s) {', '.join(missing)}"
             return item
         try:
-            images = {role: self._library.load(mapping[role]) for role in roles}
+            images = {role: self._library.load(mapping[role]) for role in roles if role in mapping}
         except Exception as exc:  # noqa: BLE001 - reported per image, never a pass
             item["message"] = f"image could not be loaded: {exc}"
             return item

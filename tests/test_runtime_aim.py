@@ -1,0 +1,312 @@
+"""Aimed follow-up shots (CameraRole.aim, runtime/aim.py, 2026-11-21): a PTZ camera zooms onto a code that code.find
+located in the overview, the station keeps the sharpest frame of a downward focus bracket, and code.read decodes it.
+
+The fake PTZ camera renders a world image at 4x overview resolution. Its Data Matrix modules are 1 overview px (no
+read without zoom) and 4 px at zoom 12000, and the close-up is sharp only within 40 focus units of focus 3400."""
+from __future__ import annotations
+
+import itertools
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+import pydantic
+import pytest
+
+from clcvision import engine
+from clcvision.acquisition.base import AppliedSettings, Frame, FrameStatus
+from clcvision.config import Settings
+from clcvision.model.camera import Binding, BindingState
+from clcvision.model.program import AimSpec, CameraRole, Program
+from clcvision.model.status import ToolStatus, TotalStatus
+from clcvision.runtime import aim as aimmod
+from clcvision.runtime.audit import AuditServiceImpl
+from clcvision.runtime.programs import ProgramServiceImpl
+from clcvision.runtime.station import StationServiceImpl
+from clcvision.store.db import Store
+from clcvision.testing.programs import roi_rect, tool
+from clcvision.testing.synth import code_image
+from clcvision.web.routes.studio import program_problems
+from tests.test_runtime_fakes import Clock, FakeLibrary
+
+OV_W, OV_H = 480, 270            # overview frame
+WORLD = 4                        # world image: 4 px per overview px
+PAN_PX, TILT_PX = 30.0, -29.0    # overview px the view centre moves per +1 degree of pan / tilt
+BEST_FOCUS = 3400                # the close-up is sharp here (zoom 12000)
+TEXT = "PTZ-OK-0042"
+LABEL_AT = (130.0, 190.0)        # label centre in the home overview (px)
+
+
+def world(label: bool = True, seed: int = 4) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    h, w = OV_H * WORLD, OV_W * WORLD
+    ys, xs = np.mgrid[0:h, 0:w].astype(np.float32)
+    img = np.clip(80 + 15 * np.sin(xs / 23.0 + 3 * np.sin(ys / 91.0)) + rng.normal(0, 4, (h, w)), 0, 255)
+    img = img.astype(np.uint8)
+    if label:
+        code = code_image(TEXT, "DataMatrix", 4)                 # 4 world px = 1 overview px per module
+        lab = np.full((code.shape[0] + 60, code.shape[1] + 150), 225, np.uint8)
+        lab[30:30 + code.shape[0], 110:110 + code.shape[1]] = np.where(code > 128, 225, code)
+        lab[40:50, 15:90] = 40                                    # a line of print
+        y0 = int(LABEL_AT[1] * WORLD - lab.shape[0] / 2)
+        x0 = int(LABEL_AT[0] * WORLD - lab.shape[1] / 2)
+        img[y0:y0 + lab.shape[0], x0:x0 + lab.shape[1]] = lab
+    return img
+
+
+class PtzFleet:
+    """One PTZ camera on role main. Frames are rendered from the world for the Pan/Tilt/Zoom/Focus last applied;
+    after a move the next moving grabs see a camera still on its way."""
+
+    def __init__(self, scene: np.ndarray, *, moving: int = 3, station: str = "station-1") -> None:
+        self.scene = scene
+        self.state: dict[str, Any] = {"Pan": 0, "Tilt": 0, "Zoom": 0, "Focus": 9000}
+        self.moving = moving
+        self.left = 0
+        self.applied: list[dict[str, Any]] = []
+        self.fail_apply = False
+        self.rng = np.random.default_rng(1)
+        self._ids = itertools.count(1)
+        self.binding_ = Binding(station, "main", "PTZ0001", BindingState.VERIFIED,
+                                updated_at="2026-11-21T00:00:00+00:00")
+
+    def binding(self, station: str, role: str) -> Binding | None:
+        return self.binding_ if role == "main" else None
+
+    def bindings(self) -> list[Binding]:
+        return [self.binding_]
+
+    def cameras(self) -> list[dict[str, Any]]:
+        return [{"identity": {"serial": "PTZ0001", "production_allowed": True}, "reachable": True}]
+
+    def apply_profile(self, station: str, role: str, profile: Any) -> AppliedSettings:
+        if self.fail_apply:
+            raise RuntimeError("camera unplugged")
+        feats = dict(profile.features)
+        self.applied.append(feats)
+        read, bad = dict(feats), {}
+        if "Pan" in feats and abs(int(feats["Pan"])) > 170:
+            read["Pan"] = int(np.sign(feats["Pan"]) * 170)
+            bad["Pan"] = (feats["Pan"], read["Pan"])
+        if any(k in read and read[k] != self.state.get(k) for k in ("Pan", "Tilt", "Zoom")):
+            self.left = self.moving
+        self.state.update(read)
+        return AppliedSettings(feats, read, bad, f"hash-{len(self.applied)}")
+
+    def view(self) -> np.ndarray:
+        mag = 1.0 + float(self.state.get("Zoom", 0)) / 4000.0
+        cx = (OV_W - 1) / 2.0 + float(self.state.get("Pan", 0)) * PAN_PX + 9.0 * self.left
+        cy = (OV_H - 1) / 2.0 + float(self.state.get("Tilt", 0)) * TILT_PX - 5.0 * self.left
+        w, h = round(OV_W / mag * WORLD), round(OV_H / mag * WORLD)
+        x0, y0 = round((cx + 0.5) * WORLD - w / 2), round((cy + 0.5) * WORLD - h / 2)
+        pad = max(0, -x0, -y0, x0 + w - self.scene.shape[1], y0 + h - self.scene.shape[0])
+        src = cv2.copyMakeBorder(self.scene, pad, pad, pad, pad, cv2.BORDER_REFLECT) if pad else self.scene
+        frame = cv2.resize(src[y0 + pad:y0 + pad + h, x0 + pad:x0 + pad + w], (OV_W, OV_H),
+                           interpolation=cv2.INTER_AREA)
+        if float(self.state.get("Zoom", 0)) >= 8000:
+            sigma = abs(float(self.state.get("Focus", 0)) - BEST_FOCUS) / 40.0
+            if sigma > 0.3:
+                frame = cv2.GaussianBlur(frame, (0, 0), sigma)
+        return frame
+
+    def grab(self, station: str, role: str, timeout_ms: int = 1000) -> Frame:
+        img = self.view()
+        self.left = max(0, self.left - 1)
+        noisy = np.clip(img.astype(np.float32) + self.rng.normal(0, 1.5, img.shape), 0, 255).astype(np.uint8)
+        return Frame(noisy, next(self._ids), 0, "PTZ0001", FrameStatus.OK, settings_hash="h")
+
+
+HOME = {"Pan": 0, "Tilt": 0, "Zoom": 0, "FocusAuto": "Off", "Focus": 9000, "Width": OV_W}
+WHOLE = roi_rect((OV_W - 1) / 2.0, (OV_H - 1) / 2.0, OV_W, OV_H)
+
+
+def aim_spec(**kw: Any) -> AimSpec:
+    base = {"target_tool": "find", "zoom": 12000, "focus": BEST_FOCUS, "pan_px_per_deg": PAN_PX,
+            "tilt_px_per_deg": TILT_PX, "settle_ms": 0, "max_settle_ms": 2000}
+    return AimSpec(**{**base, **kw})
+
+
+def ptz_program(*, code_first: bool = False, **aim: Any) -> Program:
+    find = tool("find", "code.find", WHOLE)
+    read = tool("code", "code.read", WHOLE, camera_role="code",
+                params={"search": "anywhere", "formats": ["DataMatrix"], "expected_regex": r"PTZ-OK-\d{4}"})
+    return Program(number=31, name="Code anywhere", max_cycle_ms=30000,
+                   cameras=[CameraRole(role="main", features=dict(HOME)),
+                            CameraRole(role="code", aim=aim_spec(**aim))],
+                   tools=[read, find] if code_first else [find, read],
+                   resources={"regression": {"ok": [], "ng": []}})
+
+
+def by_id(result: Any) -> dict[str, Any]:
+    return {t.tool_id: t for t in result.tools}
+
+
+# ------------------------------------------------------------------ pure helpers
+def test_aim_angles_centre_the_target_with_the_measured_valuehd_geometry():
+    a = aim_spec(pan_px_per_deg=30.9, tilt_px_per_deg=-29.0)
+    assert aimmod.aim_angles(a, {"Pan": 0, "Tilt": 0}, (680.0, 750.0), (1080, 1920)) == (-9, -7)
+    assert aimmod.aim_angles(a, {"Pan": 5, "Tilt": -2}, (959.5, 539.5), (1080, 1920)) == (5, -2)
+
+
+def test_focus_bracket_steps_down_from_above():
+    steps = aimmod.focus_steps(aim_spec(focus=3400, focus_span=150, focus_step=25))
+    assert steps[0] == 3550 and steps[-1] == 3250 and len(steps) == 13
+    assert all(a > b for a, b in itertools.pairwise(steps))
+    assert aimmod.focus_steps(aim_spec(focus=None)) == []
+    assert aimmod.focus_steps(aim_spec(focus=3400, focus_span=0)) == [3400]
+
+
+def test_aim_spec_rejects_a_zero_pixel_scale():
+    with pytest.raises(pydantic.ValidationError):
+        aim_spec(pan_px_per_deg=0.0)
+
+
+def test_homing_never_rewrites_format_features_and_matches_the_uvc_driver():
+    from clcvision.acquisition import uvc
+    assert aimmod.FORMAT_KEYS == set(uvc.FORMAT_FEATURES)
+    assert aimmod.home_controls(HOME) == {k: v for k, v in HOME.items() if k != "Width"}
+
+
+def test_programs_without_an_aim_keep_their_signature():
+    plain = Program(number=5, name="plain", cameras=[CameraRole(role="main")])
+    assert b'"aim"' not in plain.canonical_json()
+    assert b'"aim"' in ptz_program().canonical_json()
+
+
+def test_studio_flags_an_aim_without_home_position_or_target():
+    prog = ptz_program(target_tool="nope")
+    prog = prog.model_copy(update={"cameras": [CameraRole(role="main", features={"Zoom": 0}), prog.cameras[1]]})
+    errors, _ = program_problems(prog)
+    assert any("must store Pan, Tilt" in e for e in errors)
+    assert any("aim target tool 'nope' does not exist" in e for e in errors)
+    assert program_problems(ptz_program())[0] == []
+
+
+# ------------------------------------------------------------------ executor semantics
+def overview_and_closeup(label: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    cam = PtzFleet(world(label), moving=0)
+    overview = cam.grab("s", "main")
+    cam.apply_profile("s", "main", type("P", (), {"features": {"Pan": -4, "Tilt": -2, "Zoom": 12000,
+                                                               "Focus": BEST_FOCUS}})())
+    return overview.image, cam.grab("s", "main").image
+
+
+def test_overview_alone_cannot_read_the_code_but_the_close_up_can():
+    overview, close = overview_and_closeup()
+    ex = engine.execute(ptz_program(), {"main": overview, "code": close})
+    tools = by_id(ex)
+    assert tools["find"].status == ToolStatus.OK and tools["find"].values["kind"] == "label"
+    assert tools["code"].status == ToolStatus.OK and tools["code"].values["text"] == TEXT
+    assert TotalStatus(ex.total) == TotalStatus.OK
+    read_overview = tool("x", "code.read", WHOLE, params={"search": "anywhere", "formats": ["DataMatrix"]})
+    assert engine.execute(Program(number=1, name="o", tools=[read_overview]), {"main": overview}).tools[0].status \
+        == ToolStatus.NG
+
+
+def test_aimed_tools_run_after_their_target_even_when_listed_first():
+    overview, close = overview_and_closeup()
+    ex = engine.execute(ptz_program(code_first=True), {"main": overview, "code": close})
+    assert TotalStatus(ex.total) == TotalStatus.OK and by_id(ex)["code"].values["text"] == TEXT
+
+
+def test_no_target_means_ng_not_not_evaluated():
+    overview, _ = overview_and_closeup(label=False)
+    ex = engine.execute(ptz_program(), {"main": overview})
+    tools = by_id(ex)
+    assert tools["find"].status == ToolStatus.NG
+    assert tools["code"].status == ToolStatus.NOT_EXECUTED and tools["code"].reason == 97
+    assert TotalStatus(ex.total) == TotalStatus.NG
+
+
+def test_target_found_but_close_up_missing_is_not_evaluated():
+    overview, _ = overview_and_closeup()
+    ex = engine.execute(ptz_program(), {"main": overview})
+    assert by_id(ex)["code"].status == ToolStatus.ERROR
+    assert TotalStatus(ex.total) == TotalStatus.NOT_EVALUATED
+
+
+def test_an_aim_at_a_missing_tool_is_a_configuration_error():
+    overview, close = overview_and_closeup()
+    ex = engine.execute(ptz_program(target_tool="ghost"), {"main": overview, "code": close})
+    assert by_id(ex)["code"].status == ToolStatus.ERROR and "ghost" in by_id(ex)["code"].message
+
+
+# ------------------------------------------------------------------ station
+class PtzStation:
+    def __init__(self, tmp_path: Path, scene: np.ndarray, program: Program, **fleet_kw: Any) -> None:
+        self.clock = Clock()
+        self.settings = Settings(data_dir=tmp_path / "data", modbus_port=0)
+        self.store = Store.for_settings(self.settings)
+        self.audit = AuditServiceImpl(self.store, clock=self.clock)
+        self.library = FakeLibrary({})
+        self.programs = ProgramServiceImpl(self.store, self.audit, self.library, engine, clock=self.clock)
+        self.fleet = PtzFleet(scene, **fleet_kw)
+        draft = self.programs.save_draft(program, "alice")
+        self.station = StationServiceImpl(self.settings, self.fleet, self.programs, self.store, self.audit,
+                                          engine, self.library, clock=self.clock)
+        self.station.set_mode("test", "setup-user")
+        self.station.set_trial(draft.number, draft.revision, "alice")
+
+    def close(self) -> None:
+        self.station.close()
+        self.store.close()
+
+
+@pytest.fixture
+def make_station(tmp_path):
+    made: list[PtzStation] = []
+
+    def build(scene: np.ndarray, program: Program, **kw: Any) -> PtzStation:
+        made.append(PtzStation(tmp_path / f"s{len(made)}", scene, program, **kw))
+        return made[-1]
+    yield build
+    for s in made:
+        s.close()
+
+
+def test_station_aims_brackets_focus_reads_and_returns_home(make_station):
+    rig = make_station(world(), ptz_program())
+    res = rig.station.trigger(user="alice")
+    tools = by_id(res)
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    assert tools["code"].values["text"] == TEXT
+    aimed = [a for a in rig.fleet.applied if a.get("Zoom") == 12000]
+    assert aimed[0]["Pan"] == -4 and aimed[0]["Tilt"] == -2 and aimed[0]["Focus"] == 3550
+    focus = [a["Focus"] for a in rig.fleet.applied[rig.fleet.applied.index(aimed[0]):] if set(a) == {"Focus"}]
+    assert focus == aimmod.focus_steps(aim_spec())[1:]                       # one pass, always downwards
+    assert rig.fleet.applied[-1] == {k: v for k, v in HOME.items() if k != "Width"}   # sent home, format untouched
+    assert set(res.settings_hashes) == {"main", "code"} and set(res.evidence) >= {"main", "code"}
+    assert res.timings_ms["aim"] > 0
+    assert rig.station._aim.homing() == ["main"]
+    again = rig.station.trigger(user="alice")                                # waits for home, then works again
+    assert again.total == TotalStatus.OK and rig.station._aim.homing() == ["main"]
+
+
+def test_station_without_a_label_is_ng_and_never_moves(make_station):
+    rig = make_station(world(label=False), ptz_program())
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.NG and res.first_fail == "find"
+    assert by_id(res)["code"].status == ToolStatus.NOT_EXECUTED
+    assert not any(a.get("Zoom") == 12000 for a in rig.fleet.applied)
+
+
+def test_station_out_of_focus_window_is_ng(make_station):
+    rig = make_station(world(), ptz_program(focus=5000))
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.NG and res.first_fail == "code"
+
+
+def test_station_camera_that_never_settles_is_not_evaluated_and_still_goes_home(make_station):
+    rig = make_station(world(), ptz_program(max_settle_ms=300), moving=10 ** 6)
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.NOT_EVALUATED
+    assert rig.fleet.applied[-1] == {k: v for k, v in HOME.items() if k != "Width"}
+
+
+def test_station_camera_failure_during_the_aim_is_not_evaluated(make_station):
+    rig = make_station(world(), ptz_program())
+    rig.station.trigger(user="alice")                                        # settings applied, camera home
+    rig.fleet.fail_apply = True
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.NOT_EVALUATED

@@ -14,6 +14,9 @@ Fail-closed rules (lane 08 s4, QA lane 12 s3), restated where they are enforced:
   ERROR -> NOT_EVALUATED; else any gating NG / NOT_EXECUTED -> NG; else OK. A program without a single
   enabled gating tool cannot pass: NOT_EVALUATED (nothing was verified).
 * first_fail / reason_code: first gating tool in program order that is not OK; code = index * 100 + reason.
+* Aimed camera roles (CameraRole.aim, 2026-11-21): their image is taken after the aim target tool found something
+  in another role's image. Their tools run after the target; when the target is not OK they are NOT_EXECUTED
+  (reason 97), so a missing label makes the part NG rather than NOT_EVALUATED.
 execute() keeps no state between calls (thread-safe; prepared models are cached in the tools).
 """
 from __future__ import annotations
@@ -50,9 +53,15 @@ def role_scales(program: Program, px_per_mm: dict[str, float] | None) -> dict[st
     return scales
 
 
+def aim_specs(program: Program) -> dict[str, Any]:
+    """Aimed camera role -> its AimSpec (CameraRole.aim)."""
+    return {c.role: c.aim for c in program.cameras if c.aim is not None}
+
+
 def plan(program: Program) -> tuple[list[int], dict[int, str]]:
     """Execution order (indices) and configuration errors by tool index."""
     tools = program.tools
+    aims = aim_specs(program)
     errors: dict[int, str] = {}
     counts = Counter(t.id for t in tools)
     known = set(tool_base.registered_types())
@@ -64,6 +73,16 @@ def plan(program: Program) -> tuple[list[int], dict[int, str]]:
         elif t.type not in known:
             errors[i] = f"unknown tool type '{t.type}'"
         if t.fixture is None:
+            aim = aims.get(t.camera_role)
+            if aim is not None:                  # an aimed image exists only once its target was found
+                j = index_of.get(aim.target_tool)
+                if j is None:
+                    errors.setdefault(i, f"aim target '{aim.target_tool}' of camera role '{t.camera_role}' is not "
+                                         "a (unique) tool of this program")
+                elif tools[j].camera_role != aim.camera_role:
+                    errors.setdefault(i, f"aim target '{aim.target_tool}' is not on camera role '{aim.camera_role}'")
+                else:
+                    parent[i] = j
             continue
         j = index_of.get(t.fixture)
         if j is None:
@@ -128,6 +147,7 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
     """Run every tool of the program on the images (camera role -> frame); see the module rules."""
     started = time.perf_counter()
     scales = role_scales(program, px_per_mm)
+    aims = aim_specs(program)
     order, errors = plan(program)
     duplicates = {tool_id for tool_id, n in Counter(t.id for t in program.tools).items() if n > 1}
     by_index: dict[int, ToolResult] = {}
@@ -146,7 +166,7 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
             res = _result(spec, ToolStatus.DISABLED, None)
             res.gating = False
         else:
-            res = _evaluate(spec, images, scales, by_id, program.resources)
+            res = _evaluate(spec, images, scales, by_id, program.resources, aims)
         res.time_ms = (time.perf_counter() - t0) * 1000.0
         by_index[idx] = res
         if spec.id not in duplicates:            # an ERRORed fixture still makes dependents NOT_EXECUTED
@@ -164,10 +184,18 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
 
 
 def _evaluate(spec: ToolSpec, images: dict[str, np.ndarray], scales: dict[str, float],
-              done: dict[str, ToolResult], resources: dict[str, Any]) -> ToolResult:
+              done: dict[str, ToolResult], resources: dict[str, Any], aims: dict[str, Any] | None = None) -> ToolResult:
     scale = scales.get(spec.camera_role, 1.0)
     if not (math.isfinite(scale) and scale > 0):
         return _result(spec, ToolStatus.ERROR, R_CONFIG, f"px_per_mm for role '{spec.camera_role}' is {scale}")
+    aim = (aims or {}).get(spec.camera_role)
+    if aim is not None:
+        target = done.get(aim.target_tool)
+        if target is None:
+            return _result(spec, ToolStatus.ERROR, R_CONFIG, f"aim target '{aim.target_tool}' has no result")
+        if not verdict_ok(target):
+            return _result(spec, ToolStatus.NOT_EXECUTED, R_FIXTURE_NOT_OK,
+                           f"aim target '{aim.target_tool}' is {target.status.name}: no aimed image")
     image = images.get(spec.camera_role)
     if image is None:
         return _result(spec, ToolStatus.ERROR, R_NO_IMAGE, f"no image for camera role '{spec.camera_role}'")

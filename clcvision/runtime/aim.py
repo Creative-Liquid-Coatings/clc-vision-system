@@ -1,0 +1,280 @@
+"""Aimed follow-up shots (CameraRole.aim), added 2026-11-21 to read a code anywhere on a large part.
+
+A 1920 x 1080 overview of a whole part shows an 18 x 18 Data Matrix at about 1 px per module, and a reliable read
+needs about 4. A PTZ camera can zoom in, but something must first tell it where to look. So the station:
+
+1. grabs the overview roles and runs their tools (phase 1) to find the target with a locating tool (code.find);
+2. turns the overview camera onto the target (Pan/Tilt from the overview geometry) and zooms in;
+3. waits until the image is still, then steps the focus downwards across the calibrated window and keeps the
+   sharpest frame. Every step approaches from above, because the focus drive has backlash;
+4. sends the camera back to its overview settings and lets the next trigger wait until it is still again;
+5. executes the whole program on all images, so a Studio re-run on the stored images gives the same result.
+
+Measured on CLC03-IT017 (ValueHD PTZ webcam, grey Nissan arch liner, 2026-11-21):
+- the combined pan/tilt/zoom/focus move comes to rest after about 3.3 s;
+- the focus backlash is about 200 units;
+- at zoom 12000 the decodable focus window is only about 100 units wide (4.4 px per module);
+- the thumbnail change is 0.15-0.2 grey levels at rest and 2.5 or more while moving.
+"""
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import cv2
+import numpy as np
+
+from ..acquisition.base import Frame, FrameStatus
+from ..model.camera import CameraProfile
+from ..model.program import AimSpec, CameraRole, Program
+from ..model.results import ToolResult
+from ..model.status import ToolStatus
+
+log = logging.getLogger(__name__)
+
+THUMB = (240, 135)           # stillness is judged on a blurred thumbnail: insensitive to sensor noise
+STILL_LEVEL = 0.6            # mean absolute thumbnail change (grey levels) below which two frames count as still
+STILL_FRAMES = 3             # consecutive still frame pairs needed
+SHARP_FRACTION = 0.5         # focus is judged on the central half of the image, where the target was aimed
+FORMAT_KEYS = frozenset({"PixelFormat", "Width", "Height", "AcquisitionFrameRate"})   # = acquisition.uvc
+GRAB_TIMEOUT_MS = 1000
+HOME_KEYS = ("Pan", "Tilt", "Zoom")
+
+
+def aimed_roles(program: Program) -> dict[str, AimSpec]:
+    """Aimed camera role -> its AimSpec."""
+    return {c.role: c.aim for c in program.cameras if c.aim is not None}
+
+
+def overview_program(program: Program) -> Program:
+    """The program without the tools that need an aimed image: phase 1, which finds the aim targets."""
+    aims = aimed_roles(program)
+    return program.model_copy(update={"tools": [t for t in program.tools if t.camera_role not in aims]})
+
+
+def target_ok(result: ToolResult) -> bool:
+    return result.status == ToolStatus.OK or (result.status == ToolStatus.REPORT_ONLY
+                                              and result.values.get("judgement") == "OK")
+
+
+def target_point(result: ToolResult) -> tuple[float, float] | None:
+    """Image position (overview px) the camera should turn to: the target tool's pose."""
+    pose = result.pose
+    if pose is None:
+        return None
+    return float(pose.x), float(pose.y)
+
+
+def aim_angles(aim: AimSpec, home: dict[str, Any], target_px: tuple[float, float],
+               shape: tuple[int, ...]) -> tuple[int, int]:
+    """Pan/Tilt (whole degrees, as the UVC camera control takes them) that centre target_px of the overview."""
+    h, w = shape[:2]
+    dx = float(target_px[0]) - (w - 1) / 2.0
+    dy = float(target_px[1]) - (h - 1) / 2.0
+    pan = float(home.get("Pan", 0) or 0) + dx / aim.pan_px_per_deg
+    tilt = float(home.get("Tilt", 0) or 0) + dy / aim.tilt_px_per_deg
+    return round(pan), round(tilt)
+
+
+def focus_steps(aim: AimSpec) -> list[int]:
+    """Focus values for the bracket, high to low (each step approaches from above); [] = leave the focus alone."""
+    if aim.focus is None:
+        return []
+    top, bottom = aim.focus + aim.focus_span, aim.focus - aim.focus_span
+    return list(range(top, bottom - 1, -aim.focus_step)) or [aim.focus]
+
+
+def gray8(image: np.ndarray) -> np.ndarray:
+    if image.ndim == 3:
+        image = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if image.dtype != np.uint8:
+        image = cv2.convertScaleAbs(image, alpha=255.0 / max(1.0, float(image.max())))
+    return image
+
+
+def thumbnail(image: np.ndarray) -> np.ndarray:
+    small = cv2.resize(gray8(image), THUMB, interpolation=cv2.INTER_AREA).astype(np.float32)
+    return cv2.GaussianBlur(small, (3, 3), 0)
+
+
+def change(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.mean(np.abs(a - b)))
+
+
+def sharpness(image: np.ndarray) -> float:
+    """Tenengrad (mean squared Sobel gradient) of the central part of the image."""
+    g = gray8(image)
+    h, w = g.shape
+    mh, mw = int(h * (1 - SHARP_FRACTION) / 2), int(w * (1 - SHARP_FRACTION) / 2)
+    c = g[mh:h - mh, mw:w - mw].astype(np.float32)
+    gx = cv2.Sobel(c, cv2.CV_32F, 1, 0)
+    gy = cv2.Sobel(c, cv2.CV_32F, 0, 1)
+    return float(np.mean(gx * gx + gy * gy))
+
+
+def home_controls(features: dict[str, Any]) -> dict[str, Any]:
+    """The overview settings to restore after an aimed shot. Format features are left alone: writing them
+    restarts a UVC stream, and an aimed shot never changes them."""
+    return {k: v for k, v in features.items() if k not in FORMAT_KEYS}
+
+
+@dataclass
+class AimShot:
+    """What one aimed shot did; logged, and its timings go into the result."""
+    role: str
+    target: str
+    target_px: tuple[float, float]
+    pan: int
+    tilt: int
+    zoom: int
+    focus: int | None = None
+    sharpness: float | None = None
+    bracket: list[tuple[int, float]] = field(default_factory=list)
+    settle_ms: float | None = None
+    total_ms: float = 0.0
+    error: str = ""
+    home_error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class AimShooter:
+    """Takes aimed shots through the fleet and keeps track of cameras still on their way back home."""
+
+    def __init__(self, fleet: Any, station_id: str, *, sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.perf_counter) -> None:
+        self._fleet = fleet
+        self._station = station_id
+        self._sleep = sleep
+        self._clock = clock
+        self._homing: dict[str, int] = {}        # overview role -> max_settle_ms of the shot that moved it
+
+    # ------------------------------------------------------------------ public
+    def homing(self) -> list[str]:
+        return sorted(self._homing)
+
+    def wait_home(self, role: str) -> str | None:
+        """Block until a camera returning to its overview settings is still; error text if it does not settle."""
+        limit = self._homing.pop(role, None)
+        if limit is None:
+            return None
+        frame, waited = self._wait_still(role, 0, limit)
+        if frame is None:
+            return f"the camera of role '{role}' was still moving {waited:.0f} ms after returning from an aimed shot"
+        return None
+
+    def shoot(self, cam: CameraRole, home: CameraRole, target_px: tuple[float, float],
+              shape: tuple[int, ...]) -> tuple[Frame | None, AimShot]:
+        aim = cam.aim
+        if aim is None:
+            raise ValueError(f"camera role '{cam.role}' has no aim")
+        t0 = self._clock()
+        pan, tilt = aim_angles(aim, home.features, target_px, shape)
+        shot = AimShot(cam.role, aim.target_tool, (round(target_px[0], 1), round(target_px[1], 1)), pan, tilt, aim.zoom)
+        steps = focus_steps(aim)
+        features: dict[str, Any] = {"Pan": pan, "Tilt": tilt, "Zoom": aim.zoom}
+        if steps:
+            features.update({"FocusAuto": "Off", "Focus": steps[0]})
+        features.update(aim.features)
+        moved = False
+        best: Frame | None = None
+        try:
+            refused = self._apply(aim.camera_role, cam, features, ("Pan", "Tilt", "Zoom"))
+            moved = True
+            if refused:
+                shot.error = refused
+                return None, shot
+            frame, waited = self._wait_still(aim.camera_role, aim.settle_ms, aim.max_settle_ms)
+            shot.settle_ms = round(waited, 1)
+            if frame is None:
+                shot.error = f"image still moving {waited:.0f} ms after turning to the target"
+                return None, shot
+            best, best_s = frame, sharpness(frame.image)
+            shot.focus, shot.sharpness = (steps[0] if steps else None), round(best_s, 1)
+            if steps:
+                shot.bracket.append((steps[0], round(best_s, 1)))
+            for value in steps[1:]:
+                refused = self._apply(aim.camera_role, cam, {"Focus": value}, ())
+                if refused:
+                    shot.error = refused
+                    return None, shot
+                frame = self._fresh(aim.camera_role)
+                if frame is None:
+                    continue
+                s = sharpness(frame.image)
+                shot.bracket.append((value, round(s, 1)))
+                if s > best_s:
+                    best, best_s = frame, s
+                    shot.focus, shot.sharpness = value, round(s, 1)
+            return best, shot
+        except Exception as exc:  # camera service errors become a NOT_EVALUATED reason
+            log.exception("aimed shot for role %s failed", cam.role)
+            shot.error = f"{type(exc).__name__}: {exc}"
+            return None, shot
+        finally:
+            if moved:
+                shot.home_error = self._start_homing(aim.camera_role, home, aim)
+            shot.total_ms = round((self._clock() - t0) * 1000.0, 1)
+            log.info("aimed shot %s", shot.to_dict())
+
+    # ------------------------------------------------------------------ internals
+    def _apply(self, role: str, cam: CameraRole, features: dict[str, Any], must_match: tuple[str, ...]) -> str:
+        profile = CameraProfile(role=role, imaging_class=cam.imaging_class, features=features)
+        applied = self._fleet.apply_profile(self._station, role, profile)
+        bad = {k: v for k, v in (applied.mismatches or {}).items() if k in must_match}
+        if bad:
+            return "the camera did not accept " + ", ".join(f"{k}={v[0]} (read back {v[1]})" for k, v in bad.items())
+        return ""
+
+    def _grab(self, role: str) -> Frame | None:
+        frame = self._fleet.grab(self._station, role, timeout_ms=GRAB_TIMEOUT_MS)
+        if frame.image is None or int(frame.status) not in (int(FrameStatus.OK), int(FrameStatus.NON_PRODUCTION)):
+            return None
+        return frame
+
+    def _fresh(self, role: str) -> Frame | None:
+        """A frame exposed after the last setting change (the focus drive needs a frame or two to get there)."""
+        self._grab(role)
+        return self._grab(role)
+
+    def _wait_still(self, role: str, min_ms: float, max_ms: float) -> tuple[Frame | None, float]:
+        t0 = self._clock()
+        if min_ms > 0:
+            self._sleep(min_ms / 1000.0)
+        prev: np.ndarray | None = None
+        still = 0
+        while True:
+            frame = self._grab(role)
+            waited = (self._clock() - t0) * 1000.0
+            if frame is not None:
+                thumb = thumbnail(frame.image)
+                if prev is not None:
+                    still = still + 1 if change(thumb, prev) < STILL_LEVEL else 0
+                prev = thumb
+                if still >= STILL_FRAMES:
+                    return frame, waited
+            else:
+                still, prev = 0, None
+            if waited > max_ms:
+                return None, waited
+
+    def _start_homing(self, role: str, home: CameraRole, aim: AimSpec) -> str:
+        features = home_controls(home.features)
+        if not features:
+            return f"role '{role}' stores no overview settings to return to"
+        try:
+            profile = CameraProfile(role=role, imaging_class=home.imaging_class, features=features,
+                                    strobe=home.strobe)
+            applied = self._fleet.apply_profile(self._station, role, profile)
+        except Exception as exc:  # reported; the station re-applies the full profile next time
+            log.exception("returning role %s home failed", role)
+            return f"{type(exc).__name__}: {exc}"
+        self._homing[role] = aim.max_settle_ms
+        bad = {k: v for k, v in (applied.mismatches or {}).items() if k in HOME_KEYS}
+        if bad:
+            return "the camera did not return to " + ", ".join(f"{k}={v[0]}" for k, v in bad.items())
+        return ""

@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .geometry import CircleROI, PolygonROI, RectROI
 
@@ -66,12 +67,45 @@ class ToolSpec(BaseModel):
     impl_version: str = "1"
 
 
+class AimSpec(BaseModel):
+    """Aimed follow-up shot (added 2026-11-21) for detail too small to resolve in the overview image, such as a code
+    anywhere on a large part.
+
+    After the overview tools ran, the PTZ camera of camera_role turns to the pose of target_tool (a locating tool on
+    camera_role, for example code.find) and zooms in. It then steps the focus down from focus + focus_span to
+    focus - focus_span and keeps the sharpest frame as this role's image. Finally it returns to camera_role's
+    programmed settings. The step is always downwards because a PTZ webcam's focus drive has backlash: about
+    200 units on the ValueHD at zoom 12000, where the decodable window is only about 100 units wide.
+    Pan/tilt geometry is measured on the overview image: the view centre moves pan_px_per_deg overview px to the
+    right per +1 deg Pan, and tilt_px_per_deg overview px down per +1 deg Tilt (negative when +Tilt looks up).
+    """
+    camera_role: str = "main"
+    target_tool: str
+    zoom: int = Field(ge=0)
+    focus: int | None = None                  # manual focus at that zoom; None = leave the focus as it is
+    focus_span: int = Field(default=150, ge=0)
+    focus_step: int = Field(default=25, gt=0)
+    pan_px_per_deg: float
+    tilt_px_per_deg: float
+    features: dict[str, Any] = Field(default_factory=dict)   # extra settings for the zoomed shot, e.g. Gain
+    settle_ms: int = Field(default=500, ge=0)                  # minimum wait after the move
+    max_settle_ms: int = Field(default=8000, gt=0)             # still moving after this: no aimed image (fault 2004)
+
+    @field_validator("pan_px_per_deg", "tilt_px_per_deg")
+    @classmethod
+    def _usable_scale(cls, value: float) -> float:
+        if not math.isfinite(value) or abs(value) < 1e-3:
+            raise ValueError("must be a finite, non-zero number of overview pixels per degree")
+        return value
+
+
 class CameraRole(BaseModel):
     role: str = "main"
     imaging_class: str = ""
     features: dict[str, Any] = Field(default_factory=dict)   # SFNC feature values to write and verify
     strobe: dict[str, Any] = Field(default_factory=dict)
     nominal_mm_per_px: float | None = None
+    aim: AimSpec | None = None        # set: this role's image is an aimed shot by another role's camera
 
 
 class ChallengePartSpec(BaseModel):
@@ -108,6 +142,9 @@ class Program(BaseModel):
     def canonical_json(self) -> bytes:
         """The approved base program, without approval metadata (so approval does not change the hash)."""
         data = self.model_dump(mode="json", exclude=APPROVAL_FIELDS)
+        for cam in data.get("cameras") or []:
+            if cam.get("aim") is None:      # added 2026-11-21: programs without an aimed shot keep their signature
+                cam.pop("aim", None)
         return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
     def content_sha256(self) -> str:

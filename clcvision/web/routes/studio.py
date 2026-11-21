@@ -287,6 +287,30 @@ def program_problems(program: Program) -> tuple[list[str], list[str]]:
                if c.nominal_mm_per_px is not None and c.nominal_mm_per_px <= 0]
     by_id = {t.id: t for t in program.tools}
     errors += [f"Tool id '{t}' is used more than once." for t in _dups([t.id for t in program.tools])]
+    cams = {c.role: c for c in program.cameras}
+    for cam in program.cameras:             # aimed follow-up shots (runtime/aim.py)
+        aim = cam.aim
+        if aim is None:
+            continue
+        where = f"Camera role '{cam.role}' (aimed shot)"
+        src = cams.get(aim.camera_role)
+        if src is None:
+            errors.append(f"{where}: overview role '{aim.camera_role}' is not a camera role of this program.")
+        elif src.aim is not None:
+            errors.append(f"{where}: overview role '{aim.camera_role}' is itself an aimed shot.")
+        else:
+            missing = [k for k in ("Pan", "Tilt", "Zoom") if k not in src.features]
+            if missing:
+                errors.append(f"{where}: overview role '{aim.camera_role}' must store {', '.join(missing)}: the "
+                              "position the camera returns to.")
+        target = by_id.get(aim.target_tool)
+        if target is None:
+            errors.append(f"{where}: aim target tool '{aim.target_tool}' does not exist.")
+        elif target.camera_role != aim.camera_role:
+            errors.append(f"{where}: aim target tool '{aim.target_tool}' is not on role '{aim.camera_role}'.")
+        if program.max_cycle_ms < aim.max_settle_ms + 2000:
+            warnings.append(f"{where}: max cycle time {program.max_cycle_ms:.0f} ms leaves little room for the "
+                            f"camera move (up to {aim.max_settle_ms} ms) and the focus bracket.")
     for tool in program.tools:
         label = tool.id or "(no id)"
         if not tool.id.strip():

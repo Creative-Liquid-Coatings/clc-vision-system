@@ -146,3 +146,26 @@ def test_anywhere_without_a_code_is_ng_and_says_what_it_tried():
     assert res.status == ToolStatus.NG and res.reason == 20 and res.values["count"] == 0
     assert "code candidates" in res.message and "upscale2x" not in res.message   # large ROI: no 2x whole-ROI pass
     assert time.perf_counter() - t0 < 2.0
+
+
+# ---------------------------------------------------------------- code.find (where is the code? for an aimed shot)
+def test_find_locates_the_printed_label_and_reports_its_centre_as_pose():
+    img = _place(_clutter(seed=11), _label("26233A63034582AW000050", scale=1), 700, 760, 15.0)
+    res = run_tool(img, tool("f", "code.find", _whole(img)))
+    assert res.status == ToolStatus.OK and res.values["kind"] in ("label", "texture")
+    assert abs(res.pose.x - 700) < 50 and abs(res.pose.y - 760) < 25       # on the label (110 x 60) or its code
+    assert res.values["count"] >= 1 and 0 < res.values["score"] <= 1
+
+
+def test_find_only_counts_candidates_inside_the_roi():
+    img = _place(_clutter(seed=12), _label("CLC-OUT-1", scale=1), 300, 300)
+    roi = roi_rect(1400 / S, 800 / S, 600 / S, 400 / S)
+    res = run_tool(img, tool("f", "code.find", roi))
+    assert res.status == ToolStatus.NG and res.values["count"] == 0 and res.reason == 1
+
+
+def test_find_prefers_a_printed_label_to_a_blank_one():
+    blank = np.full((60, 110), 225, np.uint8)
+    img = _place(_place(_clutter(seed=13), blank, 500, 400), _label("CLC-P-77", scale=1), 1300, 600)
+    res = run_tool(img, tool("f", "code.find", _whole(img)))
+    assert res.status == ToolStatus.OK and abs(res.pose.x - 1300) < 50 and abs(res.pose.y - 600) < 25
