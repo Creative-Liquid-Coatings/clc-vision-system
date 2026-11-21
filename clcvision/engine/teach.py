@@ -17,6 +17,8 @@ TEACHERS: dict[str, Callable[[TeachSession], TeachOutcome]] = {
     "locate.blob": teach_blob,
     "presence.area": teach_generic,
     "presence.blob_count": teach_generic,
+    "presence.pattern_count": teach_generic,
+    "code.summary": teach_generic,
     "edge.position": teach_generic,
     "edge.width": teach_generic,
     "measure.circle": teach_generic,
