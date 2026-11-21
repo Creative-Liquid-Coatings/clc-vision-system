@@ -3,6 +3,17 @@
 Why fallback passes: DPM and printed labels on painted parts vary in contrast and polarity. Each pass is
 a deterministic image transform (CLAHE, inversion, 2x upscale); the pass that succeeded is reported so a
 code drifting towards unreadable (needs CLAHE today, fails tomorrow) shows up in the trend data.
+
+search = "anywhere" (added 2026-11-21, for a code that may sit anywhere on the part): zxing-cpp run on a whole
+1920 x 1080 frame misses a small code among busy texture (wood grain, ribs, other print), yet reads the same code
+at once in a crop around its label. So the ROI is first searched for code candidates: bright compact rectangles
+(labels) and compact patches of dense edges (codes marked or printed straight onto the part). Each candidate crop
+is decoded at 1x and 2x with both zxing binarizers. Only when no candidate decodes do the whole-ROI passes run,
+without the 2x upscale of a large ROI (about 200 ms at 1080p; the 2x candidate crops already cover it).
+Measured on CLC03-IT017 with an 18x18 Data Matrix at about 3 px per module on a grey Nissan arch liner in a
+1920 x 1080 frame: every whole-frame pass found nothing; search "anywhere" read it in about 70 ms (tool time).
+At about 3 px per module the read is still marginal (it flips with small crop or JPEG changes) and at about 2 px
+per module nothing reads it: frame the code at 4 px per module or more for a reliable read.
 """
 from __future__ import annotations
 
@@ -19,6 +30,11 @@ from .base import ToolContext
 from .common import BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure, ValueSpec, register_tool
 
 PASSES = ("plain", "clahe", "inverted", "upscale2x")
+SEARCH_MODES = ("roi", "anywhere")
+MAX_CANDIDATES = 12            # candidate crops decoded per image (labels first, then dense-edge patches)
+UPSCALE_MAX_PX = 1_000_000     # "anywhere": the whole-ROI 2x pass only runs on ROIs up to about 1 MP
+LABEL_MIN_GREY = 110.0         # a label must be at least this bright (0-255)
+BINARIZERS = (("", zxingcpp.Binarizer.LocalAverage), ("-global", zxingcpp.Binarizer.GlobalHistogram))
 
 
 def _format_name(fmt: Any) -> str:
@@ -66,15 +82,108 @@ def module_size(barcode: Any, corners: np.ndarray, gray: np.ndarray) -> float | 
     return float(runs[: max(1, runs.size // 3)].mean())
 
 
+def _pass_view(gray: np.ndarray, name: str) -> tuple[np.ndarray, float]:
+    if name == "plain":
+        return gray, 1.0
+    if name == "clahe":
+        return cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray), 1.0
+    if name == "inverted":
+        return 255 - gray, 1.0
+    return cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC), 2.0
+
+
+def _compact_blobs(mask: np.ndarray, min_area: float, max_area: float,
+                   min_fill: float) -> list[tuple[int, int, int, int]]:
+    """Bounding boxes (x, y, w, h) of compact, roughly rectangular blobs, largest first."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    blobs = []
+    for i in range(1, n):
+        x, y, w, h, area = (int(v) for v in stats[i])
+        if not (min_area <= area <= max_area) or not 0.25 <= w / h <= 4.0:
+            continue
+        sub = (labels[y:y + h, x:x + w] == i).astype(np.uint8)
+        contours, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        (_, _), (rw, rh), _ = cv2.minAreaRect(max(contours, key=cv2.contourArea))
+        if rw * rh <= 0 or area / (rw * rh) < min_fill or not 0.25 <= rw / rh <= 4.0:
+            continue
+        blobs.append((area, x, y, w, h))
+    blobs.sort(reverse=True)
+    return [(x, y, w, h) for _, x, y, w, h in blobs]
+
+
+def _iou(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> float:
+    ix = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    iy = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = ix * iy
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def code_candidates(gray: np.ndarray, max_candidates: int = MAX_CANDIDATES) -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Where a code may be: ("label" | "texture", (x0, y0, x1, y1)) crops with a quiet-zone margin."""
+    h, w = gray.shape[:2]
+    max_area = 0.25 * h * w
+    found: list[tuple[str, tuple[int, int, int, int]]] = []
+    threshold = max(LABEL_MIN_GREY, float(np.percentile(gray, 97)) - 25.0)
+    bright = cv2.morphologyEx((gray >= threshold).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    found += [("label", box) for box in _compact_blobs(bright, 150, max_area, 0.6)]
+    grad = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    otsu, _ = cv2.threshold(grad, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    edges = cv2.morphologyEx((grad >= max(otsu, 25.0)).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    found += [("texture", box) for box in _compact_blobs(edges, 150, max_area, 0.55)]
+    boxes: list[tuple[str, tuple[int, int, int, int]]] = []
+    for kind, (x, y, bw, bh) in found:
+        pad = int(0.25 * max(bw, bh)) + 6
+        box = (max(0, x - pad), max(0, y - pad), min(w, x + bw + pad), min(h, y + bh + pad))
+        if any(_iou(box, other) > 0.5 for _, other in boxes):
+            continue
+        boxes.append((kind, box))
+        if len(boxes) >= max_candidates:
+            break
+    return boxes
+
+
+def _decode_crop(crop: np.ndarray, formats: Any) -> tuple[list[Any], float, str]:
+    for scale in (1.0, 2.0):
+        view = crop if scale == 1.0 else cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+        for suffix, binarizer in BINARIZERS:
+            found = [b for b in zxingcpp.read_barcodes(view, formats=formats, binarizer=binarizer, try_invert=True)
+                     if b.valid]
+            if found:
+                return found, scale, ("-2x" if scale == 2.0 else "") + suffix
+    return [], 1.0, ""
+
+
+def search_codes(gray: np.ndarray, formats: Any,
+                 max_candidates: int = MAX_CANDIDATES) -> tuple[list[tuple[Any, np.ndarray]], str]:
+    """Decode every code candidate; returns (barcode, corners in gray px) without duplicates, and the first pass name."""
+    decoded: list[tuple[Any, np.ndarray]] = []
+    used = ""
+    for kind, (x0, y0, x1, y1) in code_candidates(gray, max_candidates):
+        found, scale, how = _decode_crop(gray[y0:y1, x0:x1], formats)
+        for b in found:
+            corners = (_corners(b) + 0.5) / scale - 0.5 + np.array([x0, y0], np.float64)
+            centre, size = corners.mean(axis=0), float(np.linalg.norm(corners[2] - corners[0]))
+            if any(o.text == b.text and np.linalg.norm(c.mean(axis=0) - centre) < 0.5 * size for o, c in decoded):
+                continue
+            decoded.append((b, corners))
+            used = used or kind + how
+    return decoded, used
+
+
 @register_tool
 class CodeRead(BaseTool):
     """code.read - decode DataMatrix / QR / Code128 (any zxing-cpp format) inside the ROI.
 
     Passes, stopping at the first that decodes: plain, CLAHE (local contrast), inverted (light-on-dark
     DPM), 2x upscale (small modules). The ROI's bounding box is decoded (quiet zones intact).
+    search "anywhere": first find code candidates in the ROI (labels, dense-edge patches) and decode each crop,
+    so a small code is read wherever it sits on a large ROI (whole part or whole frame); see the module notes.
     Params: formats (zxing-cpp names, default DataMatrix, QRCode, Code128); expected_regex (the decoded
-    text must fully match; empty = any text).
-    Values: text, format, count (codes decoded), module_px (estimated module size), decode_pass.
+    text must fully match; empty = any text); search (roi = the ROI as one image, the default; anywhere).
+    Values: text, format, count (codes decoded), module_px (estimated module size), decode_pass (plain,
+    clahe, inverted, upscale2x; with search anywhere also label / texture, -2x for the upscaled crop, -global
+    for zxing's global-histogram binarizer).
     Reasons: 3 count out of limits -> missing or extra label; 4 module_px out of limits -> print scale /
     focus (check the printer and the lens); 20 no code decoded -> label missing, damaged, out of focus or
     wrong format (check label, focus, lighting); 21 text does not match the expected pattern -> wrong
@@ -89,13 +198,16 @@ class CodeRead(BaseTool):
         ParamSpec("formats", "str_list", ["DataMatrix", "QRCode", "Code128"], "Code formats to try (zxing-cpp names)"),
         ParamSpec("expected_regex", "str", None, "Regular expression the whole text must match (empty = any)",
                   nullable=True),
+        ParamSpec("search", "enum", "roi", "Decode the ROI as one image, or find codes anywhere in it (labels, "
+                  "code-like patches) first", choices=SEARCH_MODES),
     )
     VALUES = (
         ValueSpec("text", "", "Decoded text", numeric=False),
         ValueSpec("format", "", "Code format", numeric=False),
         ValueSpec("count", "", "Codes decoded in the ROI", action="Missing or extra label: check the part."),
         ValueSpec("module_px", "px", "Estimated module size", action="Check print scale and focus."),
-        ValueSpec("decode_pass", "", "Image pass that decoded (plain, clahe, inverted, upscale2x)", numeric=False),
+        ValueSpec("decode_pass", "", "Image pass that decoded (plain, clahe, inverted, upscale2x, label, texture)",
+                  numeric=False),
     )
     REASONS = {
         20: ("No code decoded", "Label missing, damaged, out of focus or wrong format: check label, focus, lighting."),
@@ -110,29 +222,27 @@ class CodeRead(BaseTool):
             raise ParamError(f"expected_regex is not a valid regular expression: {exc}") from exc
         region = self.region(ctx, img, out)
         gray = img.gray_u8(region.box)
-        found, used = [], ""
-        for name in PASSES:
-            if name == "plain":
-                view, scale = gray, 1.0
-            elif name == "clahe":
-                view, scale = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray), 1.0
-            elif name == "inverted":
-                view, scale = 255 - gray, 1.0
-            else:
-                view, scale = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC), 2.0
-            found = [b for b in zxingcpp.read_barcodes(view, formats=formats, try_invert=False) if b.valid]
-            if found:
-                used = name
-                break
+        anywhere = params["search"] == "anywhere"
+        decoded: list[tuple[Any, np.ndarray]] = []
+        used, tried = "", ["code candidates"] if anywhere else []
+        if anywhere:
+            decoded, used = search_codes(gray, formats)
+        if not decoded:
+            for name in PASSES:
+                if anywhere and name == "upscale2x" and gray.size > UPSCALE_MAX_PX:
+                    continue
+                tried.append(name)
+                view, scale = _pass_view(gray, name)
+                found = [b for b in zxingcpp.read_barcodes(view, formats=formats, try_invert=False) if b.valid]
+                if found:
+                    used = name
+                    decoded = [(b, (_corners(b) + 0.5) / scale - 0.5) for b in found]
+                    break
         x0, y0 = region.box[0], region.box[1]
-        decoded = []
-        for b in found:
-            corners = (_corners(b) + 0.5) / scale - 0.5
-            decoded.append((b, corners))
         decoded.sort(key=lambda item: (item[1][:, 1].min(), item[1][:, 0].min()))
         out.set("count", len(decoded))
         if not decoded:
-            raise ToolFailure(ToolStatus.NG, 20, "tried " + ", ".join(PASSES))
+            raise ToolFailure(ToolStatus.NG, 20, "tried " + ", ".join(tried))
         chosen = decoded[0]
         if pattern is not None:
             chosen = next((d for d in decoded if pattern.fullmatch(d[0].text)), decoded[0])
