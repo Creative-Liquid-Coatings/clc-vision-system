@@ -262,6 +262,9 @@ class PatternCount(BaseTool):
     inside the ROI counts, at any position and within +/- angle_range_deg of the template's rotation. So clips
     are found wherever they are on the part instead of in fixed spots; fixture the ROI to the part locator so it
     follows the part.
+    Several ids separated by commas (one taught example per look of the clip) count the union, each copy once,
+    under the example that matches it best. Needed when the copies look different to the camera: on the grey
+    arch liner the two U-nuts correlate only about 0.5 with each other (angle and light), each 1.0 with itself.
     Values: count, lowest_score (of the counted matches), positions ("x,y; ..." image px, top to bottom).
     Teach: exact count from the OK images (numeric rule).
     Reasons: 1 count out of limits -> clip or feature missing or extra (check the part); 94 model not taught;
@@ -274,7 +277,8 @@ class PatternCount(BaseTool):
     CATEGORY = "presence"
     DESCRIPTION = "Counts copies of a taught pattern (clips, fasteners) anywhere in the ROI."
     PARAMS = (
-        ParamSpec("model", "str", "", "Tool id of the locate.pattern tool whose taught template is counted"),
+        ParamSpec("model", "str", "", "Tool id(s) of the locate.pattern tool(s) holding the template; separate several "
+                  "taught examples with commas"),
         ParamSpec("min_score", "float", 0.6, "Least correlation (0-1) for a match to count", minimum=0.0,
                   maximum=1.0),
         ParamSpec("angle_range_deg", "float", 15.0, "Rotation range (+/-) around the template's rotation", "deg",
@@ -293,31 +297,41 @@ class PatternCount(BaseTool):
     DEFAULT_LIMITS = {"count": Limits(lo=1)}
 
     def evaluate(self, ctx: ToolContext, img: FrameImage, params: dict[str, Any], out: ResultBuilder) -> None:
-        model_id = params["model"]
-        if not model_id:
-            raise ParamError("param model must name the locate.pattern tool that holds the template")
-        res = template_resource(ctx.resources, model_id)
-        model = pattern_model(res, ctx.px_per_mm, params["angle_range_deg"], params["pyramid_levels"])
+        ids = [m.strip() for m in str(params["model"]).split(",") if m.strip()]
+        if not ids:
+            raise ParamError("param model must name the locate.pattern tool(s) that hold the template")
         region = self.region(ctx, img, out)
         x0, y0 = region.box[0], region.box[1]
-        matches = model.find(img.gray(region.box), max_matches=params["max_count"],
-                             max_candidates=params["max_count"])
+        gray = img.gray(region.box)
         mask = region.mask
-        kept = []
-        for match in matches:
-            if match.score < params["min_score"]:
-                continue
-            ix, iy = round(match.x), round(match.y)
-            if mask is not None and not (0 <= iy < mask.shape[0] and 0 <= ix < mask.shape[1] and mask[iy, ix]):
-                continue
-            kept.append(match)
-        kept.sort(key=lambda k: (k.y, k.x))
+        found: list[tuple[Any, Any]] = []
+        for model_id in ids:
+            res = template_resource(ctx.resources, model_id)
+            model = pattern_model(res, ctx.px_per_mm, params["angle_range_deg"], params["pyramid_levels"])
+            # drop=1.0 keeps weaker copies: min_score is the absolute floor
+            for match in model.find(gray, max_matches=params["max_count"], max_candidates=params["max_count"],
+                                    drop=1.0):
+                if match.score < params["min_score"]:
+                    continue
+                ix, iy = round(match.x), round(match.y)
+                if mask is not None and not (0 <= iy < mask.shape[0] and 0 <= ix < mask.shape[1] and mask[iy, ix]):
+                    continue
+                found.append((match, model))
+        found.sort(key=lambda f: -f[0].score)
+        kept: list[tuple[Any, Any]] = []
+        for match, model in found:                  # each copy once, under the example that matches it best
+            if all(math.hypot(match.x - k.x, match.y - k.y) > 0.5 * min(model.levels[0].radius, km.levels[0].radius)
+                   for k, km in kept):
+                kept.append((match, model))
+                if len(kept) == params["max_count"]:
+                    break
+        kept.sort(key=lambda f: (f[0].y, f[0].x))
         out.set("count", len(kept))
-        out.set("lowest_score", min((k.score for k in kept), default=0.0))
-        out.set("positions", "; ".join(f"{k.x + x0:.0f},{k.y + y0:.0f}" for k in kept))
-        w, h = model.size
-        ref = np.asarray(model.levels[0].ref)
-        corners = np.array([[-0.5, -0.5], [w - 0.5, -0.5], [w - 0.5, h - 0.5], [-0.5, h - 0.5]])
-        for i, k in enumerate(kept, 1):
+        out.set("lowest_score", min((k.score for k, _ in kept), default=0.0))
+        out.set("positions", "; ".join(f"{k.x + x0:.0f},{k.y + y0:.0f}" for k, _ in kept))
+        for i, (k, model) in enumerate(kept, 1):
+            w, h = model.size
+            ref = np.asarray(model.levels[0].ref)
+            corners = np.array([[-0.5, -0.5], [w - 0.5, -0.5], [w - 0.5, h - 0.5], [-0.5, h - 0.5]])
             outline = (corners - ref) @ _rotation(k.angle_deg).T + np.array([k.x + x0, k.y + y0])
             out.draw("polygon", outline, f"{i} {k.score:.2f}")

@@ -165,16 +165,19 @@ class PatternModel:
     def top_level(self) -> int:
         return len(self.levels) - 1
 
-    def find(self, image: np.ndarray, max_matches: int = 1, max_candidates: int = MAX_CANDIDATES) -> list[Match]:
+    def find(self, image: np.ndarray, max_matches: int = 1, max_candidates: int = MAX_CANDIDATES,
+             drop: float = CANDIDATE_DROP) -> list[Match]:
         """Best matches (sorted by score) of the template anywhere in 'image' (2-D grey). max_candidates bounds
-        the copies tracked through the pyramid: raise it to count many copies (presence.pattern_count)."""
+        the copies tracked through the pyramid: raise it to count many copies (presence.pattern_count). drop
+        discards candidates scoring that much below the best; counting passes 1.0 (keep all) and applies its own
+        absolute floor, because a copy seen at another angle or light scores well below the original."""
         img = np.ascontiguousarray(image, np.float32)
         pyramid = [img]
         for _ in range(self.top_level):
             pyramid.append(cv2.pyrDown(pyramid[-1]))
-        cands = self._top_candidates(pyramid[-1], max_candidates)
+        cands = self._top_candidates(pyramid[-1], max_candidates, drop)
         for level in range(self.top_level - 1, 0, -1):
-            cands = self._track(pyramid[level], level, cands, max_candidates)
+            cands = self._track(pyramid[level], level, cands, max_candidates, drop)
         cands = cands[:FINAL_CANDIDATES] if max_matches == 1 else cands
         matches = [m for m in (self._final(pyramid[0], c) for c in cands) if m is not None]
         matches.sort(key=lambda m: -m.score)
@@ -193,7 +196,8 @@ class PatternModel:
             return [0.0]
         return sorted({self._clamp(angle - step), self._clamp(angle), self._clamp(angle + step)})
 
-    def _top_candidates(self, top: np.ndarray, limit: int = MAX_CANDIDATES) -> list[tuple[float, float, float, float]]:
+    def _top_candidates(self, top: np.ndarray, limit: int = MAX_CANDIDATES,
+                        drop: float = CANDIDATE_DROP) -> list[tuple[float, float, float, float]]:
         factor = 2 ** self.top_level
         cands: list[tuple[float, float, float, float]] = []
         for angle, rot in zip(self.top_angles, self.top_rotated):
@@ -209,13 +213,13 @@ class PatternModel:
             for i in order:
                 origin = (np.array([xs[i], ys[i]], np.float64) + rot.offset) * factor
                 cands.append((float(origin[0]), float(origin[1]), angle, float(res[ys[i], xs[i]])))
-        return self._nms(cands, limit)
+        return self._nms(cands, limit, drop)
 
-    def _nms(self, cands: list[tuple[float, float, float, float]],
-             limit: int = MAX_CANDIDATES) -> list[tuple[float, float, float, float]]:
+    def _nms(self, cands: list[tuple[float, float, float, float]], limit: int = MAX_CANDIDATES,
+             drop: float = CANDIDATE_DROP) -> list[tuple[float, float, float, float]]:
         cands = sorted(cands, key=lambda c: -c[3])
         if cands:
-            cands = [c for c in cands if c[3] >= cands[0][3] - CANDIDATE_DROP]
+            cands = [c for c in cands if c[3] >= cands[0][3] - drop]
         min_dist = 0.5 * self.levels[0].radius
         kept: list[tuple[float, float, float, float]] = []
         for c in cands:
@@ -225,7 +229,8 @@ class PatternModel:
                     break
         return kept
 
-    def _track(self, image: np.ndarray, level: int, cands, limit: int = MAX_CANDIDATES):
+    def _track(self, image: np.ndarray, level: int, cands, limit: int = MAX_CANDIDATES,
+               drop: float = CANDIDATE_DROP):
         lev, factor = self.levels[level], 2 ** level
         out = []
         for x, y, angle, _score in cands:
@@ -236,7 +241,7 @@ class PatternModel:
                     best = (float(hit[0][0] * factor), float(hit[0][1] * factor), a, hit[1])
             if best is not None:
                 out.append(best)
-        return self._nms(out, limit)
+        return self._nms(out, limit, drop)
 
     def _final(self, image: np.ndarray, cand) -> Match | None:
         lev = self.levels[0]

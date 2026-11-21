@@ -80,3 +80,52 @@ def test_only_copies_inside_the_roi_count():
 def test_a_missing_model_is_an_error_not_a_pass():
     res = clips(program(model=""), scene(SPOTS))
     assert res.status == ToolStatus.ERROR
+
+
+
+# ------------------------------------------------------------- copies that look different to the camera
+def look_alike() -> np.ndarray:
+    """The same clip seen at another angle and light: narrower plate, lower hole (correlates about 0.67)."""
+    c = np.full((40, 52), 35, np.uint8)
+    cv2.rectangle(c, (10, 10), (41, 31), 200, -1)
+    cv2.fillPoly(c, [np.array([[20, 16], [34, 23], [20, 30]], np.int32)], 40)
+    return cv2.GaussianBlur(c, (0, 0), 1.0)
+
+
+def mixed_scene(seed: int = 5) -> np.ndarray:
+    img = scene([SPOTS[0]], seed)
+    v = look_alike()
+    h, w = v.shape
+    img[330 - h // 2:330 - h // 2 + h, 420 - w // 2:420 - w // 2 + w] = v
+    return img
+
+
+def examples_program(models: dict[str, tuple[int, int]], master: np.ndarray, **params) -> Program:
+    res: dict = {"templates": {}}
+    tools = []
+    for mid, (x, y) in models.items():
+        templ = master[y - 20:y + 20, x - 26:x + 26]
+        png = base64.b64encode(cv2.imencode(".png", templ)[1].tobytes()).decode()
+        res["templates"][mid] = {"png_b64": png, "ref_x": 25.5, "ref_y": 19.5, "px_per_mm": 1.0}
+        tools.append(tool(mid, "locate.pattern", roi_rect(x - 0.5, y - 0.5, 52, 40)).model_copy(update={"enabled": False}))
+    tools.append(tool("clips", "presence.pattern_count", WHOLE, params={"model": ", ".join(models), **params}))
+    return Program(number=7, name="clips", tools=tools, resources=res, cameras=[CameraRole(role="main")])
+
+
+def test_a_copy_that_looks_different_still_counts_down_to_min_score():
+    img = mixed_scene()
+    # the look-alike scores about 0.72: below best - 0.25, so the matcher used to drop it before min_score was
+    # applied. The corners of the plain label and of the edge highlight score about 0.53: min_score sits between.
+    loose = clips(examples_program({"clip_model": SPOTS[0][:2]}, img, min_score=0.6), img)
+    assert loose.values["count"] == 2 and 0.6 < loose.values["lowest_score"] < 0.75
+    strict = clips(examples_program({"clip_model": SPOTS[0][:2]}, img, min_score=0.8), img)
+    assert strict.values["count"] == 1
+
+
+def test_several_taught_examples_count_each_copy_once():
+    img = mixed_scene()
+    models = {"clip_a": SPOTS[0][:2], "clip_b": (420, 330)}
+    res = clips(examples_program(models, img, min_score=0.9), img)
+    assert res.status == ToolStatus.OK and res.values["count"] == 2 and res.values["lowest_score"] > 0.95
+    loose = clips(examples_program(models, img, min_score=0.6), img)
+    assert loose.values["count"] == 2                     # both examples see both copies: still 2, not 4
