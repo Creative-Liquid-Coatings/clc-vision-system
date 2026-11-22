@@ -5,6 +5,7 @@ from typing import Callable
 
 import numpy as np
 
+from ..cad.teach import teach_locate_cad
 from ..model.program import Program
 from ..tools.common import ParamError, ToolFailure
 from .contract import TeachOutcome
@@ -27,6 +28,8 @@ TEACHERS: dict[str, Callable[[TeachSession], TeachOutcome]] = {
     "color.area": teach_color_area,
     "code.read": teach_code,
     "compare.template": teach_compare,
+    "locate.cad": teach_locate_cad,
+    "inspect.silhouette": teach_generic,
 }
 TEACHABLE_TYPES = frozenset(TEACHERS)
 
