@@ -390,7 +390,7 @@ class ModbusPlcClient:
         with self._io:
             if self._mb is not None and zero_outputs:
                 try:
-                    self._out = {f.name: 0 for f in m.OUT_FIELDS if f.type != "BOOL"}
+                    self._out = {}       # every output 0: absent fields encode as 0 (arrays and text included)
                     self._flush("outputs to 0 (like a PLC going to Program mode)")
                 except PlcClientError as exc:
                     self.comm_errors.append(str(exc))

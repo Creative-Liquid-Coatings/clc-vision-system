@@ -93,6 +93,16 @@ def test_startup_handshake_echo_and_ng(bench):
             ("PLC->VIS", "ResultAck"), ("VIS->PLC", "Res.PartSeqEcho")} <= seen
 
 
+def test_close_with_zero_outputs_writes_an_all_zero_image(bench):
+    """2026-11-22 (live, lane B): close(zero_outputs=True) after a session raised TypeError on the array outputs
+    (encode() got 0 for a DINT[n] member), so the PLC never went to 'Program mode' cleanly."""
+    c = bench.client
+    assert c.startup(7, bench.sig).ok and c.outputs()["TriggerEnable"]
+    assert c.inspect().verdict == "PASS"
+    c.close(zero_outputs=True)
+    assert c._written == [0] * m.OUT_DINTS and not c.comm_errors
+
+
 def test_changeover_signature_check_and_recovery(bench):
     c = bench.client
     assert c.startup(7, bench.sig).ok
