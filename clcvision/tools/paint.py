@@ -223,7 +223,9 @@ def teach_entry(entries: list[PaintEntry], name: str, labs: np.ndarray, code: st
     out = [PaintEntry(**{**e.__dict__, "refs": [list(r) for r in e.refs]}) for e in entries]
     index = next((i for i, e in enumerate(out) if e.name.lower() == name.strip().lower()), None)
     old = out[index] if index is not None else None
+    count = len(labs)
     if append and old is not None and old.taught:
+        count += old.n                                  # stored refs are a reduced set: count what was measured
         labs = np.vstack([np.asarray(old.refs, np.float64), labs])
     mean = labs.mean(axis=0)
     spread = float(ciede2000(labs, mean[None, :]).max())
@@ -232,7 +234,7 @@ def teach_entry(entries: list[PaintEntry], name: str, labs: np.ndarray, code: st
     entry = PaintEntry(name.strip(), (code or (old.code if old else "")).strip(), kind,
                        [[round(float(v), 3) for v in r] for r in refs], round(tolerance, 3),
                        old.display_hex if old and old.display_hex else lab_to_hex(mean), True,
-                       int(len(labs)), source)
+                       int(count), source)
     if index is None:
         out.append(entry)
     else:
@@ -553,7 +555,7 @@ class ColorPaint(BaseTool):
         label_regex = None
         if params["label_regex"]:
             try:
-                label_regex = re.compile(params["label_regex"].upper())
+                label_regex = re.compile(params["label_regex"], re.IGNORECASE)   # never .upper(): \d would become \D
             except re.error as exc:
                 raise ParamError(f"label_regex is not a valid regular expression: {exc}") from exc
         region = self.region(ctx, img, out)
