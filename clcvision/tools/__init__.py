@@ -1,4 +1,4 @@
 """Inspection tools. Importing this package registers every tool type (lane N2 keeps the import list current)."""
 from .base import ToolContext, create, register, registered_types  # noqa: F401
 from . import circle, code, color, compare, edge, locate, presence, quality  # noqa: F401  (registration)
-from . import text  # noqa: F401  (registration; lane PAINT-OCR: text.read)
+from . import paint, text  # noqa: F401  (registration; lane PAINT-OCR: color.paint, text.read)
