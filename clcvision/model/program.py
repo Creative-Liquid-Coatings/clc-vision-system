@@ -78,9 +78,16 @@ class AimSpec(BaseModel):
     200 units on the ValueHD at zoom 12000, where the decodable window is only about 100 units wide.
     Pan/tilt geometry is measured on the overview image: the view centre moves pan_px_per_deg overview px to the
     right per +1 deg Pan, and tilt_px_per_deg overview px down per +1 deg Tilt (negative when +Tilt looks up).
+
+    Fixed taught target (added 2026-11-22 for fixture programs): with target_offset_mm set, the camera aims at that
+    point of the target tool's part frame (part mm, or px when the role is not calibrated) instead of the tool's
+    origin. With the locator as target_tool this is a spot taught once for a part type, such as a date sticker that
+    the overview cannot see: the locator's pose carries it to wherever the part sits, and a part that is not
+    located is never aimed at.
     """
     camera_role: str = "main"
     target_tool: str
+    target_offset_mm: tuple[float, float] | None = None   # fixed spot in the target tool's part frame; None = origin
     zoom: int = Field(ge=0)
     focus: int | None = None                  # manual focus at that zoom; None = leave the focus as it is
     focus_span: int = Field(default=150, ge=0)
@@ -98,6 +105,13 @@ class AimSpec(BaseModel):
     def _usable_scale(cls, value: float) -> float:
         if not math.isfinite(value) or abs(value) < 1e-3:
             raise ValueError("must be a finite, non-zero number of overview pixels per degree")
+        return value
+
+    @field_validator("target_offset_mm")
+    @classmethod
+    def _finite_offset(cls, value: tuple[float, float] | None) -> tuple[float, float] | None:
+        if value is not None and not all(math.isfinite(v) for v in value):
+            raise ValueError("must be two finite numbers (part x, y)")
         return value
 
 
@@ -147,6 +161,8 @@ class Program(BaseModel):
         for cam in data.get("cameras") or []:
             if cam.get("aim") is None:      # added 2026-11-21: programs without an aimed shot keep their signature
                 cam.pop("aim", None)
+            elif cam["aim"].get("target_offset_mm") is None:   # added 2026-11-22: likewise for aims at a tool origin
+                cam["aim"].pop("target_offset_mm", None)
         return json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
     def content_sha256(self) -> str:

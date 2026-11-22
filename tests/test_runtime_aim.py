@@ -19,7 +19,9 @@ from clcvision import engine
 from clcvision.acquisition.base import AppliedSettings, Frame, FrameStatus
 from clcvision.config import Settings
 from clcvision.model.camera import Binding, BindingState
-from clcvision.model.program import AimSpec, CameraRole, Program
+from clcvision.model.geometry import Pose2D
+from clcvision.model.program import AimSpec, CameraRole, Limits, Program
+from clcvision.model.results import ToolResult
 from clcvision.model.status import ToolStatus, TotalStatus
 from clcvision.runtime import aim as aimmod
 from clcvision.runtime.audit import AuditServiceImpl
@@ -462,3 +464,90 @@ def test_a_slow_camera_changeover_does_not_eat_the_inspection_budget(make_statio
     res = rig.station.trigger(user="alice")
     assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]   # was TIMEOUT
     assert res.timings_ms["settings"] >= 600
+
+
+
+# ------------------------------------------------------------------ fixture programs: fixed taught targets (2026-11-22)
+MARK_AT = (330.0, 120.0)          # a dark mark on the part: the fixture locator (locate.blob) finds the part by it
+LABEL_OFFSET = (LABEL_AT[0] - 329.5, LABEL_AT[1] - 119.5)       # taught: code label relative to the located mark
+SECOND_OFFSET = (SECOND_AT[0] - 329.5, SECOND_AT[1] - 119.5)    # taught: print-only sticker relative to the mark
+
+
+def fixture_world(mark: bool = True, shift: tuple[int, int] = (0, 0)) -> np.ndarray:
+    """The label world with a locator mark; shift = the whole part moved by (dx, dy) overview px."""
+    img = world(second_label=True)
+    if mark:
+        x, y = int(MARK_AT[0] * WORLD), int(MARK_AT[1] * WORLD)
+        img[y - 24:y + 24, x - 24:x + 24] = 10
+    return np.roll(img, (shift[1] * WORLD, shift[0] * WORLD), axis=(0, 1)) if shift != (0, 0) else img
+
+
+def fixture_program(**aim: Any) -> Program:
+    """No label search: the locator places both aimed shots (a code label and a sticker) at taught spots."""
+    locator = tool("locator", "locate.blob", roi_rect(MARK_AT[0], MARK_AT[1], 80, 80),
+                   params={"polarity": "dark", "threshold_mode": "fixed", "threshold": 30.0, "orientation": "none"})
+    read = tool("code", "code.read", WHOLE, camera_role="label",
+                params={"search": "anywhere", "formats": ["DataMatrix"], "expected_regex": r"PTZ-OK-\d{4}"})
+    paper = tool("sticker_paper", "presence.area", roi_rect((OV_W - 1) / 2.0, (OV_H - 1) / 2.0, 100, 40),
+                 camera_role="sticker", params={"mode": "bright", "threshold": 200.0},
+                 limits={"area_pct": Limits(lo=50.0)})
+    cams = [CameraRole(role="main", features=dict(HOME)),
+            CameraRole(role="label", aim=aim_spec(target_tool="locator", target_offset_mm=LABEL_OFFSET, **aim)),
+            CameraRole(role="sticker", aim=aim_spec(target_tool="locator", target_offset_mm=SECOND_OFFSET, **aim))]
+    return Program(number=34, name="Fixture", max_cycle_ms=60000, cameras=cams, tools=[locator, read, paper],
+                   resources={"regression": {"ok": [], "ng": []}})
+
+
+def test_target_point_carries_a_fixed_offset_through_the_locator_pose():
+    located = ToolResult("locator", ToolStatus.OK, pose=Pose2D(100.0, 50.0, 0.0, 2.0))
+    assert aimmod.target_point(located) == (100.0, 50.0)                      # no offset: the tool's origin
+    assert aimmod.target_point(located, (10.0, -5.0)) == (120.0, 40.0)        # 2 px per mm
+    turned = ToolResult("locator", ToolStatus.OK, pose=Pose2D(100.0, 50.0, np.pi / 2, 1.0))
+    x, y = aimmod.target_point(turned, (10.0, 0.0))
+    assert abs(x - 100.0) < 1e-9 and abs(y - 60.0) < 1e-9                    # a turned part turns the spot with it
+    assert aimmod.target_point(ToolResult("locator", ToolStatus.OK), (1.0, 1.0)) is None
+
+
+def test_aims_without_a_fixed_offset_keep_their_signature():
+    plain = ptz_program()
+    assert b"target_offset_mm" not in plain.canonical_json()
+    code_cam = plain.cameras[1]
+    fixed_cam = code_cam.model_copy(update={"aim": code_cam.aim.model_copy(update={"target_offset_mm": (5.0, 0.0)})})
+    fixed = plain.model_copy(update={"cameras": [plain.cameras[0], fixed_cam]})
+    assert b'"target_offset_mm":[5.0,0.0]' in fixed.canonical_json()
+    assert fixed.plc_signature() != plain.plc_signature()
+    with pytest.raises(pydantic.ValidationError):
+        aim_spec(target_offset_mm=(float("nan"), 0.0))
+
+
+def test_fixture_program_aims_at_both_taught_spots_in_one_trip(make_station):
+    rig = make_station(fixture_world(), fixture_program())
+    res = rig.station.trigger(user="alice")
+    tools = by_id(res)
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    assert tools["code"].values["text"] == TEXT
+    assert tools["sticker_paper"].values["area_pct"] > 80                   # the sticker fills the close-up centre
+    applied = rig.fleet.applied
+    zoomed = [i for i, a in enumerate(applied) if a.get("Zoom") == 12000]
+    assert [(applied[i]["Pan"], applied[i]["Tilt"]) for i in zoomed][::2] == [(-4, -2), (5, 2)]   # label, sticker
+    homes = [i for i, a in enumerate(applied) if a.get("Zoom") == 0 and "Width" not in a]
+    assert len(homes) == 1 and homes[0] > zoomed[-1]                        # no trip home between the two spots
+    assert set(res.evidence) >= {"main", "label", "sticker"}
+    assert res.timings_ms["aim_label"] > 0 and res.timings_ms["aim_sticker"] > 0
+
+
+def test_fixture_aims_follow_the_part_where_the_locator_finds_it(make_station):
+    rig = make_station(fixture_world(shift=(30, 0)), fixture_program())    # the part sits 30 px to the right
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    zoomed = [a for a in rig.fleet.applied if a.get("Zoom") == 12000]
+    assert (zoomed[0]["Pan"], zoomed[0]["Tilt"]) == (-3, -2)               # (130 + 30 - 239.5) / 30 px per degree
+
+
+def test_fixture_without_the_part_is_ng_and_never_moves(make_station):
+    rig = make_station(fixture_world(mark=False), fixture_program())
+    res = rig.station.trigger(user="alice")
+    tools = by_id(res)
+    assert res.total == TotalStatus.NG and res.first_fail == "locator"
+    assert tools["code"].status == ToolStatus.NOT_EXECUTED and tools["sticker_paper"].status == ToolStatus.NOT_EXECUTED
+    assert not any(a.get("Zoom") == 12000 for a in rig.fleet.applied)

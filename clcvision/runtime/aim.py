@@ -83,12 +83,16 @@ def target_ok(result: ToolResult) -> bool:
                                               and result.values.get("judgement") == "OK")
 
 
-def target_point(result: ToolResult) -> tuple[float, float] | None:
-    """Image position (overview px) the camera should turn to: the target tool's pose."""
+def target_point(result: ToolResult, offset: tuple[float, float] | None = None) -> tuple[float, float] | None:
+    """Image position (overview px) the camera should turn to: the target tool's pose, or the fixed spot offset (part
+    frame of that pose, AimSpec.target_offset_mm) carried through it."""
     pose = result.pose
     if pose is None:
         return None
-    return float(pose.x), float(pose.y)
+    if offset is None:
+        return float(pose.x), float(pose.y)
+    x, y = pose.apply([offset])[0]
+    return float(x), float(y)
 
 
 def aim_angles(aim: AimSpec, home: dict[str, Any], target_px: tuple[float, float],

@@ -788,7 +788,7 @@ class StationServiceImpl:
             target = found.get(aim.target_tool)
             if target is None or not target_ok(target):
                 continue                       # nothing to aim at: the executor reports this role's tools
-            point = target_point(target)
+            point = target_point(target, aim.target_offset_mm)
             home = cams.get(aim.camera_role)
             if point is None or home is None or aim.camera_role not in images:
                 problems.append(reason(4002, NR_FAULT, f"Aim target '{aim.target_tool}' gives no position on role "
