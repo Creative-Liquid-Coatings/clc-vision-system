@@ -84,8 +84,9 @@ def test_suggestion_halfway_when_good_and_bad_separate():
     s = suggest_side("lo", [float(v) for v in GOOD], [100.0, 140.0, 160.0, 900.0], 1800.0)
     assert s["available"] and s["separated"]
     assert s["bad_edge"] < s["suggested"] < s["good_edge"]
-    assert s["margin_to_ok"] == pytest.approx(s["good_edge"] - s["suggested"])
-    assert s["margin_to_ng"] == pytest.approx(s["suggested"] - s["bad_edge"])
+    # reported values are rounded to 5 significant digits for display
+    assert s["margin_to_ok"] == pytest.approx(s["good_edge"] - s["suggested"], rel=1e-3)
+    assert s["margin_to_ng"] == pytest.approx(s["suggested"] - s["bad_edge"], rel=1e-3)
     assert s["ok_rejected_by_suggestion"] == 0 and s["ng_missed_by_suggestion"] == 0
     assert s["ok_beyond_current"] == 0 and s["current_margin_to_ok"] > 0
 
