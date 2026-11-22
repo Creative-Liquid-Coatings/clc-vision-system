@@ -204,9 +204,14 @@ class AimShooter:
         if frame is None:
             return f"the camera of role '{role}' was still moving {waited:.0f} ms after returning from an aimed shot"
         features = home_controls(current if current else home.features)   # still now: confirm it is home
-        applied = self._fleet.apply_profile(self._station, role, CameraProfile(
-            role=role, imaging_class=home.imaging_class, features=features, strobe=home.strobe))
+        profile = CameraProfile(role=role, imaging_class=home.imaging_class, features=features, strobe=home.strobe)
+        applied = self._fleet.apply_profile(self._station, role, profile)
         missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
+        edited = any(features.get(k) != home.features.get(k) for k in HOME_KEYS if k in features)
+        if missed and edited and self.settle(role):
+            # the program's own view was edited since the last aimed shot: the camera was on its way there
+            applied = self._fleet.apply_profile(self._station, role, profile)
+            missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
         if missed:
             return f"the camera of role '{role}' did not return to " + _describe(missed)
         if overshoot and "Focus" in features:

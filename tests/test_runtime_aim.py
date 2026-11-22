@@ -574,3 +574,21 @@ def test_an_edited_drafts_camera_settings_are_written_before_the_next_grab(make_
     zoom_in = next(i for i, a in enumerate(applied) if a.get("Zoom") == 12000)       # the aimed shot: after the grab
     exposures = [a["ExposureTime"] for a in applied[:zoom_in] if "ExposureTime" in a]
     assert exposures and exposures[-1] == 2500.0, exposures                          # the overview used the edit
+
+
+def test_an_edited_home_view_is_reached_before_the_next_grab(make_station):
+    """The armed draft's overview view (Pan) is edited in Program Studio while the camera is returning from an aimed
+    shot (no re-arm): the next trigger lets the camera get to the new view instead of failing once with 'did not
+    return to Pan ...'."""
+    program = ptz_program()
+    rig = make_station(world(), program)
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK            # leaves a return trip pending
+    edited = rig.programs.get(program.number, 1).model_copy(deep=True)
+    edited.cameras[0].features["Pan"] = 3
+    rig.programs.save_draft(edited, "alice")                                   # same number and revision
+    first = len(rig.fleet.applied)
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    applied = rig.fleet.applied[first:]
+    zoom_in = next(i for i, a in enumerate(applied) if a.get("Zoom") == 12000)
+    assert [a["Pan"] for a in applied[:zoom_in] if a.get("Zoom") == 0][-1] == 3     # the overview from the new view
