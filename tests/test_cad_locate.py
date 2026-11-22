@@ -7,7 +7,15 @@ import pytest
 
 from clcvision.engine import execute, teach_tool
 from clcvision.model.status import ToolStatus
-from clcvision.testing.cad import LH, RH, cad_program, image, make_library, polygon_iou, poses
+from clcvision.testing.cad import (
+    LH,
+    RH,
+    cad_program,
+    image,
+    make_library,
+    polygon_iou,
+    poses,
+)
 from clcvision.testing.programs import with_outcome
 from clcvision.tools.base import create
 from clcvision.tools.common import TOOL_CLASSES
@@ -127,4 +135,19 @@ def test_teach_needs_an_roi_round_the_part(lib_dir, rh_img):
     spec = prog.tool("cad").model_copy(update={"roi": roi_rect(960, 540, 1920, 1080)})
     prog = prog.model_copy(update={"tools": [spec]})
     with pytest.raises(TeachError, match="ROI"):
+        teach_tool(prog, "cad", [{"main": rh_img}])
+
+
+def test_teach_refuses_a_drawing_that_does_not_line_up(lib_dir, rh_img):
+    """A wrong view must not be taught with lowered limits: the CAD-only search on a cluttered bench, or a wrong
+    pose hint, is refused with an actionable message instead."""
+    from clcvision.engine import TeachError
+    prog = cad_program(lib_dir, silhouette=False)
+    res = dict(prog.resources)
+    res.pop("cad_views")
+    wrong = dict(poses()["rh_good"]["cad_pose"])
+    wrong["rvec"] = [wrong["rvec"][0] + 1.2, wrong["rvec"][1] - 0.9, wrong["rvec"][2]]      # a very different view
+    res["cad"] = {**res["cad"], "pose_hints": {RH: wrong}}
+    prog = prog.model_copy(update={"resources": res})
+    with pytest.raises(TeachError, match="pose hint|line up|fits the part poorly"):
         teach_tool(prog, "cad", [{"main": rh_img}])

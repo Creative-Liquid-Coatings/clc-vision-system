@@ -20,8 +20,21 @@ from ..model.geometry import Pose2D
 from ..model.program import Limits
 from ..model.status import ToolStatus
 from .base import ToolContext
-from .common import (R_NOT_TAUGHT, BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure, ValueSpec,
-                     clip_polygon, polygon_area, region_from_polygon, register_tool, roi_polygon)
+from .common import (
+    R_NOT_TAUGHT,
+    BaseTool,
+    FrameImage,
+    ParamError,
+    ParamSpec,
+    ResultBuilder,
+    ToolFailure,
+    ValueSpec,
+    clip_polygon,
+    polygon_area,
+    region_from_polygon,
+    register_tool,
+    roi_polygon,
+)
 
 R_NOT_FOUND = 20
 R_WRONG_PART = 21
@@ -286,7 +299,7 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
         crop = (crop.astype(np.float32) / 257.0 + 0.5).astype(np.uint8)
     if crop.ndim == 2:
         crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
-    sw, sh = max(8, int(round((x1 - x0) * k))), max(8, int(round((y1 - y0) * k)))
+    sw, sh = max(8, round((x1 - x0) * k)), max(8, round((y1 - y0) * k))
     small = cv2.resize(crop, (sw, sh), interpolation=cv2.INTER_AREA)
     kx, ky = sw / (x1 - x0), sh / (y1 - y0)
     p_small = (poly - np.array([x0 - 0.5, y0 - 0.5])) * np.array([kx, ky]) - 0.5
@@ -317,7 +330,7 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
         raise ToolFailure(ToolStatus.ERROR, 92, f"silhouette segmentation failed: {exc}") from exc
     observed = (((labels == cv2.GC_FGD) | (labels == cv2.GC_PR_FGD)) & near).astype(np.uint8) * 255
     observed = cv2.morphologyEx(observed, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    n, comp_labels, st, _ = cv2.connectedComponentsWithStats(observed, connectivity=8)
+    n, comp_labels, _st, _ = cv2.connectedComponentsWithStats(observed, connectivity=8)
     keep = np.zeros(n, bool)
     keep[np.unique(comp_labels[core & (comp_labels > 0)])] = True
     keep[0] = False
@@ -334,7 +347,7 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
             qs = (np.asarray(q, np.float64).reshape(-1, 2) - np.array([x0 - 0.5, y0 - 0.5])) * np.array([kx, ky]) - 0.5
             if len(qs) >= 3:
                 cv2.fillPoly(skip, [np.round(qs * 16).astype(np.int32)], 255, cv2.LINE_8, 4)
-        r = max(1, int(round(tol)))
+        r = max(1, round(tol))
         skip = cv2.dilate(skip, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
         judged &= skip == 0
     missing = (exp_b & ~obs_b & (inside_d > tol) & judged).astype(np.uint8)

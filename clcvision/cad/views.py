@@ -52,7 +52,7 @@ def view_entry(resources: dict[str, Any], tool_id: str) -> dict[str, Any]:
         raise ValueError("taught CAD view has no valid px_per_mm")
     for v in entry["views"]:
         if not isinstance(v, dict) or not isinstance(v.get("part_number"), str):
-            raise ValueError("taught CAD view without a part number")
+            raise ValueError("taught CAD view without a part number")  # noqa: TRY004
         _points(v.get("outline"), "outline", 8)
         _points([v.get("ref")], "ref", 1)
     return entry

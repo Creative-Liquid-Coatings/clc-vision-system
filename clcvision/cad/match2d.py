@@ -21,8 +21,8 @@ with a shape-based matcher of the kind used by commercial vision libraries:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Sequence
 
 import cv2
 import numpy as np
@@ -241,8 +241,8 @@ def _coarse(feat: Features, models: Sequence[OutlineModel], level: int, box: tup
     z = feat.complex_blurred(level)
     f = 0.5 ** level
     h, w = z.shape
-    bx0, by0, bx1, by1 = (int(math.floor(box[0] * f)), int(math.floor(box[1] * f)),
-                          int(math.ceil(box[2] * f)), int(math.ceil(box[3] * f)))
+    bx0, by0, bx1, by1 = (math.floor(box[0] * f), math.floor(box[1] * f),
+                          math.ceil(box[2] * f), math.ceil(box[3] * f))
     bx0, by0 = max(0, bx0), max(0, by0)
     bx1, by1 = min(w, max(bx0 + 1, bx1)), min(h, max(by0 + 1, by1))
     out: list[Candidate] = []
@@ -251,7 +251,7 @@ def _coarse(feat: Features, models: Sequence[OutlineModel], level: int, box: tup
         wx0, wy0 = int(max(0, bx0 - r)), int(max(0, by0 - r))
         wx1, wy1 = int(min(w, bx1 + r)), int(min(h, by1 + r))
         win = z[wy0:wy1, wx0:wx1]
-        pad = int(math.ceil(r)) + 1
+        pad = math.ceil(r) + 1
         shape = (_fft.next_fast_len(win.shape[0] + pad) if hasattr(_fft, "next_fast_len") else win.shape[0] + pad,
                  _fft.next_fast_len(win.shape[1] + pad) if hasattr(_fft, "next_fast_len") else win.shape[1] + pad)
         big = np.zeros(shape, np.complex64)
@@ -380,13 +380,13 @@ def locate(feat: Features, models: Sequence[OutlineModel], window: SearchWindow,
     r_c = radius * 0.5 ** coarse_level
     step_deg = math.degrees(1.6 / max(r_c, 8.0))
     rng = float(min(180.0, max(0.0, window.angle_range_deg)))
-    n_t = max(1, int(math.ceil(2 * rng / step_deg)) + (0 if rng >= 180.0 else 1))
+    n_t = max(1, math.ceil(2 * rng / step_deg) + (0 if rng >= 180.0 else 1))
     if rng >= 180.0:
         thetas = np.radians(window.angle_center_deg + np.arange(n_t) * 360.0 / n_t - 180.0)
     else:
         thetas = np.radians(window.angle_center_deg + np.linspace(-rng, rng, n_t))
     s_step = 1.6 / max(r_c, 8.0)
-    n_s = max(1, int(math.ceil(math.log(window.scale_hi / window.scale_lo) / s_step)) + 1)
+    n_s = max(1, math.ceil(math.log(window.scale_hi / window.scale_lo) / s_step) + 1)
     scales = np.exp(np.linspace(math.log(window.scale_lo), math.log(window.scale_hi), n_s))
     cands = _coarse(feat, models, coarse_level, window.box, thetas, scales, keep)
     levels = list(range(coarse_level - 1, final_level - 1, -1)) or [final_level]

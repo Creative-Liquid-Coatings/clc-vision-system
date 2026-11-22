@@ -30,7 +30,7 @@ class CameraPose:
         return {"rvec": [float(v) for v in self.rvec], "tvec": [float(v) for v in self.tvec], "f": float(self.f)}
 
     @staticmethod
-    def from_dict(d: dict[str, Any]) -> "CameraPose":
+    def from_dict(d: dict[str, Any]) -> CameraPose:
         r = [float(v) for v in d["rvec"]]
         t = [float(v) for v in d["tvec"]]
         f = float(d["f"])
@@ -41,7 +41,7 @@ class CameraPose:
     def rotation(self) -> np.ndarray:
         return cv2.Rodrigues(np.asarray(self.rvec, np.float64))[0]
 
-    def mirrored(self, axis: int) -> "CameraPose":
+    def mirrored(self, axis: int) -> CameraPose:
         """Pose that shows the mirror-image model (model axis 'axis' negated) as the horizontal mirror image of this
         view (about the principal point): R' = Fx R D, t' = Fx t with Fx = diag(-1, 1, 1), D = model reflection."""
         fx = np.diag([-1.0, 1.0, 1.0])
@@ -97,7 +97,7 @@ def silhouette_mask(model: CadModel, pose: CameraPose, size: tuple[int, int], sc
 
     box (x0, y0, x1, y1, in the reduced image) restricts the raster to a window; the part may extend beyond it.
     """
-    w, h = int(round(size[0] * scale)), int(round(size[1] * scale))
+    w, h = round(size[0] * scale), round(size[1] * scale)
     x0, y0, x1, y1 = box if box is not None else (0, 0, w, h)
     out = np.zeros((y1 - y0, x1 - x0), np.uint8)
     found = silhouette_edges(model, pose)

@@ -199,7 +199,7 @@ def _fit(model: CadModel, pose: CameraPose, distance: np.ndarray, size: tuple[in
         if bpts is None:
             break
 
-        def residual(q: np.ndarray) -> np.ndarray:
+        def residual(q: np.ndarray, bpts: np.ndarray = bpts) -> np.ndarray:
             uv = project(bpts, CameraPose(tuple(q[:3]), tuple(q[3:]), f), size, scale)
             if not np.isfinite(uv).all():
                 return np.full(len(bpts), clip)

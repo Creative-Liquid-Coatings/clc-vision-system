@@ -5,7 +5,13 @@ import time
 import numpy as np
 import pytest
 
-from clcvision.cad.model import CadLibrary, CadModelError, edge_topology, load_model, mirror_axis
+from clcvision.cad.model import (
+    CadLibrary,
+    CadModelError,
+    edge_topology,
+    load_model,
+    mirror_axis,
+)
 from clcvision.cad.render import CameraPose, project, silhouette_mask
 from clcvision.testing.cad import FIXTURES, LH, RH, make_library, polygon_iou, poses
 

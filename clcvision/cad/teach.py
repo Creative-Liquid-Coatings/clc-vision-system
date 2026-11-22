@@ -8,8 +8,8 @@
    view showing it in the same presentation: for a mirror-image twin (LH <-> RH) the mirrored pose, which renders
    as the mirror image of the taught outline; otherwise the same pose.
 3. Run the tool on all OK / NG images: the pose hint is where OK parts lie; score and contrast limits come from the
-   OK scores (like locate.pattern: min(OK) minus a margin), hand_margin gets a lower limit when the OK images
-   separate the hands clearly.
+   OK scores (like locate.pattern: min(OK) minus a margin); hand_margin is reported (warning when the OK images
+   do not separate the hands clearly) - expected_part rejects the other hand.
 """
 from __future__ import annotations
 
@@ -20,12 +20,24 @@ import cv2
 import numpy as np
 
 from ..engine.contract import TeachOutcome
-from ..engine.teach_core import TeachError, TeachSession, build_report, merged_entry, verify
+from ..engine.teach_core import (
+    TeachError,
+    TeachSession,
+    build_report,
+    merged_entry,
+    verify,
+)
 from ..model.program import Limits
 from ..model.status import ToolStatus
 from ..tools.common import FrameImage, parse_params, region_from_polygon, roi_polygon
 from . import views as cadviews
-from .match2d import Features, SearchWindow, build_outline_model, locate, polygon_centroid
+from .match2d import (
+    Features,
+    SearchWindow,
+    build_outline_model,
+    locate,
+    polygon_centroid,
+)
 from .model import CadModelError, mirror_axis
 from .register import RegistrationError, candidate_poses, edge_refine, segment_part
 from .render import CameraPose, project, render_outline
@@ -164,6 +176,17 @@ def teach_locate_cad(session: TeachSession) -> TeachOutcome:
     if wrong:
         warnings.append(f"OK image(s) {wrong} look like another drawing than {taught_part} - check those parts")
     good = [f for f in ok if f["part_number"] == taught_part] or ok
+    # refuse instead of teaching a wrong view: on a cluttered bench the CAD-only view search can settle on a view
+    # that fits background edges somewhere else; such a teach would "pass" with low limits and locate nothing real
+    first_found = next((f for f in ok if f["image"] == first.index), None)
+    median_score = float(np.median([float(f["score"]) for f in good]))
+    inside_roi = first_found is not None and box[0] <= first_found["x_px"] <= box[2] and \
+        box[1] <= first_found["y_px"] <= box[3]
+    if median_score < 0.6 or not inside_roi:
+        raise TeachError("teach-cad-fit", f"the drawing does not line up with the OK parts (pose from {how}, median "
+                         f"score {median_score:.2f}, found {'inside' if inside_roi else 'outside'} the ROI on image #1)",
+                         "Give a pose hint (resources cad.pose_hints, e.g. the original station's cad_pose), draw the "
+                         "ROI tightly round the part on a plain background, or check the part number.")
     ang = np.radians([f["angle_deg"] for f in good])
     hint_pose = {"x": float(np.median([f["x_px"] for f in good])), "y": float(np.median([f["y_px"] for f in good])),
                  "angle_deg": float(math.degrees(math.atan2(np.sin(ang).mean(), np.cos(ang).mean()))),
@@ -179,10 +202,11 @@ def teach_locate_cad(session: TeachSession) -> TeachOutcome:
     margins = [float(f["hand_margin"]) for f in good]
     limits["score"] = Limits(lo=round(max(0.4, min(scores) - 0.08), 4))
     limits["contrast"] = Limits(lo=round(max(0.25, min(contrasts) - 0.15), 4))
+    # hand_margin stays report-only: a part partly out of frame fits both hands about equally, and a margin limit
+    # would then fail the locator instead of letting inspect.silhouette report "out of view". Use expected_part to
+    # reject the other hand.
     if len(views) > 1:
-        if min(margins) >= 0.05:
-            limits["hand_margin"] = Limits(lo=round(min(margins) * 0.4, 4))
-        else:
+        if min(margins) < 0.05:
             warnings.append(f"left / right hand are close on OK images (hand margin {min(margins):.3f}): "
                             "add a feature check that tells the hands apart")
     new_params = dict(spec.params)
@@ -194,7 +218,7 @@ def teach_locate_cad(session: TeachSession) -> TeachOutcome:
     verification = verify(session, new_spec, resources)
     values = {"score": {"ok": scores, "ng": [f["score"] for f in found["ng"]], "lo": limits["score"].lo},
               "contrast": {"ok": contrasts, "lo": limits["contrast"].lo},
-              "hand_margin": {"ok": margins, "lo": limits["hand_margin"].lo if "hand_margin" in limits else None}}
+              "hand_margin": {"ok": margins, "lo": None}}
     report = build_report(session, new_spec, verification, values, warnings, min_ok=1,
                           cad={"taught_part": taught_part, "pose_from": how, "fit": round(rank, 3),
                                "registration": reg_info, "candidates": [(s[1], round(s[0], 3)) for s in scored],
@@ -247,4 +271,4 @@ def teach_silhouette(session: TeachSession) -> TeachOutcome:
     return TeachOutcome(spec=new_spec, resources={"silhouette_ignore": ignore}, report=report)
 
 
-__all__ = ["teach_locate_cad", "teach_silhouette", "ToolStatus"]
+__all__ = ["ToolStatus", "teach_locate_cad", "teach_silhouette"]

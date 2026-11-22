@@ -116,3 +116,35 @@ The check works at work_px (default 520 px for the part's longer side) and takes
   outline. Teach a separate tool or program for each presentation.
 * Teach without a pose hint relies on GrabCut seeded by the ROI. Draw the ROI tightly round the part. If the
   report shows a low "fit", give a pose hint or re-teach on a cleaner image.
+
+## Proof on the original station's samples (neo-assets/samples, 2026-11-21)
+The scripts are in the lane's scratch folder and are not committed. The numbers below come from them.
+* Program: locate.cad (part_numbers PT01356769 RH and PT01356768 LH, ROI round the part on the first image) plus
+  inspect.silhouette fixtured on it, px_per_mm 1. Taught on 6 Half Dome good RH captures. The pose hint is the
+  original's recorded cad_pose of the first capture.
+* **Location vs the original's recorded pose** (Half Dome good, 14 captures): the hand matched the original 14/14
+  (12 RH lying, 2 LH mirrored, 1 LH standing upright). Overlap (IoU) of our drawing outline with the original's
+  part polygon: median 0.968 (range 0.841-0.983). For the 11 RH lying captures: median 0.976, minimum 0.908.
+  Centroid offset: median 32 px on 1920 px frames. The upright capture (another 3D view) still located: IoU
+  0.84, angle about 60 deg.
+* **LH / RH:** Half Dome bad captures where the original recorded a hand: 8/8 agree. The other recipes (Glacier
+  White, Fender, AUTO-*): 9/9 agree. The hand margin is median 0.33 on goods (0.15 minimum).
+* **Time per image** (1920 x 1080 BGR, this PC): cold full search (+/-180 deg, 0.9-1.1 scale, both hands) median
+  1.48 s (1.26-1.62). With the taught pose hint: median 231 ms (199-307 when the part is where it was taught).
+  The original recorded 2-40 s for its registration. Teach: 12 s with a pose hint, about 20 s CAD-only.
+* **Silhouette** (taught on the same 6 RH goods; about 9 % of the outline learned as not judged):
+  * Every RH good passes.
+  * Synthetic short shot (2.4-2.5 % of the part cut off at the far corner, painted over with background):
+    flagged on 3 of 4 images, with the largest missing region 40-90 px from the cut.
+  * The miss (65e7f82b) gave 0.16 % missing: the cut fell where teach had learned "not judged" area.
+  * Partial view (part moved 25-33 % out of frame): the locator still finds it (visible_pct 75-79), and the
+    silhouette check reports reason 1, out_of_view_pct 12-16 % - not a short shot.
+  * The LH goods fail the silhouette check (12-16 % missing) because the not-judged regions were taught on RH
+    images only. Teach the silhouette with OK images of every hand.
+  * The Half Dome "bad" captures are clip / registration failures, not mould defects, so the silhouette check
+    is not expected to reject them.
+* **CAD-only teach (no pose hint)** on this bench: GrabCut leaks into the brown cabinet behind the grey part, so
+  the view search picked a wrong view (fit 0.63). Teach now refuses this case (median OK score < 0.6, or the
+  part found outside the ROI) instead of teaching a wrong view. Give a pose hint, or teach on a plain matt
+  background.
+

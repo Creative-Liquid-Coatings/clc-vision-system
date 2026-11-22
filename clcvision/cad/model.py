@@ -65,7 +65,7 @@ class CadModel:
 
     def summary(self) -> dict[str, Any]:
         return {"part_number": self.part_number, "hand": self.hand, "revision": self.revision,
-                "vertices": int(len(self.vertices)), "triangles": int(len(self.faces)), "holes": len(self.holes),
+                "vertices": len(self.vertices), "triangles": len(self.faces), "holes": len(self.holes),
                 "extent_mm": round(self.extent_mm, 1), "mesh_sha256": self.mesh_sha256}
 
 

@@ -88,7 +88,7 @@ def cut_corner(img: np.ndarray, outline: np.ndarray, radius: int = 70) -> tuple[
     c = outline.mean(axis=0)
     far = outline[np.argmax(np.linalg.norm(outline - c, axis=1))]
     mask = np.zeros(img.shape[:2], np.uint8)
-    cv2.circle(mask, (int(round(far[0])), int(round(far[1]))), radius, 255, -1)
+    cv2.circle(mask, (round(far[0]), round(far[1])), radius, 255, -1)
     part = np.zeros(img.shape[:2], np.uint8)
     cv2.fillPoly(part, [np.rint(outline).astype(np.int32)], 255)
     cut = cv2.bitwise_and(mask, cv2.dilate(part, np.ones((15, 15), np.uint8)))
