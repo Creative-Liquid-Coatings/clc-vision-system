@@ -271,3 +271,43 @@ def register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int],
         raise RegistrationError(f"the drawing does not fit the part (best silhouette overlap {iou:.2f})")
     return Registration(pose, iou, fit_px, (time.perf_counter() - t0) * 1000.0,
                         {"hypotheses": tried, "from_hint": hint is not None})
+
+
+def candidate_poses(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int], focal: float,
+                    keep: int = 5, mask: np.ndarray | None = None) -> list[CameraPose]:
+    """Several plausible rigid poses (view search on the segmented part, each pulled onto the segmentation once).
+
+    The segmentation can leak into background of a similar colour, so the best silhouette overlap is not always the
+    right view; the caller ranks these candidates by how well their outline lies on real image edges."""
+    h, w = image.shape[:2]
+    size = (w, h)
+    observed = mask if mask is not None else segment_part(image, box)
+    if int((observed > 0).sum()) < 0.002 * w * h:
+        raise RegistrationError("no part found inside the search area (segmentation is empty)")
+    scale = 0.5
+    obs_small = cv2.resize(observed, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_NEAREST)
+    edge = cv2.morphologyEx(obs_small, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    dist_mask = cv2.GaussianBlur(cv2.distanceTransform(255 - edge, cv2.DIST_L2, 3), (0, 0), 1.0)
+    out = []
+    for hyp in hypotheses(model, observed, focal, size, keep=keep):
+        out.append(_fit(model, hyp["pose"], dist_mask, size, scale, rounds=1, clip=60.0))
+    return out
+
+
+def edge_refine(image: np.ndarray, model: CadModel, pose: CameraPose, box: tuple[int, int, int, int],
+                rounds: int = 2) -> CameraPose:
+    """Pull the silhouette boundary onto Canny edges inside the (slightly grown) search area."""
+    h, w = image.shape[:2]
+    scale = 0.5
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    small = cv2.resize(cv2.GaussianBlur(gray, (0, 0), 1.2), (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    edges = cv2.Canny(small, 30, 90)
+    keep = np.zeros_like(edges)
+    x0, y0, x1, y1 = (int(v * scale) for v in box)
+    keep[max(0, y0 - 10):y1 + 10, max(0, x0 - 10):x1 + 10] = 255
+    # only edges near the current outline: the band follows the pose, so clutter far away cannot pull it
+    sil = silhouette_mask(model, pose, (w, h), scale)
+    band = cv2.dilate(cv2.morphologyEx(sil, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)), np.ones((21, 21), np.uint8))
+    edges[(keep == 0) | (band == 0)] = 0
+    dist = cv2.distanceTransform(255 - edges, cv2.DIST_L2, 3)
+    return _fit(model, pose, dist, (w, h), scale, rounds=rounds, clip=8.0)

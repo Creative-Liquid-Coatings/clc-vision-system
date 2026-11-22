@@ -231,7 +231,8 @@ class Candidate:
 
     @property
     def rank(self) -> float:
-        return 0.6 * self.support + 0.4 * self.contrast
+        # a sliver of outline at the image border can fit anything: rank falls off below 60 % visible
+        return (0.6 * self.support + 0.4 * self.contrast) * min(1.0, self.visible / 0.6)
 
 
 def _coarse(feat: Features, models: Sequence[OutlineModel], level: int, box: tuple[float, float, float, float],
@@ -344,7 +345,9 @@ def _verify(feat: Features, model: OutlineModel, cand: Candidate, level: int) ->
         qq = q + o * n
         v = _sample(a, qq) * c2[0] + _sample(b, qq) * s2[0]
         best = np.maximum(best, v)
-    support = float(np.mean((best > 0.5) & inside))
+    # judged over the visible part of the outline: a part partly out of frame is still located (with visible < 1),
+    # so the silhouette check can report "out of view" instead of the locator failing or a short shot
+    support = float(np.mean((best > 0.5)[inside])) if inside.any() else 0.0
     lab = feat.lab(level)
     d = max(2.0, 4.0 * f * 2)
     lin = _sample(lab, q - d * n)
@@ -352,7 +355,7 @@ def _verify(feat: Features, model: OutlineModel, cand: Candidate, level: int) ->
     okc = inside & (q[:, 0] - d * abs(n[:, 0]) >= 0) & (q[:, 0] + d * abs(n[:, 0]) <= w - 1)
     diff = lin - lout
     step = np.sqrt((0.5 * diff[:, 0]) ** 2 + diff[:, 1] ** 2 + diff[:, 2] ** 2)
-    contrast = float(np.mean((step >= 6.0) & okc))
+    contrast = float(np.mean((step >= 6.0)[okc])) if okc.any() else 0.0
     cand.support, cand.contrast, cand.visible = support, contrast, float(inside.mean())
     return cand
 

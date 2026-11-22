@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import cv2
 import numpy as np
 
 from ..engine.contract import TeachOutcome
@@ -26,7 +27,7 @@ from ..tools.common import FrameImage, parse_params, region_from_polygon, roi_po
 from . import views as cadviews
 from .match2d import Features, SearchWindow, build_outline_model, locate, polygon_centroid
 from .model import CadModelError, mirror_axis
-from .register import RegistrationError, register
+from .register import RegistrationError, candidate_poses, edge_refine, segment_part
 from .render import CameraPose, project, render_outline
 
 
@@ -93,24 +94,40 @@ def teach_locate_cad(session: TeachSession) -> TeachOutcome:
             raise TeachError("teach-cad-hint", f"pose hint of {taught_part} is invalid: {exc}",
                              "Fix resources cad.pose_hints.") from exc
     focal = params["focal_px"] or (hint.f if hint else 0.615 * w)
-    candidates: list[tuple[str, CameraPose, dict[str, Any]]] = []
+    feat = Features(image)
+    scored: list[tuple[float, str, CameraPose, dict[str, Any], dict[str, Any]]] = []
+    seg = segment_part(image, box)
+
+    def consider(name: str, pose: CameraPose, info: dict[str, Any]) -> None:
+        # edge support alone favours small outlines that fit clutter anywhere; the view must also cover the
+        # segmented part (overlap with the GrabCut mask), so the rank is the mean of both
+        try:
+            view = _view(model, pose, size)
+        except TeachError:
+            return
+        filled = np.zeros(seg.shape, np.uint8)
+        cv2.fillPoly(filled, [np.rint(np.asarray(view["outline"])).astype(np.int32)], 255)
+        a, b = filled > 0, seg > 0
+        overlap = float((a & b).sum()) / max(1.0, float((a | b).sum()))
+        support = _support(feat, view)
+        scored.append((0.5 * support + 0.5 * overlap, name, pose, view,
+                       {**info, "edge_rank": round(support, 3), "segment_iou": round(overlap, 3)}))
+
     if hint is not None:
-        candidates.append(("pose hint", hint, {}))
-    try:
-        reg = register(image, model, box, focal=focal, hint=hint)
-        candidates.append(("registered" + (" from hint" if hint else " from CAD"), reg.pose,
-                           {"silhouette_iou": round(reg.iou, 3), "edge_fit_px": round(reg.edge_fit_px, 2),
-                            "ms": round(reg.timing_ms)}))
-    except RegistrationError as exc:
-        session.notes.append(f"3D registration: {exc}")
-    if not candidates:
+        consider("pose hint", hint, {})
+        consider("pose hint, edge-refined", edge_refine(image, model, hint, box), {})
+    else:
+        try:
+            for i, pose in enumerate(candidate_poses(image, model, box, focal, mask=seg)):
+                consider(f"CAD view search #{i + 1}", pose, {})
+        except RegistrationError as exc:
+            session.notes.append(f"3D registration: {exc}")
+        scored.sort(key=lambda s: -s[0])
+        for rank0, name, pose, _view0, _info in list(scored[:2]):
+            consider(name + ", edge-refined", edge_refine(image, model, pose, box), {"before": round(rank0, 3)})
+    if not scored:
         raise TeachError("teach-cad-register", "the drawing could not be lined up with the part on OK image #1",
                          "Draw the ROI tightly round the part (part fully inside, little background) and teach again.")
-    feat = Features(image)
-    scored = []
-    for name, pose, info in candidates:
-        view = _view(model, pose, size)
-        scored.append((_support(feat, view), name, pose, view, info))
     scored.sort(key=lambda s: -s[0])
     rank, how, pose, taught_view, reg_info = scored[0]
     if rank < 0.4:
@@ -186,4 +203,48 @@ def teach_locate_cad(session: TeachSession) -> TeachOutcome:
     return TeachOutcome(spec=new_spec, resources={"cad_views": cad_views}, report=report)
 
 
-__all__ = ["teach_locate_cad", "ToolStatus"]
+
+def teach_silhouette(session: TeachSession) -> TeachOutcome:
+    """inspect.silhouette: (1) regions that differ from the drawing on OK parts are learned as 'not judged' -
+    typically a dark flange against a dark background, or ribs standing on a white support - stored per part number
+    in part mm (resources["silhouette_ignore"][tool id][part] = polygons); (2) upper limits by the numeric rule on
+    the OK images with those regions excluded. Report: ignored_pct shows how much of the drawing is not judged."""
+    from ..engine.teach_core import teach_limits
+    spec = session.spec
+    learned: dict[str, list[list[list[float]]]] = {}
+    base_resources = {**session.resources,
+                      "silhouette_ignore": merged_entry(session.program, "silhouette_ignore", spec.id, {})}
+    loose = spec.model_copy(update={"limits": {}})
+    for sample, res in session.run(loose, base_resources):
+        if sample.label != "ok":
+            continue
+        fid = spec.params.get("cad_tool") or spec.fixture
+        up = sample.ctx.upstream.get(fid) if fid else None
+        part = up.values.get("part_number") if up is not None else None
+        if res.status == ToolStatus.ERROR or not isinstance(part, str):
+            raise TeachError("teach-measure-failed", f"silhouette not measurable on OK image #{sample.index}: "
+                             f"{res.message}", "Teach the CAD locator first; check the OK images.")
+        pose = sample.ctx.pose
+        c, s_ = math.cos(-pose.theta), math.sin(-pose.theta)
+        for o in res.overlays:
+            if o.kind != "polygon" or o.style != "warn":
+                continue
+            pts = np.asarray(o.points, np.float64) - np.array([pose.x, pose.y])
+            mm = (pts @ np.array([[c, -s_], [s_, c]]).T) / pose.scale
+            learned.setdefault(part, []).append([[round(float(x), 3), round(float(y), 3)] for x, y in mm])
+    ignore = merged_entry(session.program, "silhouette_ignore", spec.id, learned)
+    resources = {**session.resources, "silhouette_ignore": ignore}
+    new_spec, values = teach_limits(session, spec, resources)
+    verification = verify(session, new_spec, resources)
+    ignored = [m["values"].get("ignored_pct") for m in verification["measured"]["ok"]]
+    warnings = []
+    if ignored and max(v or 0 for v in ignored) > 15:
+        warnings.append(f"{max(ignored):.0f} % of the drawing is not judged (it differs on OK parts too): improve the "
+                        "background contrast round the part (plain matt backing) for full coverage")
+    report = build_report(session, new_spec, verification, values, warnings,
+                          silhouette={"ignored_regions": {k: len(v) for k, v in learned.items()},
+                                      "ignored_pct_ok": ignored})
+    return TeachOutcome(spec=new_spec, resources={"silhouette_ignore": ignore}, report=report)
+
+
+__all__ = ["teach_locate_cad", "teach_silhouette", "ToolStatus"]

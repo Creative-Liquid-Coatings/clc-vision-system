@@ -93,6 +93,7 @@ class CadLocate(BaseTool):
         ValueSpec("scale", "", "Size vs the taught view (1 = same distance)", action="Check the camera distance."),
         ValueSpec("part_number", "", "Drawing found", numeric=False),
         ValueSpec("hand", "", "Hand of the drawing found (LH / RH)", numeric=False),
+        ValueSpec("visible_pct", "%", "Share of the drawing outline inside the image"),
         ValueSpec("search", "", "Search that found it: hint (near the taught pose) or full", numeric=False),
     )
     REASONS = {
@@ -149,6 +150,7 @@ class CadLocate(BaseTool):
         out.set("scale", best.scale)
         out.set("part_number", model.part_number)
         out.set("hand", model.hand)
+        out.set("visible_pct", 100.0 * best.visible)
         out.set("search", mode)
         pose = Pose2D(best.x, best.y, best.theta, float(entry["px_per_mm"]) * best.scale)
         out.pose = pose
@@ -181,9 +183,9 @@ class SilhouetteInspect(BaseTool):
     """inspect.silhouette - short shot and flash: the part's silhouette against the drawing's silhouette.
 
     Fixture: a locate.cad tool (param cad_tool, default the fixture). The drawing outline of the part number that
-    locator found is placed by its pose. The part is segmented in a band round that outline with a colour model
-    learned on this very image (inside the drawing vs just outside it), so paint colour and lighting changes need no
-    re-teach; holes and labels inside the part are filled, because a short shot starts at the edge.
+    locator found is placed by its pose. The part is segmented in a band round that outline by GrabCut seeded with
+    the drawing (deep inside = part, beyond the band = background), colour models learned on this very image, so
+    paint colour and lighting changes need no re-teach; holes and labels inside the part are filled, because a short shot starts at the edge.
     Values: out_of_view_pct = share of the drawing outside the image (reported first and separately: a part partly
     out of frame is not a short shot - only the visible part is compared); missing_pct = drawing area without part
     material (short shot), extra_pct = material outside the drawing (flash), both % of the visible drawing area, after
@@ -205,8 +207,9 @@ class SilhouetteInspect(BaseTool):
         ParamSpec("band_mm", "float", 25.0, "How far outside the drawing flash is looked for", "mm", minimum=1.0),
         ParamSpec("min_region_px", "float", 30.0, "Ignore missing / extra specks smaller than this (full-res px)",
                   "px", minimum=0.0),
-        ParamSpec("work_px", "int", 520, "Analysis size of the part's longer side (speed vs detail)", "px",
+        ParamSpec("work_px", "int", 240, "Analysis size of the part's longer side (speed vs detail)", "px",
                   minimum=160, maximum=2000),
+        ParamSpec("iterations", "int", 1, "Segmentation iterations (more = steadier, slower)", minimum=1, maximum=8),
     )
     VALUES = (
         ValueSpec("out_of_view_pct", "%", "Share of the drawing outside the image (partial view)",
@@ -221,6 +224,7 @@ class SilhouetteInspect(BaseTool):
         ValueSpec("largest_missing_x_px", "px", "Image x of the largest missing region"),
         ValueSpec("largest_missing_y_px", "px", "Image y of the largest missing region"),
         ValueSpec("iou", "", "Overlap of the part's silhouette with the drawing (1 = identical)"),
+        ValueSpec("ignored_pct", "%", "Share of the drawing not judged (regions taught as unreliable on OK parts)"),
     )
     REASONS = {R_NO_FIXTURE: ("No CAD locator", "Set the fixture (or cad_tool) to a taught locate.cad tool.")}
     DEFAULT_LIMITS = {"out_of_view_pct": Limits(hi=1.0), "missing_pct": Limits(hi=2.0), "extra_pct": Limits(hi=3.0),
@@ -242,10 +246,13 @@ class SilhouetteInspect(BaseTool):
         pose = ctx.pose if self.spec.fixture == fid else (upstream.pose or ctx.pose)
         poly = cadviews.outline_in_image(view, entry, pose)
         out.draw("polygon", poly, f"drawing {part}", style="info")
-        stats = silhouette_compare(img, poly, pose.scale, params)
+        ignore = [pose.apply(np.asarray(q, np.float64)) for q in
+                  ((ctx.resources.get("silhouette_ignore") or {}).get(self.spec.id) or {}).get(part, [])]
+        stats = silhouette_compare(img, poly, pose.scale, params, ignore)
         for key in ("out_of_view_pct", "missing_pct", "extra_pct", "largest_missing_pct", "largest_missing_mm2",
                     "largest_missing_x_px", "largest_missing_y_px", "iou"):
             out.set(key, stats[key])
+        out.set("ignored_pct", stats["ignored_pct"])
         for contour in stats["missing_contours"]:
             out.draw("polygon", contour, "", style="warn")
         for contour in stats["extra_contours"]:
@@ -255,8 +262,10 @@ class SilhouetteInspect(BaseTool):
             out.draw("point", [[x, y]], f"missing {stats['largest_missing_pct']:.1f} %")
 
 
-def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, params: dict[str, Any]) -> dict[str, Any]:
-    """Missing / extra material of the part against the drawing polygon (full-res image px). See SilhouetteInspect."""
+def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, params: dict[str, Any],
+                       ignore: list[np.ndarray] | None = None) -> dict[str, Any]:
+    """Missing / extra material of the part against the drawing polygon (full-res image px). See SilhouetteInspect.
+    'ignore' polygons (image px) are regions taught as unreliable on OK parts (dark flange on dark background...)."""
     t0 = time.perf_counter()
     h, w = img.height, img.width
     full_area = polygon_area(poly)
@@ -288,32 +297,48 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
     band = max(3.0, params["band_mm"] * px_per_mm * k)
     inside_d = cv2.distanceTransform(expected, cv2.DIST_L2, 3)
     outside_d = cv2.distanceTransform(255 - expected, cv2.DIST_L2, 3)
-    core = inside_d > max(tol + 2.0, 0.03 * size)
-    ring = (outside_d > tol + 3.0) & (outside_d <= band + tol + 3.0)
-    q = (small // 16).astype(np.int32)
-    flat = (q[..., 0] * 16 + q[..., 1]) * 16 + q[..., 2]
-    hf = np.bincount(flat[core], minlength=4096).astype(np.float64)
-    hb = np.bincount(flat[ring], minlength=4096).astype(np.float64)
-    hf = cv2.GaussianBlur(hf.reshape(64, 64), (0, 0), 0.6).reshape(-1) / max(1.0, hf.sum())
-    hb = cv2.GaussianBlur(hb.reshape(64, 64), (0, 0), 0.6).reshape(-1) / max(1.0, hb.sum())
-    prob = (hf / np.maximum(hf + hb, 1e-12)).astype(np.float32)
-    p = cv2.GaussianBlur(prob[flat], (0, 0), 1.2)
-    region = outside_d <= band + tol
-    observed = ((p > 0.5) & region).astype(np.uint8) * 255
+    # GrabCut seeded by the drawing: deep inside = part, beyond the tolerance ring = background, the rest is
+    # decided by colour models (5-component GMMs) plus edge-aware smoothness. A colour histogram ratio alone marks the
+    # part's dark flanges as background wherever they resemble dark wood; the smoothness term keeps them attached.
+    core = inside_d > max(tol + 2.0, 0.12 * size)
+    labels = np.full((sh, sw), cv2.GC_BGD, np.uint8)
+    near = outside_d <= band + tol
+    labels[near] = cv2.GC_PR_BGD
+    labels[expected > 0] = cv2.GC_PR_FGD
+    labels[core] = cv2.GC_FGD
+    if int(core.sum()) < 20:
+        core = inside_d > max(1.0, 0.5 * float(inside_d.max()))
+        labels[core] = cv2.GC_FGD
+    cv2.setRNGSeed(7)
+    try:
+        cv2.grabCut(small, labels, None, np.zeros((1, 65)), np.zeros((1, 65)), params["iterations"],
+                    cv2.GC_INIT_WITH_MASK)
+    except cv2.error as exc:                         # degenerate colour statistics (flat image)
+        raise ToolFailure(ToolStatus.ERROR, 92, f"silhouette segmentation failed: {exc}") from exc
+    observed = (((labels == cv2.GC_FGD) | (labels == cv2.GC_PR_FGD)) & near).astype(np.uint8) * 255
     observed = cv2.morphologyEx(observed, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    n, labels, st, _ = cv2.connectedComponentsWithStats(observed, connectivity=8)
+    n, comp_labels, st, _ = cv2.connectedComponentsWithStats(observed, connectivity=8)
     keep = np.zeros(n, bool)
-    core_labels = np.unique(labels[core & (labels > 0)])
-    keep[core_labels] = True
+    keep[np.unique(comp_labels[core & (comp_labels > 0)])] = True
     keep[0] = False
-    observed = _fill_external((keep[labels]).astype(np.uint8) * 255)
+    observed = _fill_external((keep[comp_labels]).astype(np.uint8) * 255)
     vis = np.zeros((sh, sw), np.uint8)
     vx0, vy0 = (0 - x0) * kx, (0 - y0) * ky
     cv2.rectangle(vis, (int(max(0, vx0)), int(max(0, vy0))), (sw - 1, sh - 1), 255, -1)
     exp_b, obs_b, vis_b = expected > 0, observed > 0, vis > 0
     min_px = params["min_region_px"] * k * k
-    missing = (exp_b & ~obs_b & (inside_d > tol) & vis_b).astype(np.uint8)
-    extra = (obs_b & ~exp_b & (outside_d > tol) & vis_b).astype(np.uint8)
+    judged = vis_b.copy()
+    if ignore:
+        skip = np.zeros((sh, sw), np.uint8)
+        for q in ignore:
+            qs = (np.asarray(q, np.float64).reshape(-1, 2) - np.array([x0 - 0.5, y0 - 0.5])) * np.array([kx, ky]) - 0.5
+            if len(qs) >= 3:
+                cv2.fillPoly(skip, [np.round(qs * 16).astype(np.int32)], 255, cv2.LINE_8, 4)
+        r = max(1, int(round(tol)))
+        skip = cv2.dilate(skip, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+        judged &= skip == 0
+    missing = (exp_b & ~obs_b & (inside_d > tol) & judged).astype(np.uint8)
+    extra = (obs_b & ~exp_b & (outside_d > tol) & judged).astype(np.uint8)
 
     def regions(mask: np.ndarray) -> tuple[np.ndarray, list[tuple[int, np.ndarray, np.ndarray]]]:
         n2, lab, st2, cen = cv2.connectedComponentsWithStats(mask, connectivity=8)
@@ -336,7 +361,7 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
 
     def contours_of(found: list[tuple[int, np.ndarray, np.ndarray]]) -> list[np.ndarray]:
         cs = []
-        for _area, _c, comp in sorted(found, key=lambda r: -r[0])[:8]:
+        for _area, _c, comp in sorted(found, key=lambda r: -r[0])[:40]:
             for c in cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
                 cs.append((c.reshape(-1, 2) + 0.5) * to_full + origin)
         return cs
@@ -351,6 +376,7 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
            "largest_missing_x_px": float((largest[1][0] + 0.5) / kx + x0 - 0.5) if largest else float("nan"),
            "largest_missing_y_px": float((largest[1][1] + 0.5) / ky + y0 - 0.5) if largest else float("nan"),
            "iou": inter / max(1.0, union),
+           "ignored_pct": 100.0 * float((exp_b & vis_b & ~judged).sum()) / max(1.0, exp_vis),
            "missing_contours": contours_of(miss_regions), "extra_contours": contours_of(extra_regions),
            "ms": (time.perf_counter() - t0) * 1000.0}
     return res
