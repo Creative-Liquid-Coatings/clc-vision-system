@@ -70,6 +70,7 @@ TIME_RE = re.compile(r"(?<!\d)(\d{1,2})\s?:\s?(\d{2})(?:\s?:\s?(\d{2}))?\s?([AP]
 PANEL_GAP = 24                 # white rows between stacked views: Tesseract must not join their lines
 WORK_SCALE = 4                 # label search runs on a 1/4-size mask (a label is tens of pixels there)
 LABEL_MIN_GREY = 100.0         # paper must be at least this bright (0-255)
+NEW_PAPER = 0.4                # share of a band that must be paper no accepted label covers yet
 
 
 # ------------------------------------------------------------------------------------------- Tesseract
@@ -219,20 +220,15 @@ def _bands(mask: np.ndarray, min_short: int, aspect: float, step: float) -> list
     return found
 
 
-def _overlap(a: TextRegion, b: TextRegion) -> float:
-    """Shared area as a share of the smaller region."""
-    inter, _ = cv2.intersectConvexConvex(a.corners().astype(np.float32), b.corners().astype(np.float32))
-    return float(inter) / max(1e-6, min(a.length * a.width, b.length * b.width))
-
-
 def find_labels(gray: np.ndarray, min_short_px: float = 24.0, max_labels: int = 6, aspect: float = 1.5,
                 scale: int = WORK_SCALE) -> list[TextRegion]:
     """Paper labels in gray (ROI px), largest first.
 
     A blob that already fills its minimum-area rectangle is one label. Otherwise (labels stuck across each
     other) the blob is split: turned in 5-degree steps, at each angle the widest straight bands that stay
-    inside the paper are measured; a label is the largest such band at its own angle, and a band mostly covered
-    by a larger one is a duplicate.
+    inside the paper are measured; a label is the largest such band at its own angle. Bands are accepted largest
+    first, and only when at least NEW_PAPER (40 %) of a band is paper not yet covered by an accepted label (two
+    labels crossed at their middles still leave about half of the second one new).
     """
     mask = paper_mask(gray, scale)
     min_short = max(3, int(round(min_short_px / scale)))
@@ -255,10 +251,17 @@ def find_labels(gray: np.ndarray, min_short_px: float = 24.0, max_labels: int = 
                   for score, r in _bands(blob, min_short, aspect, 5.0)]
     found.sort(key=lambda item: -item[0])
     kept: list[TextRegion] = []
+    covered = np.zeros_like(mask)
     for _, region in found:
-        if any(_overlap(region, other) > 0.3 for other in kept):
+        # A label must bring mostly new paper: a band at a neighbouring angle (duplicate) or a band across the
+        # crossing of two labels (an inscribed rectangle of their union) is already covered by the real labels.
+        shape = np.zeros_like(mask)
+        cv2.fillPoly(shape, [np.round(region.corners()).astype(np.int32)], 1)
+        area = int(shape.sum())
+        if area == 0 or int((shape & (1 - covered)).sum()) < NEW_PAPER * area:
             continue
         kept.append(region)
+        covered |= shape
         if len(kept) >= max_labels:
             break
     s = float(scale)
