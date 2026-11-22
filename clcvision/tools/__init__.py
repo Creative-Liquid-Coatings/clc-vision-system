@@ -2,3 +2,4 @@
 from .base import ToolContext, create, register, registered_types  # noqa: F401
 from . import circle, code, color, compare, edge, locate, presence, quality  # noqa: F401  (registration)
 from . import paint, text  # noqa: F401  (registration; lane PAINT-OCR: color.paint, text.read)
+from . import cad_tools  # noqa: F401,E402  (lane CAD: locate.cad, inspect.silhouette)
