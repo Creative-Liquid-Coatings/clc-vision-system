@@ -9,6 +9,7 @@ from ..model.program import Program
 from ..tools.common import ParamError, ToolFailure
 from .contract import TeachOutcome
 from .teach_core import TeachError, TeachSession
+from .teach_paint import teach_color_paint  # lane PAINT-OCR
 from .teach_types import (teach_blob, teach_code, teach_color_area, teach_color_id, teach_compare, teach_generic,
                           teach_pattern)
 
@@ -27,6 +28,7 @@ TEACHERS: dict[str, Callable[[TeachSession], TeachOutcome]] = {
     "color.area": teach_color_area,
     "code.read": teach_code,
     "compare.template": teach_compare,
+    "color.paint": teach_color_paint,          # lane PAINT-OCR
 }
 TEACHABLE_TYPES = frozenset(TEACHERS)
 
