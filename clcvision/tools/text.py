@@ -73,6 +73,9 @@ R_NO_TEXT = 20
 R_NO_MATCH = 21
 R_OCR = 22
 R_NO_LABEL = 23
+R_UNCONFIRMED = 24
+CONFIRM_SCALES = (1.0, 1.15, 0.85)  # confirm = n: every region is read at the first n of these print scales
+# (2026-11-22, 19 live sticker close-ups: 1.0/1.15 agreed on 18 and never on a wrong date; 1.0/1.35 rejected 5)
 
 DATE_RE = re.compile(r"(?<!\d)(\d{1,2})\s?/\s?(\d{1,2})\s?/\s?(20\d{2})(?!\d)")
 TIME_RE = re.compile(r"(?<!\d)(\d{1,2})\s?:\s?(\d{2})(?:\s?:\s?(\d{2}))?\s?([AP])\.?\s?M", re.IGNORECASE)
@@ -448,6 +451,7 @@ class Reading:
     conf: float
     matched: bool
     parsed: dict[str, Any] = field(default_factory=dict)
+    variant: int = 0               # which print scale (CONFIRM_SCALES index) this view was read at
 
 
 def best_per_region(readings: list[Reading]) -> list[Reading]:
@@ -458,6 +462,43 @@ def best_per_region(readings: list[Reading]) -> list[Reading]:
         if cur is None or (r.matched, r.conf, len(r.text)) > (cur.matched, cur.conf, len(cur.text)):
             chosen[r.region] = r
     return [chosen[k] for k in sorted(chosen)]
+
+
+def reading_key(r: Reading, pattern: str, regex: re.Pattern[str] | None) -> str | None:
+    """What two reads of one print must agree on: the date / time for the date patterns, the match for a regex, the
+    normalised text otherwise. None = this read did not give it."""
+    if not r.matched:
+        return None
+    if pattern == "date":
+        return r.parsed.get("date")
+    if pattern == "time":
+        return r.parsed.get("time")
+    if pattern == "date_time":
+        return f"{r.parsed.get('date')} {r.parsed.get('time')}"
+    if pattern == "regex" and regex is not None:
+        m = regex.search(r.text) or regex.search(r.text.replace(" ", ""))
+        return m.group(0).upper() if m else None
+    return " ".join(r.text.split()).upper() or None
+
+
+def confirmed_readings(readings: list[Reading], pattern: str, regex: re.Pattern[str] | None,
+                       need: int) -> tuple[list[Reading], list[str]]:
+    """confirm >= 2 (added 2026-11-22, "no false reads"): per region and orientation, the views read at the different
+    print scales must all give the same key (reading_key). Returns the best confirmed reading per region, and the
+    disagreements: region/orientations where some view gave the expected form but the views did not agree (live:
+    a sticker read once as 9/4/2026 instead of 9/1/2026 - one read alone would have passed it)."""
+    groups: dict[tuple[int, int], list[Reading]] = {}
+    for r in readings:
+        groups.setdefault((r.region, r.turn), []).append(r)
+    confirmed: list[Reading] = []
+    disagree: list[str] = []
+    for rs in groups.values():
+        keys = [reading_key(r, pattern, regex) for r in sorted(rs, key=lambda r: r.variant)]
+        if len(rs) >= need and keys[0] is not None and all(k == keys[0] for k in keys):
+            confirmed.append(max(rs, key=lambda r: r.conf))
+        elif any(k is not None for k in keys):
+            disagree.append(" vs ".join(k or "(no match)" for k in keys))
+    return [r for r in best_per_region(confirmed) if r.text], disagree
 
 
 def latest_summary(readings: list[Reading], regions: int) -> tuple[Reading | None, bool]:
@@ -529,6 +570,9 @@ class TextRead(BaseTool):
                   minimum=3, maximum=13),
         ParamSpec("timeout_s", "float", 5.0, "Longest OCR call before the read fails", "s", minimum=0.5,
                   maximum=30.0),
+        ParamSpec("confirm", "int", 1, "Reads that must agree before text is accepted: 2 = every region is also read "
+                  "at a second print scale and the date (or regex match) must come out the same, else NG 24",
+                  minimum=1, maximum=len(CONFIRM_SCALES)),
     )
     VALUES = (
         ValueSpec("count", "", "Regions with text", action="Label missing or unreadable: check the part."),
@@ -546,6 +590,8 @@ class TextRead(BaseTool):
         ValueSpec("latest", "", "Newest date and time over all labels", numeric=False),
         ValueSpec("latest_complete", "", "yes when every label gave a date (the newest cannot be hidden)",
                   numeric=False),
+        ValueSpec("confirmed", "", "confirm >= 2: yes when the accepted reading came out the same at every print "
+                  "scale", numeric=False),
     )
     REASONS = {
         R_NO_TEXT: ("No text read", "Label missing, blurred or too small, or the ROI is off the label: check the part "
@@ -553,6 +599,8 @@ class TextRead(BaseTool):
         R_NO_MATCH: ("Text not in the expected form", "Wrong or damaged label: check the label and the print."),
         R_OCR: ("OCR not available or failed", "Check the Tesseract installation on the station PC."),
         R_NO_LABEL: ("No label found", "Label missing or outside the ROI: check the part and the ROI."),
+        R_UNCONFIRMED: ("Reading not confirmed", ("Two reads of the same print disagree: check the print, focus "
+                                                  "and light; set the part aside for a manual check.")),
     }
 
     def evaluate(self, ctx: ToolContext, img: FrameImage, params: dict[str, Any], out: ResultBuilder) -> None:
@@ -586,12 +634,15 @@ class TextRead(BaseTool):
             turns = (0,) if orientation == "upright" else (0, 180) if orientation == "auto" and strength >= 1.5 \
                 else (0, 90, 180, 270)
             margin = 4.0
+        scales = CONFIRM_SCALES[:params["confirm"]]
         views, keys = [], []
         for index, reg in enumerate(regions):
-            clean = clean_view(upright(gray, reg, 0, margin), params["char_height_px"])
-            for turn in turns:
-                views.append(turn_view(clean, turn))
-                keys.append((index, turn))
+            patch = upright(gray, reg, 0, margin)
+            for variant, scale in enumerate(scales):
+                clean = clean_view(patch, params["char_height_px"] * scale)
+                for turn in turns:
+                    views.append(turn_view(clean, turn))
+                    keys.append((index, turn, variant))
         picture, spans = stack_views(views)
         allow = params["allow"] if params["allow"] is not None else CHARSETS[params["charset"]]
         try:
@@ -600,13 +651,24 @@ class TextRead(BaseTool):
             raise ToolFailure(ToolStatus.ERROR, R_OCR, str(exc)) from exc
         out.set("ocr_ms", ms)
         readings = []
-        for (index, turn), (top, bottom) in zip(keys, spans):
+        for (index, turn, variant), (top, bottom) in zip(keys, spans):
             mine = [w for w in words if top <= w.top + w.height / 2.0 < bottom]
             text = words_text(mine)
             conf = float(np.mean([w.conf for w in mine])) if mine else 0.0
             readings.append(Reading(index, turn, text, conf, text_matches(text, params["pattern"], regex),
-                                    parse_date_time(text)))
+                                    parse_date_time(text), variant))
         chosen = [r for r in best_per_region(readings) if r.text]
+        if len(scales) > 1:
+            confirmed, disagree = confirmed_readings(readings, params["pattern"], regex, len(scales))
+            out.set("confirmed", "yes" if confirmed else "no")
+            if not confirmed and disagree:
+                out.set("count", len(chosen))
+                out.set("matches", 0)
+                out.set("texts", " | ".join(r.text for r in chosen))
+                raise ToolFailure(ToolStatus.NG, R_UNCONFIRMED, "reads at different print scales disagree: "
+                                  + "; ".join(disagree))
+            if confirmed:
+                chosen = confirmed
         for i, reg in enumerate(regions):
             hit = next((r for r in chosen if r.region == i), None)
             out.draw("polygon", reg.corners() + np.array([x0, y0]), hit.text[:40] if hit else "no text",

@@ -216,3 +216,39 @@ def test_text_read_on_an_aimed_close_up_like_code_read():
     assert TotalStatus(ex.total) == TotalStatus.OK
     missing = engine.execute(prog, {"main": overview_with_label()})
     assert {t.tool_id: t for t in missing.tools}["ocr"].status == ToolStatus.ERROR     # no close-up: never a pass
+
+
+# ------------------------------------------------------------------ confirm: two print scales must agree (2026-11-22)
+def _reading(variant: int, text: str, region: int = 0, turn: int = 0) -> T.Reading:
+    return T.Reading(region, turn, text, 80.0, T.text_matches(text, "date", None), T.parse_date_time(text), variant)
+
+
+def test_a_date_is_confirmed_only_when_both_print_scales_agree():
+    agree = [_reading(0, "9/1/2026 2:40:08PM"), _reading(1, "9/1/2026 2:40:08PM")]
+    chosen, disagree = T.confirmed_readings(agree, "date", None, 2)
+    assert [r.parsed["date"] for r in chosen] == ["9/1/2026"] and disagree == []
+    misread = [_reading(0, "9/4/2026"), _reading(1, "9/1/2026")]     # live 2026-11-22: one read gave 4 for 1
+    assert T.confirmed_readings(misread, "date", None, 2) == ([], ["9/4/2026 vs 9/1/2026"])
+    half = [_reading(0, "9/1/2026"), _reading(1, "9/1/20")]           # the other scale gave no date at all
+    assert T.confirmed_readings(half, "date", None, 2) == ([], ["9/1/2026 vs (no match)"])
+    junk = [_reading(0, "S8 1T"), _reading(1, "P 7")]                  # no date in either: nothing to confirm
+    assert T.confirmed_readings(junk, "date", None, 2) == ([], [])
+    other = [_reading(0, "9/1/2026"), _reading(1, "9/1/2026"), _reading(0, "9/7/2026", region=1),
+             _reading(1, "9/2/2026", region=1)]                     # a second region that disagrees is not accepted
+    chosen, disagree = T.confirmed_readings(other, "date", None, 2)
+    assert [(r.region, r.parsed["date"]) for r in chosen] == [(0, "9/1/2026")] and disagree == ["9/7/2026 vs 9/2/2026"]
+
+
+@needs_ocr
+def test_a_clean_label_is_confirmed_at_two_print_scales():
+    res = read(paste(dark_scene(), label_patch(), (450, 350), 25), confirm=2, **DATES)
+    assert res.status == ToolStatus.OK, res.message
+    assert res.values["confirmed"] == "yes" and res.values["date"] == "9/8/2026"
+
+
+@needs_ocr
+def test_reads_that_disagree_are_ng_24_never_a_read(monkeypatch):
+    monkeypatch.setattr(T, "confirmed_readings", lambda *a, **k: ([], ["9/4/2026 vs 9/1/2026"]))
+    res = read(paste(dark_scene(), label_patch(), (450, 350), 0), confirm=2, **DATES)
+    assert res.status == ToolStatus.NG and res.reason == T.R_UNCONFIRMED and "9/4/2026 vs 9/1/2026" in res.message
+    assert res.values["confirmed"] == "no" and "date" not in res.values
