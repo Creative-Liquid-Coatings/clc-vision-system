@@ -592,3 +592,58 @@ def test_an_edited_home_view_is_reached_before_the_next_grab(make_station):
     applied = rig.fleet.applied[first:]
     zoom_in = next(i for i, a in enumerate(applied) if a.get("Zoom") == 12000)
     assert [a["Pan"] for a in applied[:zoom_in] if a.get("Zoom") == 0][-1] == 3     # the overview from the new view
+
+
+# ------------------------------------------------------------------ labels anywhere: search first, taught spot reported (2026-11-22)
+MOVED_AT = (250.0, 210.0)         # the same code label stuck elsewhere on the part
+
+
+def label_world(at: tuple[float, float] | None) -> np.ndarray:
+    """fixture_world with its code label at another place on the part (at), or without it (None)."""
+    img = fixture_world()
+    code = code_image(TEXT, "DataMatrix", 4)
+    h, w = code.shape[0] + 60, code.shape[1] + 150                       # the label patch of world()
+    y0, x0 = int(LABEL_AT[1] * WORLD - h / 2), int(LABEL_AT[0] * WORLD - w / 2)
+    lab = img[y0:y0 + h, x0:x0 + w].copy()
+    img[y0:y0 + h, x0:x0 + w] = world(label=False)[y0:y0 + h, x0:x0 + w]  # bare part where it used to be
+    if at is not None:
+        y1, x1 = int(at[1] * WORLD - h / 2), int(at[0] * WORLD - w / 2)
+        img[y1:y1 + h, x1:x1 + w] = lab
+    return img
+
+
+def search_program() -> Program:
+    """Program 11's pattern: a code.find over the whole located part is the aim target, so the close-up goes where the
+    label is; a report-only code.find at the taught spot says when it is not at its usual place."""
+    locator = tool("locator", "locate.blob", roi_rect(MARK_AT[0], MARK_AT[1], 80, 80),
+                   params={"polarity": "dark", "threshold_mode": "fixed", "threshold": 30.0, "orientation": "none"})
+    find = tool("find", "code.find", roi_rect(-89.5, 15.5, 440, 250), fixture="locator",
+                params={"kinds": "labels", "min_area_mm2": 1500.0})                       # whole part, labels only
+    usual = tool("usual", "code.find", roi_rect(LABEL_OFFSET[0], LABEL_OFFSET[1], 150, 100), fixture="locator",
+                 params={"kinds": "labels", "min_area_mm2": 1500.0}, gating=False)
+    read = tool("code", "code.read", WHOLE, camera_role="label",
+                params={"search": "anywhere", "formats": ["DataMatrix"], "expected_regex": r"PTZ-OK-\d{4}"})
+    cams = [CameraRole(role="main", features=dict(HOME)), CameraRole(role="label", aim=aim_spec(target_tool="find"))]
+    return Program(number=35, name="Label search", max_cycle_ms=60000, cameras=cams,
+                   tools=[locator, find, usual, read], resources={"regression": {"ok": [], "ng": []}})
+
+
+@pytest.mark.parametrize("at, pan_tilt, usual", [(LABEL_AT, (-4, -2), "OK"), (MOVED_AT, (0, -3), "NG")])
+def test_the_close_up_follows_the_label_wherever_it_is_on_the_part(make_station, at, pan_tilt, usual):
+    rig = make_station(label_world(at), search_program())
+    res = rig.station.trigger(user="alice")
+    tools = by_id(res)
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    assert tools["code"].values["text"] == TEXT                                # read where it was found
+    zoomed = [a for a in rig.fleet.applied if a.get("Zoom") == 12000]
+    assert (zoomed[0]["Pan"], zoomed[0]["Tilt"]) == pan_tilt
+    assert tools["usual"].status == ToolStatus.REPORT_ONLY and tools["usual"].values["judgement"] == usual
+
+
+def test_a_label_missing_from_the_part_is_ng_and_nothing_is_read(make_station):
+    rig = make_station(label_world(None), search_program())
+    res = rig.station.trigger(user="alice")
+    tools = by_id(res)
+    assert res.total == TotalStatus.NG and res.first_fail == "find"
+    assert tools["code"].status == ToolStatus.NOT_EXECUTED and "text" not in tools["code"].values
+    assert not any(a.get("Zoom") == 12000 for a in rig.fleet.applied)
