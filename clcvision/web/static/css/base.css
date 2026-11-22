@@ -76,3 +76,12 @@ label.f { display: flex; flex-direction: column; gap: 3px; font-size: 13px; colo
 .toast { background: #2b3238; color: #fff; padding: 10px 14px; border-radius: var(--radius); box-shadow: var(--shadow); border-left: 4px solid var(--info); }
 .toast.ok { border-left-color: #2ecc40; } .toast.error { border-left-color: #ff5252; } .toast.warn { border-left-color: #ffb300; }
 .toast .action { display: block; color: #cfd8df; font-size: 13px; margin-top: 4px; }
+
+/* insights lane: why-it-failed page and insights page */
+.why-headline { font-weight: 700; font-size: 18px; margin-bottom: 4px; }
+.why-item { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; margin-top: 10px; }
+.why-crop { width: 360px; max-width: 100%; border: 1px solid var(--line-2); border-radius: 6px; display: block; }
+.why-swatch { display: flex; gap: 8px; align-items: center; }
+.why-chip { width: 44px; height: 44px; border-radius: 6px; border: 1px solid var(--line-2); display: inline-block; }
+.ins-hist { display: block; background: var(--panel); }
+

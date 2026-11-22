@@ -32,6 +32,7 @@ function query(withPage) {
 
 const columns = [
   { label: "#", cls: "num", render: (r) => el("a", { href: "/results/" + r.id }, r.id) },
+  { label: "", cls: "nowrap", render: (r) => r.total_name && r.total_name !== "OK" ? el("a", { href: "/why/" + r.id, class: "small", title: "Why it failed", onclick: (e) => e.stopPropagation() }, "why?") : "" },
   { label: "Time", cls: "nowrap", render: (r) => fmtTime(r.started_at) },
   { label: "Program", cls: "nowrap", render: (r) => el("span", {}, "P" + r.program_number + " r" + r.program_revision, el("div", { class: "hash" }, fmtSig(r.program_signature))) },
   { label: "Part", cls: "num", render: (r) => r.part_seq },

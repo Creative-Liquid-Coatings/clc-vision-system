@@ -1,4 +1,4 @@
-# LANE-REPORT - PAINT-OCR (branch lane/paint-ocr, 2026-11-21)
+﻿# LANE-REPORT - PAINT-OCR (branch lane/paint-ocr, 2026-11-21)
 
 Brings the ORIGINAL station's paint-colour identification and label text reading into the new station. Full design,
 pipelines and parameters: docs/PAINT-AND-TEXT.md.

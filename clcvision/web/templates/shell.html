@@ -36,7 +36,7 @@
 <nav class="nav" aria-label="Main">
   {% for key, href, label in [
       ("run", "/run", "Run"), ("programs", "/programs", "Programs"), ("setup", "/setup", "New part"), ("cameras", "/cameras", "Cameras"),
-      ("results", "/results", "Results"), ("challenge", "/challenge", "Challenge"), ("plc", "/plc", "PLC / IO"),
+      ("results", "/results", "Results"), ("insights", "/insights", "Insights"), ("challenge", "/challenge", "Challenge"), ("plc", "/plc", "PLC / IO"),
       ("diagnostics", "/diagnostics", "Diagnostics"), ("library", "/library", "Library"), ("audit", "/audit", "Audit")] %}
   <a href="{{ href }}"{% if page == key %} class="active" aria-current="page"{% endif %}>{{ label }}</a>
   {% endfor %}

@@ -41,6 +41,7 @@ from ..store.codec import to_jsonable
 from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIVATION, KV_MODE, KV_TEST_COUNTERS,
                         Store, iso, utc_now)
 from .aim import AimShooter, aimed_roles, overview_program, target_ok, target_point
+from .autoselect import AutoSelect
 from .evidence import EvidenceWriter, overlay_path
 from .services import ServiceError
 
@@ -110,6 +111,7 @@ class _Run:
     hashes: dict[str, str] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
     live_ok: bool = False
+    identified: bool = False       # auto-select already decided for this trigger (re-grab after a switch)
 
 
 def _ms(t0: float) -> float:
@@ -154,6 +156,7 @@ class StationServiceImpl:
         self._clock = clock or utc_now
         self._evidence = evidence or EvidenceWriter(Path(settings.data_dir))
         self._aim = AimShooter(fleet, self._station_id)   # aimed follow-up shots (CameraRole.aim)
+        self.auto_select = AutoSelect(store, audit, programs)   # optional program identification on trigger
         self._lock = threading.RLock()          # in-memory state below
         self._trigger_lock = threading.Lock()   # held for a whole trigger: BUSY
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
@@ -736,6 +739,15 @@ class StationServiceImpl:
         self._emit("acquired", {"inspection_id": run.iid, "part_seq": run.part_seq, "roles": sorted(images)})
         if problems:
             return self._save_evidence(run, program, self._not_evaluated(run, program, problems), images)
+        decision = None
+        if purpose != CHALLENGE and not run.identified:    # optional auto-select (runtime/autoselect.py)
+            decision = self.auto_select.decide(self, program, images, mode)
+            new = self.auto_select.apply(self, decision, purpose) if decision is not None else None
+            if new is not None:
+                run.identified = True
+                if not AutoSelect.same_frame(program, new):    # the new program's settings, a fresh grab
+                    return AutoSelect.record(self._acquire_and_execute(run, new, purpose, mode), decision)
+                program = new
         if aims:
             aim_problems = self._aimed_shots(run, program, aims, images, mode, purpose)
             if aim_problems:
@@ -743,7 +755,7 @@ class StationServiceImpl:
         # writing a new program's camera settings (exposure, white balance, PTZ view: about 2 s on the ValueHD) is a
         # changeover, not inspection time: the first part after a program change failed as TIMEOUT (budget 1 ms)
         budget = max(1, int(program.max_cycle_ms - ((time.perf_counter() - run.t0) * 1000.0 - settings_ms)))
-        return self._execute(run, program, images, budget)
+        return AutoSelect.record(self._execute(run, program, images, budget), decision)
 
     def _wait_home(self, aims: dict[str, Any]) -> list[Reason]:
         """A camera that took an aimed shot must be back at its overview settings, and still, before the next
