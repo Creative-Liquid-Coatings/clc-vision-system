@@ -190,7 +190,7 @@ def test_text_in_the_wrong_form_is_ng():
 def overview_with_label() -> np.ndarray:
     """A 480 x 270 overview: textured dark part with one small printed label (like tests/test_runtime_aim.world)."""
     rng = np.random.default_rng(5)
-    ys, xs = np.mgrid[0:270, 0:480].astype(np.float32)
+    _, xs = np.mgrid[0:270, 0:480].astype(np.float32)
     img = np.clip(80 + 15 * np.sin(xs / 23.0) + rng.normal(0, 4, (270, 480)), 0, 255).astype(np.uint8)
     img[160:200, 100:170] = 225
     for k in range(3):

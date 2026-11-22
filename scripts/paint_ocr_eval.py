@@ -22,10 +22,15 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from clcvision.model.geometry import Pose2D  # noqa: E402
-from clcvision.model.program import ROISpec, ToolSpec  # noqa: E402
-from clcvision.tools.base import ToolContext, create  # noqa: E402
-from clcvision.tools.paint import catalogue_json, default_catalogue, linear_bgr, teach_entry  # noqa: E402
+from clcvision.model.geometry import Pose2D
+from clcvision.model.program import ROISpec, ToolSpec
+from clcvision.tools.base import ToolContext, create
+from clcvision.tools.paint import (
+    catalogue_json,
+    default_catalogue,
+    linear_bgr,
+    teach_entry,
+)
 
 HALF_DOME = "2026-11-09_21-30-44_IMAGE-C517FB34F8_REC"
 REF_BOX = (1600, 200, 1800, 400)      # wood drawer beside the part: matt and never clipped in these captures

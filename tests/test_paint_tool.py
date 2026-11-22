@@ -16,7 +16,14 @@ from clcvision.engine.teach import teach_tool
 from clcvision.engine.teach_core import TeachError
 from clcvision.model.results import ToolResult
 from clcvision.model.status import ToolStatus, TotalStatus
-from clcvision.testing.programs import context, program, roi_rect, run_tool, tool, with_outcome
+from clcvision.testing.programs import (
+    context,
+    program,
+    roi_rect,
+    run_tool,
+    tool,
+    with_outcome,
+)
 from clcvision.tools import paint as P
 from clcvision.tools.base import create
 from clcvision.tools.colorimetry import bgr_to_lab

@@ -16,7 +16,15 @@ from __future__ import annotations
 import numpy as np
 
 from ..tools.common import FrameImage, parse_params, region_from_polygon, roi_polygon
-from ..tools.paint import ColorPaint, catalogue_json, default_catalogue, measure, parse_catalogue, teach_entry, white_patch
+from ..tools.paint import (
+    ColorPaint,
+    catalogue_json,
+    default_catalogue,
+    measure,
+    parse_catalogue,
+    teach_entry,
+    white_patch,
+)
 from .contract import TeachOutcome
 from .teach_core import TeachError, TeachSession, build_report, verify
 

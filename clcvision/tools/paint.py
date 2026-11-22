@@ -36,8 +36,18 @@ from ..model.geometry import Pose2D
 from ..model.status import ToolStatus
 from .base import ToolContext
 from .colorimetry import ciede2000
-from .common import (R_NOT_TAUGHT, BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure, ValueSpec,
-                     region_from_polygon, register_tool, roi_mask)
+from .common import (
+    R_NOT_TAUGHT,
+    BaseTool,
+    FrameImage,
+    ParamError,
+    ParamSpec,
+    ResultBuilder,
+    ToolFailure,
+    ValueSpec,
+    region_from_polygon,
+    register_tool,
+)
 
 KINDS = ("paint", "substrate")
 CHECKS = ("must_be", "report")
@@ -128,7 +138,7 @@ class PaintEntry:
 def parse_entry(raw: Any) -> PaintEntry:
     """One catalogue entry, validated (raises ValueError with a plain-English message)."""
     if not isinstance(raw, dict):
-        raise ValueError(f"catalogue entry must be an object, got {raw!r}")
+        raise ValueError(f"catalogue entry must be an object, got {raw!r}")  # noqa: TRY004 (callers catch ValueError)
     name = str(raw.get("name") or "").strip()
     if not name:
         raise ValueError("catalogue entry without a name")
@@ -161,7 +171,7 @@ def parse_catalogue(raw: Any) -> list[PaintEntry]:
     """Catalogue JSON ({"entries": [...]} or a bare list) -> entries; names must be unique."""
     items = raw.get("entries") if isinstance(raw, dict) else raw
     if not isinstance(items, list):
-        raise ValueError("the paint catalogue must be a list of entries")
+        raise ValueError("the paint catalogue must be a list of entries")  # noqa: TRY004 (callers catch ValueError)
     entries = [parse_entry(item) for item in items]
     names = [e.name.lower() for e in entries]
     dupes = sorted({n for n in names if names.count(n) > 1})
@@ -458,6 +468,39 @@ def label_paint_code(ctx: ToolContext, tool_id: str | None, regex: re.Pattern[st
             if m:
                 hits.append((m.start(), e.code.upper()))
     return min(hits)[1] if hits else None
+
+
+def measure_patch(image: np.ndarray, box: tuple[int, int, int, int], white_box: tuple[int, int, int, int] | None = None,
+                  white_lab: list[float] | None = None, glare_level: int = 250) -> dict[str, Any]:
+    """L*a*b* of one rectangular patch (x0, y0, x1, y1 px) of a BGR image, with the same glare rejection and optional
+    white-reference correction as color.paint - for teaching a catalogue entry from a measured patch (web API).
+    Raises ValueError with a plain-English message when the patch cannot be measured."""
+    if image.ndim != 3 or image.shape[2] != 3:
+        raise ValueError("paint needs a colour (BGR) image")
+    h, w = image.shape[:2]
+
+    def crop(b: tuple[int, int, int, int]) -> np.ndarray:
+        x0, y0, x1, y1 = (int(round(v)) for v in b)
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            raise ValueError(f"patch {list(b)} is outside the {w} x {h} image or too small")
+        return image[y0:y1, x0:x1].reshape(-1, 3)
+
+    gains = None
+    if white_box is not None:
+        if white_lab is None:
+            raise ValueError("a white reference patch needs its taught colour (white_lab)")
+        try:
+            gains, _ = white_gains(crop(white_box), white_lab, glare_level)
+        except ToolFailure as exc:
+            raise ValueError(exc.detail) from exc
+    px = crop(box)
+    lab, glare, _dark = usable_lab(px, glare_level, gains)
+    if len(lab) < MIN_SPOT_PIXELS:
+        raise ValueError(f"only {len(lab)} usable pixels in the patch ({100 * glare / max(1, len(px)):.0f} % glare)")
+    return {"lab": [round(float(v), 3) for v in np.median(lab, axis=0)], "used_px": len(lab),
+            "glare_pct": round(100.0 * glare / max(1, len(px)), 2),
+            "gains": [round(float(g), 4) for g in gains] if gains is not None else None}
 
 
 # ------------------------------------------------------------------------------------------------ tool

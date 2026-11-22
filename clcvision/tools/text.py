@@ -43,7 +43,16 @@ import numpy as np
 
 from ..model.status import ToolStatus
 from .base import ToolContext
-from .common import BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure, ValueSpec, register_tool
+from .common import (
+    BaseTool,
+    FrameImage,
+    ParamError,
+    ParamSpec,
+    ResultBuilder,
+    ToolFailure,
+    ValueSpec,
+    register_tool,
+)
 
 TESSERACT_ENV = "CLCV_TESSERACT"
 TESSERACT_PATHS = (r"C:\Program Files\Tesseract-OCR\tesseract.exe", r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
@@ -338,7 +347,7 @@ def char_height(ink: np.ndarray) -> float | None:
 
 def drop_specks(binary: np.ndarray, min_area: float) -> np.ndarray:
     """White out dark specks smaller than min_area px (paper grain, dust) in a black-on-white picture."""
-    n, labels, stats, _ = cv2.connectedComponentsWithStats((binary == 0).astype(np.uint8), connectivity=8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((binary == 0).astype(np.uint8), connectivity=8)
     small = np.flatnonzero(stats[:, cv2.CC_STAT_AREA] < min_area)
     small = small[small > 0]
     if small.size:
