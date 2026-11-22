@@ -1,0 +1,395 @@
+"""Fast 2D location of a CAD outline in an image (run-time half of locate.cad).
+
+Why this design: the original station (Neo) solved a full 3D pose from mounting holes or a 420-view outline search
+on every frame and needed 2-40 s. On a station the part is presented in a nest, so its view of the drawing is fixed
+and only position, rotation in the image plane and a little scale change. Teach therefore registers the drawing in
+3D once (clcvision/cad/register.py) and stores the projected outline; at run time this module finds that outline
+with a shape-based matcher of the kind used by commercial vision libraries:
+
+* image gradients from the colour channel with the strongest edge (a grey part on brown wood can have little
+  luminance contrast but a large chroma step);
+* polarity-free orientation agreement: each outline point scores cos(2 * angle between its normal and the image
+  gradient), weighted by a saturating edge strength. Doubling the angle makes the score linear in the doubled-angle
+  field (A, B), so the exhaustive coarse search is one FFT correlation per (angle, scale) and the result does not
+  care whether the part is darker or lighter than what is behind it;
+* coarse-to-fine: exhaustive search on a pyramid level where the part is ~60 px across, then local hill-climbing
+  down to half resolution;
+* verification on the final level: edge support (share of the outline lying on an aligned edge, the original's
+  0.80 rule) and boundary contrast (share of the outline where the colour just inside differs from just outside -
+  the original's defence against cabinet doors, which are full of straight edges).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Sequence
+
+import cv2
+import numpy as np
+
+try:                                   # scipy.fft runs batched transforms on several cores
+    from scipy import fft as _fft
+    _WORKERS: dict = {"workers": -1}
+except ImportError:                    # pragma: no cover - scipy is a station dependency
+    _fft = np.fft                      # type: ignore[assignment]
+    _WORKERS = {}
+
+COARSE_RADIUS_PX = 30.0
+
+
+@dataclass(frozen=True)
+class OutlineModel:
+    """A taught outline: points relative to the fixture origin (master-image px) with outward unit normals."""
+    key: str
+    part_number: str
+    hand: str
+    points: np.ndarray        # (N, 2) px, relative to ref
+    normals: np.ndarray       # (N, 2) outward unit normals
+    radius: float             # max |point|
+
+    def at(self, level_scale: float, step: float = 1.5, cap: int = 700) -> tuple[np.ndarray, np.ndarray]:
+        """Points (scaled) and normals resampled so neighbouring points are about 'step' px apart at that scale."""
+        n = len(self.points)
+        perimeter = float(np.sum(np.linalg.norm(np.diff(self.points, axis=0, append=self.points[:1]), axis=1)))
+        want = int(min(cap, max(24, perimeter * level_scale / step)))
+        idx = np.linspace(0, n, want, endpoint=False).astype(int)
+        return self.points[idx] * level_scale, self.normals[idx]
+
+
+def resample_closed(polygon: np.ndarray, step: float) -> np.ndarray:
+    p = np.asarray(polygon, np.float64).reshape(-1, 2)
+    closed = np.vstack([p, p[:1]])
+    seg = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    cum = np.r_[0.0, np.cumsum(seg)]
+    total = float(cum[-1])
+    if total <= 0:
+        raise ValueError("outline has no length")
+    s = np.arange(0.0, total, step)
+    x = np.interp(s, cum, closed[:, 0])
+    y = np.interp(s, cum, closed[:, 1])
+    return np.stack([x, y], axis=1)
+
+
+def build_outline_model(key: str, part_number: str, hand: str, polygon: np.ndarray, ref: Sequence[float],
+                        step: float = 2.0) -> OutlineModel:
+    """Outline model from a polygon in master-image px; 'ref' is the fixture origin (outline centroid)."""
+    poly = np.asarray(polygon, np.float64).reshape(-1, 2)
+    if len(poly) < 8:
+        raise ValueError("outline needs at least 8 points")
+    pts = resample_closed(poly, step)
+    tangent = np.roll(pts, -2, axis=0) - np.roll(pts, 2, axis=0)
+    tangent /= np.maximum(np.linalg.norm(tangent, axis=1, keepdims=True), 1e-9)
+    normals = np.stack([tangent[:, 1], -tangent[:, 0]], axis=1)
+    contour = poly.astype(np.float32).reshape(-1, 1, 2)
+    probe = pts[:: max(1, len(pts) // 50)] + 3.0 * normals[:: max(1, len(pts) // 50)]
+    inside = sum(cv2.pointPolygonTest(contour, (float(x), float(y)), False) > 0 for x, y in probe)
+    if inside > len(probe) / 2:
+        normals = -normals
+    rel = pts - np.asarray(ref, np.float64)
+    return OutlineModel(key, part_number, hand, rel, normals, float(np.linalg.norm(rel, axis=1).max()))
+
+
+def polygon_centroid(poly: np.ndarray) -> np.ndarray:
+    m = cv2.moments(np.asarray(poly, np.float32).reshape(-1, 1, 2))
+    if abs(m["m00"]) < 1e-9:
+        return np.asarray(poly, np.float64).mean(axis=0)
+    return np.array([m["m10"] / m["m00"], m["m01"] / m["m00"]])
+
+
+class Features:
+    """Per-pyramid-level doubled-angle gradient fields and a blurred Lab image, computed on demand."""
+
+    def __init__(self, image: np.ndarray, min_contrast: float = 8.0) -> None:
+        img = image
+        if img.ndim == 3 and img.shape[2] == 1:
+            img = img[:, :, 0]
+        if img.dtype == np.uint16:
+            img = (img.astype(np.float32) / 257.0 + 0.5).astype(np.uint8)
+        self.image = img
+        self.color = img.ndim == 3
+        self.height, self.width = img.shape[:2]
+        self.k2 = float((4.0 * min_contrast) ** 2)
+        self._levels: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._blurred: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        self._lab: dict[int, np.ndarray] = {}
+        self._small: dict[int, np.ndarray] = {}
+
+    def small(self, level: int) -> np.ndarray:
+        if level not in self._small:
+            if level == 0:
+                self._small[0] = self.image
+            else:
+                src = self.small(level - 1)
+                self._small[level] = cv2.resize(src, ((src.shape[1] + 1) // 2, (src.shape[0] + 1) // 2),
+                                                interpolation=cv2.INTER_AREA)
+        return self._small[level]
+
+    def fields(self, level: int) -> tuple[np.ndarray, np.ndarray]:
+        if level not in self._levels:
+            img = cv2.GaussianBlur(self.small(level), (0, 0), 0.8).astype(np.float32)
+            gx = cv2.Sobel(img, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(img, cv2.CV_32F, 0, 1, ksize=3)
+            if self.color:
+                mag = gx * gx + gy * gy
+                pick = np.argmax(mag, axis=2)[..., None]
+                gx = np.take_along_axis(gx, pick, axis=2)[..., 0]
+                gy = np.take_along_axis(gy, pick, axis=2)[..., 0]
+            m2 = gx * gx + gy * gy
+            w = m2 / (m2 + self.k2)
+            inv = w / np.maximum(m2, 1e-6)
+            a = (gx * gx - gy * gy) * inv
+            b = 2.0 * gx * gy * inv
+            self._levels[level] = (a, b)
+        return self._levels[level]
+
+    def blurred(self, level: int) -> tuple[np.ndarray, np.ndarray]:
+        if level not in self._blurred:
+            a, b = self.fields(level)
+            self._blurred[level] = (cv2.GaussianBlur(a, (0, 0), 1.0), cv2.GaussianBlur(b, (0, 0), 1.0))
+        return self._blurred[level]
+
+    def complex_blurred(self, level: int) -> np.ndarray:
+        a, b = self.blurred(level)
+        z = np.empty(a.shape, np.complex64)
+        z.real, z.imag = a, b
+        return z
+
+    def lab(self, level: int) -> np.ndarray:
+        if level not in self._lab:
+            img = self.small(level)
+            if not self.color:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            self._lab[level] = cv2.cvtColor(cv2.GaussianBlur(img, (0, 0), 1.2), cv2.COLOR_BGR2LAB).astype(np.float32)
+        return self._lab[level]
+
+
+def _sample(field: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """Bilinear samples of a float32 2D (or HxWx3) field at (K, N, 2) or (N, 2) points; 0 outside the image.
+    cv2.remap does the interpolation in C (about 20x faster than the same arithmetic in numpy)."""
+    p = np.asarray(pts, np.float32)
+    shape = p.shape[:-1]
+    flat = p.reshape(1, -1, 2) if p.ndim == 2 else p.reshape(p.shape[0], -1, 2)
+    if flat.shape[1] > 32000 or flat.shape[0] > 32000:
+        return _sample_np(field, pts)
+    v = cv2.remap(field, flat[..., 0], flat[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    return v.reshape(shape + field.shape[2:]).astype(np.float64)
+
+
+def _sample_np(field: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    h, w = field.shape[:2]
+    x, y = pts[..., 0], pts[..., 1]
+    ok = (x >= 0) & (y >= 0) & (x <= w - 1.001) & (y <= h - 1.001)
+    xc = np.clip(x, 0, w - 1.001)
+    yc = np.clip(y, 0, h - 1.001)
+    x0 = xc.astype(np.int32)
+    y0 = yc.astype(np.int32)
+    fx = xc - x0
+    fy = yc - y0
+    if field.ndim == 3:
+        fx, fy, ok_ = fx[..., None], fy[..., None], ok[..., None]
+    else:
+        ok_ = ok
+    v = (field[y0, x0] * (1 - fx) * (1 - fy) + field[y0, x0 + 1] * fx * (1 - fy)
+         + field[y0 + 1, x0] * (1 - fx) * fy + field[y0 + 1, x0 + 1] * fx * fy)
+    return np.where(ok_, v, 0.0)
+
+
+def _doubled(normals: np.ndarray, theta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """cos / sin of twice the rotated normal angle, for thetas (K,) and normals (N, 2): (K, N) each."""
+    phi = np.arctan2(normals[:, 1], normals[:, 0])[None, :] + np.asarray(theta, np.float64).reshape(-1, 1)
+    return np.cos(2 * phi), np.sin(2 * phi)
+
+
+def _transform(points: np.ndarray, theta: np.ndarray, scale: np.ndarray, tx: np.ndarray, ty: np.ndarray) -> np.ndarray:
+    c, s = np.cos(theta)[:, None], np.sin(theta)[:, None]
+    k = np.asarray(scale, np.float64)[:, None]
+    x = k * (c * points[None, :, 0] - s * points[None, :, 1]) + np.asarray(tx)[:, None]
+    y = k * (s * points[None, :, 0] + c * points[None, :, 1]) + np.asarray(ty)[:, None]
+    return np.stack([x, y], axis=-1)
+
+
+def score_batch(field: tuple[np.ndarray, np.ndarray], points: np.ndarray, normals: np.ndarray,
+                cfg: np.ndarray) -> np.ndarray:
+    """Mean orientation agreement for configurations cfg (K, 4) = (theta, scale, tx, ty) at one level."""
+    q = _transform(points, cfg[:, 0], cfg[:, 1], cfg[:, 2], cfg[:, 3])
+    c2, s2 = _doubled(normals, cfg[:, 0])
+    return np.mean(_sample(field[0], q) * c2 + _sample(field[1], q) * s2, axis=1)
+
+
+@dataclass
+class Candidate:
+    model: int
+    theta: float
+    scale: float
+    x: float           # full-resolution px of the fixture origin
+    y: float
+    coarse: float = 0.0
+    alignment: float = 0.0
+    support: float = 0.0
+    contrast: float = 0.0
+    visible: float = 1.0
+
+    @property
+    def rank(self) -> float:
+        return 0.6 * self.support + 0.4 * self.contrast
+
+
+def _coarse(feat: Features, models: Sequence[OutlineModel], level: int, box: tuple[float, float, float, float],
+            thetas: np.ndarray, scales: np.ndarray, keep: int) -> list[Candidate]:
+    """Exhaustive (angle, scale, position) search by FFT correlation on one pyramid level."""
+    z = feat.complex_blurred(level)
+    f = 0.5 ** level
+    h, w = z.shape
+    bx0, by0, bx1, by1 = (int(math.floor(box[0] * f)), int(math.floor(box[1] * f)),
+                          int(math.ceil(box[2] * f)), int(math.ceil(box[3] * f)))
+    bx0, by0 = max(0, bx0), max(0, by0)
+    bx1, by1 = min(w, max(bx0 + 1, bx1)), min(h, max(by0 + 1, by1))
+    out: list[Candidate] = []
+    for mi, model in enumerate(models):
+        r = model.radius * f * float(scales.max()) + 2
+        wx0, wy0 = int(max(0, bx0 - r)), int(max(0, by0 - r))
+        wx1, wy1 = int(min(w, bx1 + r)), int(min(h, by1 + r))
+        win = z[wy0:wy1, wx0:wx1]
+        pad = int(math.ceil(r)) + 1
+        shape = (_fft.next_fast_len(win.shape[0] + pad) if hasattr(_fft, "next_fast_len") else win.shape[0] + pad,
+                 _fft.next_fast_len(win.shape[1] + pad) if hasattr(_fft, "next_fast_len") else win.shape[1] + pad)
+        big = np.zeros(shape, np.complex64)
+        big[: win.shape[0], : win.shape[1]] = win
+        fz = _fft.fft2(big, **_WORKERS)
+        pts, nrm = model.at(f, step=1.2, cap=400)
+        cfgs = [(t, s) for s in scales for t in thetas]
+        best: list[tuple[float, float, float, float, float]] = []
+        # valid reference positions inside the window coordinates
+        vx0, vy0, vx1, vy1 = bx0 - wx0, by0 - wy0, bx1 - wx0, by1 - wy0
+        for start in range(0, len(cfgs), 48):
+            chunk = cfgs[start:start + 48]
+            th = np.array([c[0] for c in chunk])
+            sc = np.array([c[1] for c in chunk])
+            q = _transform(pts, th, sc, np.zeros(len(chunk)), np.zeros(len(chunk)))      # (K, N, 2)
+            c2, s2 = _doubled(nrm, th)
+            wv = (c2 + 1j * s2).astype(np.complex64) / len(pts)
+            kern = np.zeros((len(chunk),) + shape, np.complex64)
+            qx, qy = q[..., 0], q[..., 1]
+            x0 = np.floor(qx).astype(np.int64)
+            y0 = np.floor(qy).astype(np.int64)
+            fx, fy = qx - x0, qy - y0
+            kidx = np.arange(len(chunk))[:, None]
+            flat = kern.reshape(len(chunk), -1)
+            for dx, dy, wt in ((0, 0, (1 - fx) * (1 - fy)), (1, 0, fx * (1 - fy)), (0, 1, (1 - fx) * fy),
+                               (1, 1, fx * fy)):
+                lin = ((y0 + dy) % shape[0]) * shape[1] + ((x0 + dx) % shape[1])
+                np.add.at(flat, (np.broadcast_to(kidx, lin.shape), lin), wv * wt)
+            fk = _fft.fft2(kern, axes=(1, 2), **_WORKERS)
+            corr = _fft.ifft2(fz[None] * np.conj(fk), axes=(1, 2), **_WORKERS).real
+            valid = corr[:, vy0:vy1, vx0:vx1]
+            flatv = valid.reshape(len(chunk), -1)
+            arg = np.argmax(flatv, axis=1)
+            for k in range(len(chunk)):
+                yy, xx = divmod(int(arg[k]), valid.shape[2])
+                best.append((float(flatv[k, arg[k]]), float(th[k]), float(sc[k]),
+                             (xx + vx0 + wx0) / f, (yy + vy0 + wy0) / f))
+        best.sort(key=lambda b: -b[0])
+        kept: list[tuple[float, float, float, float, float]] = []
+        for b in best:
+            if all(math.hypot(b[3] - k[3], b[4] - k[4]) > 0.35 * model.radius for k in kept):
+                kept.append(b)
+            if len(kept) >= keep:
+                break
+        out += [Candidate(mi, b[1], b[2], b[3], b[4], coarse=b[0]) for b in kept]
+    return out
+
+
+def _refine(feat: Features, model: OutlineModel, cand: Candidate, levels: Sequence[int]) -> Candidate:
+    """Hill-climb (x, y, angle, scale) on each level, coarse to fine; positions in full-res px."""
+    th, sc, x, y = cand.theta, cand.scale, cand.x, cand.y
+    # pattern search: centre, +-1 step per parameter and the four position diagonals (13 configurations per move)
+    grid = np.vstack([np.zeros(4), np.eye(4), -np.eye(4),
+                      [[0, 0, 1, 1], [0, 0, 1, -1], [0, 0, -1, 1], [0, 0, -1, -1]]])
+    value = cand.coarse
+    for level in levels:
+        f = 0.5 ** level
+        field = feat.fields(level) if level == levels[-1] else feat.blurred(level)
+        pts, nrm = model.at(f, step=1.5, cap=500 if level == levels[-1] else 300)
+        rad = max(8.0, model.radius * f * sc)
+        steps = np.array([1.0 / rad, 1.0 / rad, 1.0, 1.0])      # theta (rad), scale, x, y (level px)
+        cur = np.array([th, sc, x * f, y * f])
+        for _halving in range(3):
+            for _it in range(20):
+                cfg = cur[None, :] + grid * steps[None, :]
+                vals = score_batch(field, pts, nrm, cfg)
+                i = int(np.argmax(vals))
+                value = float(vals[i])
+                if np.all(grid[i] == 0):
+                    break
+                cur = cfg[i]
+            steps = steps * 0.5
+        th, sc, x, y = float(cur[0]), float(cur[1]), float(cur[2] / f), float(cur[3] / f)
+    return Candidate(cand.model, th, sc, x, y, coarse=cand.coarse, alignment=value)
+
+
+def _verify(feat: Features, model: OutlineModel, cand: Candidate, level: int) -> Candidate:
+    """Edge support and boundary contrast of the outline at the candidate pose (on 'level')."""
+    f = 0.5 ** level
+    a, b = feat.fields(level)
+    pts, nrm = model.at(f, step=1.5, cap=900)
+    c, s = math.cos(cand.theta), math.sin(cand.theta)
+    rot = np.array([[c, -s], [s, c]])
+    q = (pts * cand.scale) @ rot.T + np.array([cand.x * f, cand.y * f])
+    n = nrm @ rot.T
+    h, w = a.shape
+    inside = (q[:, 0] >= 2) & (q[:, 1] >= 2) & (q[:, 0] <= w - 3) & (q[:, 1] <= h - 3)
+    c2, s2 = _doubled(nrm, np.array([cand.theta]))
+    best = np.full(len(q), -1.0)
+    for o in (-2.0, -1.0, 0.0, 1.0, 2.0):
+        qq = q + o * n
+        v = _sample(a, qq) * c2[0] + _sample(b, qq) * s2[0]
+        best = np.maximum(best, v)
+    support = float(np.mean((best > 0.5) & inside))
+    lab = feat.lab(level)
+    d = max(2.0, 4.0 * f * 2)
+    lin = _sample(lab, q - d * n)
+    lout = _sample(lab, q + d * n)
+    okc = inside & (q[:, 0] - d * abs(n[:, 0]) >= 0) & (q[:, 0] + d * abs(n[:, 0]) <= w - 1)
+    diff = lin - lout
+    step = np.sqrt((0.5 * diff[:, 0]) ** 2 + diff[:, 1] ** 2 + diff[:, 2] ** 2)
+    contrast = float(np.mean((step >= 6.0) & okc))
+    cand.support, cand.contrast, cand.visible = support, contrast, float(inside.mean())
+    return cand
+
+
+@dataclass(frozen=True)
+class SearchWindow:
+    box: tuple[float, float, float, float]       # allowed fixture-origin positions, full-res px
+    angle_center_deg: float = 0.0
+    angle_range_deg: float = 180.0
+    scale_lo: float = 0.92
+    scale_hi: float = 1.08
+
+
+def locate(feat: Features, models: Sequence[OutlineModel], window: SearchWindow, *, final_level: int = 1,
+           keep: int = 3) -> list[Candidate]:
+    """Best candidate per model (sorted best first). Candidate.rank orders them; support/contrast verify them."""
+    if not models:
+        return []
+    radius = max(m.radius for m in models)
+    coarse_level = int(np.clip(round(math.log2(max(radius, 1.0) / COARSE_RADIUS_PX)), 0, 6))
+    final_level = min(final_level, coarse_level)
+    r_c = radius * 0.5 ** coarse_level
+    step_deg = math.degrees(1.6 / max(r_c, 8.0))
+    rng = float(min(180.0, max(0.0, window.angle_range_deg)))
+    n_t = max(1, int(math.ceil(2 * rng / step_deg)) + (0 if rng >= 180.0 else 1))
+    if rng >= 180.0:
+        thetas = np.radians(window.angle_center_deg + np.arange(n_t) * 360.0 / n_t - 180.0)
+    else:
+        thetas = np.radians(window.angle_center_deg + np.linspace(-rng, rng, n_t))
+    s_step = 1.6 / max(r_c, 8.0)
+    n_s = max(1, int(math.ceil(math.log(window.scale_hi / window.scale_lo) / s_step)) + 1)
+    scales = np.exp(np.linspace(math.log(window.scale_lo), math.log(window.scale_hi), n_s))
+    cands = _coarse(feat, models, coarse_level, window.box, thetas, scales, keep)
+    levels = list(range(coarse_level - 1, final_level - 1, -1)) or [final_level]
+    best: dict[int, Candidate] = {}
+    for cand in cands:
+        refined = _verify(feat, models[cand.model], _refine(feat, models[cand.model], cand, levels), final_level)
+        if cand.model not in best or refined.rank > best[cand.model].rank:
+            best[cand.model] = refined
+    return sorted(best.values(), key=lambda c: -c.rank)
