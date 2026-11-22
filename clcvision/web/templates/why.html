@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Why it failed</h1><div class="muted small"><a href="/results">Results</a> / {% if inspection_id == "latest" %}latest NG{% else %}<a href="/results/{{ inspection_id }}">inspection {{ inspection_id }}</a>{% endif %}</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-why" data-inspection-id="{{ inspection_id }}" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-why.js"></script>{% endblock %}

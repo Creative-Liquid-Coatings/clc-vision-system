@@ -1,0 +1,10 @@
+{% extends "shell.html" %}
+{% block title %}Insights{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Insights</h1><div class="muted small">What good and rejected parts measured, per check, and where the cycle time goes</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-insights" data-program="{{ program_number }}" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-insights.js"></script>{% endblock %}

@@ -94,6 +94,7 @@ function evidencePanel(r, st) {
   const main = imgs.find((i) => i.role === selRole);
   const others = imgs.filter((i) => i !== main);
   const head = cardHead(el("h2", {}, "Inspection ", el("a", { href: "/results/" + r.id }, "#" + r.id), badge(r.total_name), r.is_test ? badge("TEST") : null),
+    r.total_name !== "OK" ? el("a", { class: "btn", href: "/why/" + r.id }, "Why it failed") : null,
     el("a", { class: "btn", href: "/results/" + r.id }, "Evidence record"));
   const meta = el("div", { class: "meta-line" },
     el("span", {}, "Time ", el("b", {}, fmtTime(r.finished_at || r.started_at))),

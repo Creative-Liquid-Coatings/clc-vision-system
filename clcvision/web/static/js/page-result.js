@@ -14,7 +14,7 @@ function header(r) {
       el("div", { class: "grow" }, el("div", { style: { fontWeight: 700, fontSize: "17px" } }, r.headline || ""),
         f ? el("div", {}, "First fail: ", el("strong", {}, f.name), " - " + (f.message || f.status_name) + (f.reason_code !== null ? " (reason " + f.reason_code + ")" : "")) : null,
         (f && f.action) || r.action ? el("div", { class: "muted" }, "Action: " + ((f && f.action) || r.action)) : null),
-      el("div", { class: "pill-row" }, r.is_test ? badge("TEST") : null, r.challenge_part ? el("span", { class: "badge s-info" }, "challenge " + r.challenge_part) : null,
+      el("div", { class: "pill-row" }, r.total_name !== "OK" ? el("a", { class: "btn", href: "/why/" + r.id }, "Why it failed") : null, r.is_test ? badge("TEST") : null, r.challenge_part ? el("span", { class: "badge s-info" }, "challenge " + r.challenge_part) : null,
         r.program.signature_matches === false ? el("span", { class: "badge s-fault", title: "The program revision on file no longer has the signature this result ran under" }, "SIGNATURE MISMATCH") : null)));
 }
 
