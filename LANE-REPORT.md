@@ -25,7 +25,7 @@ Bring the original station's CAD and drawing capability into the new station as 
 - **LH/RH:** also 8/8 on Half Dome bad captures and 9/9 on the other recipes.
 - **Time per image (this PC):** cold full search median 1.48 s; with the taught pose hint median 231 ms. The original took 2-40 s.
 - **Silhouette:** all RH goods pass. The synthetic 2.5 % corner cut was flagged on 3 of 4 images, at the cut. The miss happened because the cut fell inside a learned not-judged region. A part 25-33 % out of frame gives reason 1 (out of view), not a short shot.
-- **Tests:** full suite 617 passed before the last guard change, then the CAD tests were re-run after it (see the commit log). The baseline was 592.
+- **Tests:** full suite 618 passed in 157 s (baseline 592, plus 26 CAD tests). The CAD tests alone take about 48 s.
 
 ## Not done / limits (honest)
 - **CAD-only teach:** on this cluttered bench (grey part on brown cabinets, white crate) it picks a wrong view. Teach now refuses rather than teaching garbage; a pose hint (resources cad.pose_hints, for example the original's cad_pose) or a plain backing is needed. A better segmentation (several GrabCut seeds, or an edge-based view score over more views) is the next step.
