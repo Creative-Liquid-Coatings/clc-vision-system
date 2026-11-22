@@ -551,3 +551,26 @@ def test_fixture_without_the_part_is_ng_and_never_moves(make_station):
     assert res.total == TotalStatus.NG and res.first_fail == "locator"
     assert tools["code"].status == ToolStatus.NOT_EXECUTED and tools["sticker_paper"].status == ToolStatus.NOT_EXECUTED
     assert not any(a.get("Zoom") == 12000 for a in rig.fleet.applied)
+
+
+# ------------------------------------------------------------------ an edited draft's settings reach the camera (2026-11-22)
+def test_an_edited_drafts_camera_settings_are_written_before_the_next_grab(make_station):
+    """A draft keeps its number and revision while it is edited; its new camera settings must still reach the camera
+    before the next overview grab. Live: an exposure edit ran the next trigger with the old exposure (the pending
+    return home re-applied the old view settings and the profile cache, keyed by number and revision, skipped)."""
+    program = ptz_program()
+    program.cameras[0].features["ExposureTime"] = 5000.0
+    rig = make_station(world(), program)
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    draft = rig.programs.get(program.number, 1)
+    edited = draft.model_copy(deep=True)
+    edited.cameras[0].features["ExposureTime"] = 2500.0
+    saved = rig.programs.save_draft(edited, "alice")
+    assert (saved.number, saved.revision) == (draft.number, draft.revision)          # edited in place
+    rig.station.set_trial(saved.number, saved.revision, "alice")
+    first = len(rig.fleet.applied)
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    applied = rig.fleet.applied[first:]
+    zoom_in = next(i for i, a in enumerate(applied) if a.get("Zoom") == 12000)       # the aimed shot: after the grab
+    exposures = [a["ExposureTime"] for a in applied[:zoom_in] if "ExposureTime" in a]
+    assert exposures and exposures[-1] == 2500.0, exposures                          # the overview used the edit

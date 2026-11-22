@@ -114,6 +114,13 @@ class _Run:
     identified: bool = False       # auto-select already decided for this trigger (re-grab after a switch)
 
 
+def _settings_key(cam: Any) -> str:
+    """A camera role's stored settings as one comparable value. A draft is edited in place (same number and
+    revision), so the profile cache must also notice a changed exposure (2026-11-22: an exposure edit on a draft ran
+    the next trigger with the old exposure, and the result recorded the old settings hash)."""
+    return repr((cam.imaging_class, sorted(cam.features.items()), sorted(cam.strobe.items())))
+
+
 def _ms(t0: float) -> float:
     return round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -709,7 +716,7 @@ class StationServiceImpl:
     def _acquire_and_execute(self, run: _Run, program: Program, purpose: str, mode: str) -> InspectionResult:
         aims = aimed_roles(program)
         roles = [c.role for c in program.cameras if c.role not in aims]   # aimed roles come after phase 1
-        home_problems = self._wait_home(aims)
+        home_problems = self._wait_home(aims, program)
         if home_problems:
             return self._save_evidence(run, program, self._not_evaluated(run, program, home_problems), {})
         t_settings = time.perf_counter()
@@ -757,12 +764,13 @@ class StationServiceImpl:
         budget = max(1, int(program.max_cycle_ms - ((time.perf_counter() - run.t0) * 1000.0 - settings_ms)))
         return AutoSelect.record(self._execute(run, program, images, budget), decision)
 
-    def _wait_home(self, aims: dict[str, Any]) -> list[Reason]:
+    def _wait_home(self, aims: dict[str, Any], program: Program | None = None) -> list[Reason]:
         """A camera that took an aimed shot must be back at its overview settings, and still, before the next
         overview grab (it returns while the result is reported)."""
         problems: list[Reason] = []
         for role in sorted({a.camera_role for a in aims.values()} | set(self._aim.homing())):
-            err = self._aim.wait_home(role)
+            current = next((c.features for c in program.cameras if c.role == role), None) if program else None
+            err = self._aim.wait_home(role, current)
             if err:
                 self.__dict__.setdefault("_profile_keys", {}).pop(role, None)
                 problems.append(reason(2004, NR_CAMERA, f"No overview image: {err}",
@@ -847,7 +855,7 @@ class StationServiceImpl:
                 continue
             if b is None:
                 continue
-            key = (program.number, program.revision, cam.role, b.serial)
+            key = (program.number, program.revision, cam.role, b.serial, _settings_key(cam))
             if keys.get(cam.role) == key:
                 continue
             profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),

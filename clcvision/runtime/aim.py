@@ -189,8 +189,13 @@ class AimShooter:
     def homing(self) -> list[str]:
         return sorted(self._homing)
 
-    def wait_home(self, role: str) -> str | None:
-        """Block until a camera returning to its overview settings is still; error text if it does not settle."""
+    def wait_home(self, role: str, current: dict[str, Any] | None = None) -> str | None:
+        """Block until a camera returning to its overview settings is still; error text if it does not settle.
+
+        current = the overview settings of the program about to run. The return trip was started with the settings of
+        the program that took the last aimed shot; when the program was edited since (a draft keeps its revision), the
+        confirming write must use the new settings, or the next overview is grabbed with the old exposure
+        (2026-11-22)."""
         pending = self._homing.pop(role, None)
         if pending is None:
             return None
@@ -198,7 +203,7 @@ class AimShooter:
         frame, waited = self._wait_still(role, 0, limit)
         if frame is None:
             return f"the camera of role '{role}' was still moving {waited:.0f} ms after returning from an aimed shot"
-        features = home_controls(home.features)          # the camera is still now: confirm it is home
+        features = home_controls(current if current else home.features)   # still now: confirm it is home
         applied = self._fleet.apply_profile(self._station, role, CameraProfile(
             role=role, imaging_class=home.imaging_class, features=features, strobe=home.strobe))
         missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
