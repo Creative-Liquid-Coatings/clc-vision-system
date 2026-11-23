@@ -180,6 +180,7 @@ def apply_profile(body: ProfileBody, request: Request) -> dict[str, Any]:
     profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
                             strobe=dict(cam.strobe))
     applied = ctx.fleet.apply_profile(station_id(ctx), role, profile)
+    _forget_station_settings(ctx)
     return {
         "role": role, "program": {"number": program.number, "revision": program.revision},
         "requested": jsonable(applied.requested), "read_back": jsonable(applied.read_back),
@@ -187,6 +188,13 @@ def apply_profile(body: ProfileBody, request: Request) -> dict[str, Any]:
                        for k, v in sorted(applied.mismatches.items())],
         "settings_sha256": applied.settings_sha256, "profile_sha256": profile.settings_sha256(), "ok": applied.ok,
     }
+
+
+def _forget_station_settings(ctx: Any) -> None:
+    """Settings written by hand: the station writes its program's own settings again before the next inspection."""
+    forget = getattr(getattr(ctx, "station", None), "forget_camera_settings", None)
+    if callable(forget):
+        forget()
 
 
 # ---------------------------------------------------------------------- live view and manual settings
@@ -217,6 +225,7 @@ def set_controls(serial: str, body: ControlsBody, request: Request) -> dict[str,
     user = require_at_least(request, "technician")
     ctx = get_ctx(request)
     applied = ctx.fleet.set_controls(serial, dict(body.features), user["name"])
+    _forget_station_settings(ctx)
     return {"ok": applied.ok, "requested": jsonable(applied.requested), "read_back": jsonable(applied.read_back),
             "mismatches": [{"feature": k, "requested": jsonable(v[0]), "read_back": jsonable(v[1])}
                            for k, v in sorted(applied.mismatches.items())],

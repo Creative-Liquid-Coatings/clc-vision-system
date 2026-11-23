@@ -292,6 +292,36 @@ def upright(gray: np.ndarray, region: TextRegion, turn: int = 0, margin: float =
     return turn_view(patch, turn)
 
 
+def paper_only(patch: np.ndarray) -> np.ndarray:
+    """A label cut out at its own angle, with whatever lies outside the paper painted paper-white.
+
+    Added 2026-11-22: around the rounded date sticker of the black Midnight part, the dark corners of the part inside
+    the label's rectangle made Tesseract read 7/28/2026 as 7128/2026 in 3 of 4 live close-ups. With them painted
+    over, all 32 test reads were right (4 close-ups x 4 print sizes x psm 6 and 11). The patch is left as it is
+    unless the paper (the bright class) clearly is the label: light print on dark paper is not touched."""
+    if patch.size == 0 or min(patch.shape[:2]) < 8:
+        return patch
+    _, bright = cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    width = min(patch.shape[:2])
+    close = max(3, int(round(width * 0.12)) | 1)                 # the print lies inside the paper: close over it
+    bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((close, close), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(bright)
+    if n < 2:
+        return patch
+    paper = (lab == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))).astype(np.uint8)
+    contours, _ = cv2.findContours(paper, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    inside = np.zeros_like(paper)
+    cv2.drawContours(inside, contours, -1, 1, -1)
+    edge = max(3, int(round(width * 0.04)) | 1)
+    inside = cv2.erode(inside, np.ones((edge, edge), np.uint8))
+    share = float(inside.mean())
+    if share < 0.6 or share > 0.995:                            # not a paper label, or nothing around it
+        return patch
+    out = patch.copy()
+    out[inside == 0] = np.uint8(np.percentile(patch[inside > 0], 90))
+    return out
+
+
 def turn_view(patch: np.ndarray, turn: int) -> np.ndarray:
     codes = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
     return patch if turn % 360 == 0 else cv2.rotate(patch, codes[turn % 360])
@@ -626,6 +656,7 @@ class TextRead(BaseTool):
                 raise ToolFailure(ToolStatus.NG, R_NO_LABEL, "no paper label in the ROI")
             turns: tuple[int, ...] = {"auto": (0, 180), "upright": (0,), "all": (0, 90, 180, 270)}[orientation]
             margin = 0.0
+            paper = True
         else:
             h, w = gray.shape
             angle, strength = (0.0, 99.0) if orientation == "upright" else text_angle(gray)
@@ -634,10 +665,13 @@ class TextRead(BaseTool):
             turns = (0,) if orientation == "upright" else (0, 180) if orientation == "auto" and strength >= 1.5 \
                 else (0, 90, 180, 270)
             margin = 4.0
+            paper = False
         scales = CONFIRM_SCALES[:params["confirm"]]
         views, keys = [], []
         for index, reg in enumerate(regions):
             patch = upright(gray, reg, 0, margin)
+            if paper:
+                patch = paper_only(patch)
             for variant, scale in enumerate(scales):
                 clean = clean_view(patch, params["char_height_px"] * scale)
                 for turn in turns:

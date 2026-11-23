@@ -208,8 +208,9 @@ class AimShooter:
         applied = self._fleet.apply_profile(self._station, role, profile)
         missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
         edited = any(features.get(k) != home.features.get(k) for k in HOME_KEYS if k in features)
-        if missed and edited and self.settle(role):
-            # the program's own view was edited since the last aimed shot: the camera was on its way there
+        if missed and self.settle(role):
+            # the camera was on its way there: the program's own view was edited since the last aimed shot, or the
+            # camera was moved meanwhile (a power cycle sends the ValueHD to its own home; 2026-11-22)
             applied = self._fleet.apply_profile(self._station, role, profile)
             missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
         if missed:

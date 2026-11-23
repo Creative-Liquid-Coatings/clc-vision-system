@@ -686,3 +686,41 @@ def test_camera_settings_are_written_again_after_a_not_evaluated_inspection(make
     monkeypatch.setattr(rig.station._evidence, "save_image", real)
     assert rig.station.trigger(user="alice").total == TotalStatus.OK
     assert sum(1 for a in rig.fleet.applied if a == dict(HOME)) == writes + 1
+
+
+def _reports_its_position(rig: Any) -> None:
+    rig.fleet.controls = lambda serial: {"controls": {k: {"value": v} for k, v in rig.fleet.state.items()}}
+
+
+def test_a_camera_moved_since_the_last_inspection_is_set_up_again(make_station):
+    # A power cycle sends the ValueHD to its own home with autofocus on; the station kept its cached settings and
+    # judged that view as "no part" until the program changed (2026-11-22). One read-only control read per trigger.
+    rig = make_station(world(), settings_program(max_cycle_ms=30000))
+    _reports_its_position(rig)
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    writes = rig.fleet.applied.count(dict(HOME))
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    assert rig.fleet.applied.count(dict(HOME)) == writes              # still in place: nothing written
+    rig.fleet.state.update(Pan=4, Tilt=-3, Focus=15000)                # power cycle
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    assert rig.fleet.applied.count(dict(HOME)) == writes + 1
+
+
+def test_a_camera_moved_after_an_aimed_tour_is_sent_home_and_waited_for(make_station):
+    # The return trip from the last close-up is confirmed before the next part; a camera moved meanwhile reported
+    # "did not return to Pan=0" and the part was NOT EVALUATED. Now the station waits for it to get there.
+    rig = make_station(world(), ptz_program())
+    _reports_its_position(rig)
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    rig.fleet.state.update(Pan=4, Tilt=-3, Focus=15000)                # power cycle between two parts
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+
+
+def test_settings_changed_by_hand_are_replaced_before_the_next_inspection(make_station):
+    rig = make_station(world(), ptz_program())
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    writes = rig.fleet.applied.count(dict(HOME))
+    rig.station.forget_camera_settings()
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    assert rig.fleet.applied.count(dict(HOME)) == writes + 1

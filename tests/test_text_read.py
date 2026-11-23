@@ -252,3 +252,26 @@ def test_reads_that_disagree_are_ng_24_never_a_read(monkeypatch):
     res = read(paste(dark_scene(), label_patch(), (450, 350), 0), confirm=2, **DATES)
     assert res.status == ToolStatus.NG and res.reason == T.R_UNCONFIRMED and "9/4/2026 vs 9/1/2026" in res.message
     assert res.values["confirmed"] == "no" and "date" not in res.values
+
+
+def test_paper_only_paints_the_part_around_a_rounded_sticker_white():
+    # Midnight part, 2026-11-22: dark part corners inside a rounded sticker's rectangle broke the date read.
+    import cv2 as _cv2
+    from clcvision.tools.text import paper_only
+    patch = np.full((124, 495), 40, np.uint8)                       # dark part
+    _cv2.rectangle(patch, (30, 4), (465, 119), 225, -1)             # the sticker body ...
+    _cv2.rectangle(patch, (4, 30), (490, 93), 225, -1)
+    for cx, cy in ((30, 30), (465, 30), (30, 93), (465, 93)):     # ... with rounded corners
+        _cv2.circle(patch, (cx, cy), 26, 225, -1)
+    _cv2.putText(patch, "7/28/2026", (60, 70), _cv2.FONT_HERSHEY_SIMPLEX, 1.4, 20, 4)
+    out = paper_only(patch)
+    assert out[1, 1] > 200 and out[122, 493] > 200                  # the corners are paper-white now
+    assert (out[40:90, 60:300] < 100).sum() == (patch[40:90, 60:300] < 100).sum()   # the print is untouched
+
+
+def test_paper_only_leaves_light_print_on_dark_paper_alone():
+    from clcvision.tools.text import paper_only
+    import cv2 as _cv2
+    patch = np.full((124, 495), 30, np.uint8)
+    _cv2.putText(patch, "7/28/2026", (60, 70), _cv2.FONT_HERSHEY_SIMPLEX, 1.4, 230, 4)
+    assert np.array_equal(paper_only(patch), patch)

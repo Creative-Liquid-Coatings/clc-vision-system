@@ -264,3 +264,31 @@ def test_summary_lists_every_code_read_on_the_part_once():
     assert summary(prog(r"OTHER-\d+"), {"main": a, "second": b}).reason == 21
     none = summary(prog(), {"main": np.full_like(a, 90), "second": b})
     assert none.status == ToolStatus.NG and none.values["count"] == 0
+
+
+def _sticker():
+    s = np.full((38, 70), 228, np.uint8)
+    cv2.putText(s, "7/28/2026", (3, 15), cv2.FONT_HERSHEY_PLAIN, 0.8, 30, 1)
+    cv2.putText(s, "6:27PM CLC", (3, 31), cv2.FONT_HERSHEY_PLAIN, 0.8, 30, 1)
+    return s
+
+
+def test_find_can_skip_the_spot_an_earlier_finder_chose():
+    # Program 12, 2026-11-22: the date sticker is searched anywhere on the part by a second code.find that skips the
+    # Data Matrix label the first one chose (by code-likeness the two swap places from part to part). The label
+    # search keeps the turned sticker out by its size (its box grows when it is turned).
+    from clcvision.testing.programs import context
+    from clcvision.tools.base import create
+    img = _place(_place(_dark_clutter(23), _label("26241A63034581AW000039", scale=1), 600, 760), _sticker(), 1140, 410, 70.0)
+    dm = run_tool(img, tool("dm", "code.find", _whole(img), params={"kinds": "labels", "min_area_mm2": 5500 / S ** 2}))
+    assert dm.status == ToolStatus.OK and abs(dm.pose.x - 600) < 60 and abs(dm.pose.y - 760) < 40
+    spec = tool("st", "code.find", _whole(img), params={"kinds": "labels", "exclude_tools": ["dm"]})
+    plain = create(spec).run(context(img, spec))
+    ctx = context(img, spec)
+    ctx.upstream["dm"] = dm
+    st = create(spec).run(ctx)
+    assert plain.values["count"] == 2 and st.values["count"] == 1
+    assert st.status == ToolStatus.OK and abs(st.pose.x - 1140) < 30 and abs(st.pose.y - 410) < 40
+    ctx = context(img, spec)
+    ctx.upstream["dm"] = run_tool(img, tool("dm", "code.find", roi_rect(10, 10, 8, 8)))   # found nothing: no skip
+    assert create(spec).run(ctx).values["count"] == 2

@@ -40,7 +40,7 @@ from ..plc.map import (NR_CAMERA, NR_CHALLENGE, NR_FAULT, NR_HEARTBEAT, NR_OFFLI
 from ..store.codec import to_jsonable
 from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIVATION, KV_MODE, KV_TEST_COUNTERS,
                         Store, iso, utc_now)
-from .aim import AimShooter, aimed_roles, overview_program, target_ok, target_point
+from .aim import AimShooter, aimed_roles, off_target, overview_program, target_ok, target_point
 from .autoselect import AutoSelect
 from .evidence import EvidenceWriter, overlay_path
 from .services import ServiceError
@@ -884,7 +884,9 @@ class StationServiceImpl:
                 continue
             key = (program.number, program.revision, cam.role, b.serial, _settings_key(cam))
             if keys.get(cam.role) == key:
-                continue
+                if self._camera_still_set(cam, b.serial):
+                    continue
+                keys.pop(cam.role, None)   # moved since: power cycle, another program or a change on the Cameras page
             profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
                                     strobe=dict(cam.strobe))
             try:
@@ -955,6 +957,45 @@ class StationServiceImpl:
             action=next((r.action for r in reasons if r.action), ""))]
         result.first_fail = STATION_TOOL_ID
         return result
+
+    def forget_camera_settings(self) -> None:
+        """Camera settings were changed by hand (Cameras page): the program's own settings are written again before
+        the next inspection, instead of judging parts with the hand-set ones (2026-11-22)."""
+        self.__dict__.setdefault("_profile_keys", {}).clear()
+
+    def _camera_still_set(self, cam: Any, serial: str) -> bool:
+        """For a PTZ camera this station already set up: are pan, tilt, zoom and the manual focus still where the
+        program put them? One read-only control read, about 50 ms. A power cycle sends the ValueHD to its own home
+        with autofocus on, and the station kept judging that view as "no part in the fixture" until the program
+        changed (2026-11-22). True when it cannot tell: the grab and the image quality check still judge the result."""
+        f = cam.features
+        if not any(k in f for k in ("Pan", "Tilt", "Zoom")):
+            return True
+        read = getattr(self._fleet, "controls", None)
+        if not callable(read):
+            return True
+
+        def live() -> dict[str, Any]:
+            ctl = (read(serial) or {}).get("controls") or {}
+            return {k: (ctl.get(k) or {}).get("value") for k in ("Pan", "Tilt", "Zoom", "Focus")}
+
+        try:
+            now = live()
+            if off_target(now, {k: f[k] for k in ("Pan", "Tilt", "Zoom") if k in f}):
+                return False
+            focus = f.get("Focus")
+            manual = str(f.get("FocusAuto", "Off")).strip().lower() in ("off", "false", "0", "manual")
+            if manual and isinstance(focus, (int, float)) and not isinstance(focus, bool):
+                deadline = time.monotonic() + 0.8      # a focus still coming home from above gets there
+                while not _focus_close(now.get("Focus"), focus):
+                    if time.monotonic() > deadline:
+                        return False
+                    time.sleep(0.1)
+                    now = live()
+        except Exception:  # noqa: BLE001
+            log.debug("camera position check for role %s failed", cam.role, exc_info=True)
+            return True
+        return True
 
     def _land_focus(self, cam: Any, program: Program, serial: str) -> Any:
         """Write a PTZ camera's manual overview focus last and on its own, and wait until the camera reports it.

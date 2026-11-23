@@ -339,6 +339,8 @@ class CodeFind(BaseTool):
                   maximum=20),
         ParamSpec("min_area_mm2", "float", 0.0, "Smallest candidate area: keeps bright hardware such as metal clips "
                   "from counting as labels", "mm2", minimum=0.0),
+        ParamSpec("exclude_tools", "str_list", [], "Skip the spots earlier code.find tools chose: a date sticker "
+                  "search that must not land on the Data Matrix label"),
     )
     REASONS = {2: ("Fewer candidates than the rank",
                    "Fewer labels or codes on the part than expected: check the part.")}
@@ -360,6 +362,7 @@ class CodeFind(BaseTool):
         x0, y0 = region.box[0], region.box[1]
         mask = region.mask
         found: list[tuple[int, float, int, str, Box, float]] = []
+        skip = _chosen_boxes(ctx, params["exclude_tools"])
         for kind, (bx0, by0, bx1, by1), _ in code_blobs(gray):
             if params["kinds"] == "labels" and kind != "label":
                 continue
@@ -368,6 +371,8 @@ class CodeFind(BaseTool):
             cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
             if mask is not None and not mask[min(cy, mask.shape[0] - 1), min(cx, mask.shape[1] - 1)]:
                 continue
+            if any(sx0 <= x0 + cx <= sx1 and sy0 <= y0 + cy <= sy1 for sx0, sy0, sx1, sy1 in skip):
+                continue                                  # another finder's choice, e.g. the Data Matrix label
             score = code_likeness(_interior(gray, (bx0, by0, bx1, by1)))
             if score < params["min_score"]:
                 continue
@@ -396,6 +401,22 @@ class CodeFind(BaseTool):
         out.set("kind", kind)
         out.pose = Pose2D(x, y, 0.0, float(ctx.px_per_mm))
         out.draw("polygon", _box_corners(bx0 + x0, by0 + y0, bx1 + x0, by1 + y0), f"code? ({kind})")
+
+
+def _chosen_boxes(ctx: ToolContext, tool_ids: Any) -> list[tuple[float, float, float, float]]:
+    """Image boxes (x0, y0, x1, y1) chosen by the listed earlier code.find tools, grown by a quarter of their size on
+    each side. Added 2026-11-22 for the Midnight fixture program: by code-likeness the date sticker and the Data
+    Matrix label swap places from part to part, so the sticker search skips whatever the label search chose."""
+    boxes: list[tuple[float, float, float, float]] = []
+    for tool_id in tool_ids or ():
+        res = ctx.upstream.get(tool_id)
+        values = (res.values or {}) if res is not None else {}
+        try:
+            x, y, w, h = (float(values[k]) for k in ("x_px", "y_px", "w_px", "h_px"))
+        except (KeyError, TypeError, ValueError):
+            continue                                      # that finder found nothing: nothing to skip
+        boxes.append((x - 0.75 * w, y - 0.75 * h, x + 0.75 * w, y + 0.75 * h))
+    return boxes
 
 
 def _box_corners(x0: float, y0: float, x1: float, y1: float) -> np.ndarray:
