@@ -129,8 +129,46 @@ export function button(label, onclick, opts = {}) {
   const b = el("button", { class: "btn" + (opts.kind ? " " + opts.kind : ""), type: "button", title: opts.title || null }, label);
   const need = opts.disabled && typeof opts.why === "string" ? opts.why.match(ROLE_NEED) : null;
   if (need) return lockButton(b, need[1], opts.why);
+  // opts.explain: a button that cannot act now stays tappable and says why (touch screens show no tooltip).
+  if (opts.disabled && opts.why && opts.explain) { b.addEventListener("click", (e) => onclick(e, b)); return explain(b, opts.why); }
   if (opts.disabled) { b.disabled = true; if (opts.why) b.title = opts.why; }
   b.addEventListener("click", (e) => onclick(e, b));
+  return b;
+}
+
+// The role a refusal names: "Requires engineer or above ..." (pages) or "... needs the quality role." (Studio), else "".
+const ROLE_WHY = /^Requires (\w+) or above|needs the (\w+) role/i;
+export function roleIn(why) {
+  const m = typeof why === "string" ? why.match(ROLE_WHY) : null;
+  const r = m ? (m[1] || m[2]).toLowerCase() : "";
+  return ROLES.includes(r) ? r : "";
+}
+
+// Night UI2 (2026-11-22): a control that cannot act now is not greyed out with the reason in a hover tooltip (a touch
+// screen cannot hover). It stays tappable: a tap shows the reason, and when a higher role would unlock it, the sign-in.
+// explain(b, why) can be called again on the same button (Studio re-renders its bar); explain(b, "") makes it normal.
+export function explain(b, why, minRole) {
+  if (!b.dataset.explainWired) {
+    b.dataset.explainWired = "1";
+    b.addEventListener("click", (e) => {
+      const w = b.dataset.why;
+      if (!w) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      const r = b.dataset.needRole;
+      if (r && !can(r)) signIn(r, w);
+      else toast(w, "info");
+    }, { capture: true });
+  }
+  const r = why ? (minRole || roleIn(why)) : "";
+  const byRole = !!r && !can(r);
+  b.disabled = false;
+  b.dataset.why = why || "";
+  b.dataset.needRole = byRole ? r : "";
+  b.classList.toggle("locked", byRole);
+  b.classList.toggle("blocked", !!why && !byRole);
+  if (why) { b.setAttribute("aria-disabled", "true"); b.title = why; }
+  else b.removeAttribute("aria-disabled");
   return b;
 }
 
@@ -141,12 +179,12 @@ export function lockButton(b, minRole, why) {
   b.classList.add("locked");
   b.setAttribute("aria-disabled", "true");
   b.title = why || needRole(minRole);
-  b.addEventListener("click", (e) => { e.preventDefault(); e.stopImmediatePropagation(); signIn(minRole); }, { capture: true });
+  b.addEventListener("click", (e) => { e.preventDefault(); e.stopImmediatePropagation(); signIn(minRole, why); }, { capture: true });
   return b;
 }
 
 // Switch user / role. Names go into the audit trail with every change.
-export function signIn(minRole) {
+export function signIn(minRole, why) {
   const user = currentUser();
   const atLeast = (r) => ROLES.indexOf(r) >= ROLES.indexOf(minRole || "operator");
   const name = el("input", { type: "text", value: user.name === "operator" ? "" : user.name, maxlength: "40", placeholder: "Your name", autocomplete: "off" });
@@ -157,13 +195,18 @@ export function signIn(minRole) {
     try { await api("POST", "/api/me", { name: name.value.trim(), role: sel.value }); location.reload(); } catch (err) { /* api() showed it */ }
   }, { kind: "primary" });
   const body = el("div", { class: "stack" },
-    el("p", {}, minRole ? "This needs the " + cap(minRole) + " role or higher. You are signed in as " + cap(user.role) + "." :
+    el("p", {}, minRole ? (reasonText(why) || "This needs the " + cap(minRole) + " role or higher.") + " You are signed in as " + cap(user.role) + "." :
       "Choose your name and role. Operators can watch and run; technicians set up cameras and test; engineers create and teach programs; Quality approves."),
     el("label", { class: "f" }, "Name", name), el("label", { class: "f" }, "Role", sel));
   name.addEventListener("keydown", (e) => { if (e.key === "Enter") go.click(); });
   const dlg = dialog(minRole ? "Sign in as " + cap(minRole) : "Switch user", body, [go]);
   name.focus();
   return dlg;
+}
+
+// The reason a locked control gave, without the "(switch user, top right)" hint (this dialog is the switch).
+function reasonText(why) {
+  return typeof why === "string" ? why.replace(/\s*\(switch user, top right\)/i, "").trim() : "";
 }
 
 export function dialog(title, body, actions) {
@@ -176,6 +219,48 @@ export function dialog(title, body, actions) {
   dlg.showModal();
   return dlg;
 }
+
+// OK/Cancel question in the app's own dialog (touch-friendly, unlike window.confirm). Resolves true only on OK;
+// Cancel, Close, Escape or a click on Close resolve false.
+export function confirmBox(title, text, okLabel = "OK", cancelLabel = "Cancel") {
+  return new Promise((resolve) => {
+    let answer = false;
+    const ok = el("button", { class: "btn primary", type: "button" }, okLabel);
+    const no = el("button", { class: "btn", type: "button" }, cancelLabel);
+    const body = typeof text === "string" ? el("p", { class: "confirm-q" }, text) : text;
+    const dlg = dialog(title, body, [no, ok]);
+    dlg.classList.add("confirm");
+    ok.addEventListener("click", () => { answer = true; dlg.close(); });
+    no.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("cancel", () => { answer = false; });        // Escape
+    dlg.addEventListener("close", () => resolve(answer));
+    ok.focus();
+  });
+}
+
+// Compact "More" menu for table rows: a <details> whose panel floats with position: fixed (a table wrapper with
+// overflow would clip an absolute panel). Keyboard: Tab to "More", Enter/Space opens, Tab through the items, Escape
+// closes and returns focus. A tap outside closes it; choosing an item closes it.
+export function menuButton(label, items, opts = {}) {
+  const list = items.filter(Boolean);
+  const panel = el("div", { class: "menu-panel", role: "group", "aria-label": opts.ariaLabel || label }, list);
+  const sum = el("summary", { class: "btn" + (opts.kind ? " " + opts.kind : ""), title: opts.title || label, "aria-haspopup": "true" }, label);
+  const d = el("details", { class: "menu" }, sum, panel);
+  const place = () => {
+    const r = sum.getBoundingClientRect();
+    panel.style.top = "0px"; panel.style.left = "0px";
+    const w = panel.offsetWidth, h = panel.offsetHeight;
+    const below = r.bottom + 4 + h <= window.innerHeight || r.top - 4 - h < 0;
+    panel.style.top = Math.round(below ? r.bottom + 4 : r.top - 4 - h) + "px";
+    panel.style.left = Math.round(Math.max(4, Math.min(r.right - w, window.innerWidth - w - 4))) + "px";
+  };
+  d.addEventListener("toggle", () => { if (d.open) place(); });
+  // Capture phase: locked items stop their own click, the menu must still close.
+  panel.addEventListener("click", (e) => { if (e.target.closest("button,a")) setTimeout(() => { d.open = false; }, 0); }, true);
+  return d;
+}
+window.addEventListener("scroll", () => document.querySelectorAll("details.menu[open]").forEach((d) => { d.open = false; }), true);
+window.addEventListener("resize", () => document.querySelectorAll("details.menu[open]").forEach((d) => { d.open = false; }));
 
 export function onLive(name, fn) { window.addEventListener("clcv:" + name, (e) => fn(e.detail)); }
 
@@ -196,10 +281,16 @@ export function helpTipRight(label, ...content) {
 }
 // One open help panel at a time; a click elsewhere or Escape closes it.
 document.addEventListener("click", (e) => {
-  document.querySelectorAll("details.help[open]").forEach((d) => { if (!d.contains(e.target)) d.open = false; });
+  document.querySelectorAll("details.help[open], details.menu[open]").forEach((d) => { if (!d.contains(e.target)) d.open = false; });
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") document.querySelectorAll("details.help[open]").forEach((d) => { d.open = false; });
+  if (e.key !== "Escape") return;
+  document.querySelectorAll("details.menu[open]").forEach((d) => {
+    const back = d.contains(document.activeElement);
+    d.open = false;
+    if (back) d.querySelector("summary").focus();
+  });
 });
 
 export function totalBadge(name) { return badge(name || "NONE"); }

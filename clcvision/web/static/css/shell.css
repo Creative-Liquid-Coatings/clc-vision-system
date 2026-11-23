@@ -254,3 +254,29 @@ details.help .help-body ul, details.help .help-body ol { margin: 4px 0 0; paddin
 .page-head > div:first-child { flex: 1 1 360px; min-width: 0; }
 .page-programs table.t td:last-child .btn { padding: 6px 11px; white-space: nowrap; }
 .toolbar .tb-spacer { flex: 1 1 auto; }
+
+/* ---- Night UI2 (2026-11-22): touch-friendly refusals, compact program rows, confirm dialog. Same tokens. ---- */
+/* A control that cannot act now: greyed like :disabled but tappable - a tap says why (no lock: no role would help). */
+.btn.blocked { opacity: .5; cursor: help; }
+.btn.blocked:hover { background: var(--panel); }
+.btn.primary.blocked:hover { background: var(--accent); }
+/* Compact row actions: the main action plus a "More" menu whose panel floats (position: fixed, placed by ui.js). */
+.row-actions { flex-wrap: nowrap; align-items: center; }
+.row-actions > .btn { white-space: nowrap; }
+details.menu { position: relative; display: inline-block; }
+details.menu > summary { list-style: none; white-space: nowrap; user-select: none; }
+details.menu > summary::-webkit-details-marker { display: none; }
+details.menu > summary::after { content: "\25BE"; font-size: .8em; color: var(--muted); }
+details.menu[open] > summary { background: var(--panel-2); border-color: var(--accent); }
+details.menu .menu-panel { position: fixed; z-index: 60; display: flex; flex-direction: column; gap: 2px; min-width: 190px; padding: 6px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: 0 8px 24px rgba(0, 0, 0, .18); }
+details.menu .menu-panel .btn { justify-content: flex-start; width: 100%; border-color: transparent; min-height: 36px; white-space: nowrap; }
+details.menu .menu-panel .btn:hover, details.menu .menu-panel .btn:focus-visible { background: var(--panel-2); border-color: var(--line); }
+details.menu .menu-panel .btn.primary { color: var(--text); background: var(--panel); border-color: transparent; font-weight: 600; }
+/* OK/Cancel question (Run page program picker). */
+dialog.confirm { max-width: min(480px, 94vw); }
+dialog.confirm .confirm-q { margin: 0 0 6px; font-size: 16px; font-weight: 600; }
+dialog.confirm .dlg-foot .btn { min-width: 96px; justify-content: center; min-height: 40px; }
+/* Programs: long revision notes clamp to two lines; a tap shows the whole note. */
+.rev-note.clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; cursor: pointer; max-width: 46ch; }
+.rev-note.clamp.open { display: block; -webkit-line-clamp: unset; }

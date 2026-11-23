@@ -1,25 +1,42 @@
 // Programs: latest revision per number, revisions on demand, approve (quality) and activate (engineer).
 import { el, api, fmtTime, fmtSig } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, table, button, act, helpTipRight } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, table, button, act, helpTipRight, menuButton } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 let items = [];
 const expanded = new Map();   // number -> revisions
 
-function actions(p) {
-  const out = [el("a", { class: "btn", href: "/programs/" + p.number + "/studio" }, "Open in Studio")];
+// Night UI2: one row = one line. The main action is a button; everything else sits in a small "More" menu (keyboard:
+// Tab to More, Enter opens, Tab through, Escape closes). Main = the life-cycle step this user can take now, else Studio.
+// Actions this role may not take stay in the menu, locked: a tap says why and offers the sign-in.
+function actionItems(p, withRevs) {
+  const studio = { key: "studio", node: () => el("a", { class: "btn", href: "/programs/" + p.number + "/studio" }, "Open in Studio") };
+  const out = [studio];
   if (p.state === "verified") {
-    out.push(button("Approve", (e, b) => approve(p, b), { kind: "primary", disabled: !can("quality"),
-      why: needRole("quality") + " The author of a revision cannot approve it." }));
+    out.push({ key: "approve", ready: can("quality"), node: (main) => button("Approve", (e, b) => approve(p, b), { kind: main ? "primary" : null,
+      disabled: !can("quality"), why: needRole("quality") + " The author of a revision cannot approve it." }) });
   }
   if (p.state === "approved") {
-    out.push(button("Activate", (e, b) => activate(p, b), { disabled: !can("engineer"), why: needRole("engineer") }));
+    out.push({ key: "activate", ready: can("engineer"), node: (main) => button("Activate", (e, b) => activate(p, b), { kind: main ? "primary" : null,
+      disabled: !can("engineer"), why: needRole("engineer") }) });
   }
   if (p.state !== "active" && p.state !== "retired" && p.tools > 0) {
-    out.push(button("Trial on station", (e, b) => trial(p, b), { disabled: !can("engineer"),
-      why: needRole("engineer"), title: "Run this revision on the real camera in Test mode (results are TEST)." }));
+    out.push({ key: "trial", node: () => button("Trial on station", (e, b) => trial(p, b), { disabled: !can("engineer"),
+      why: needRole("engineer"), title: "Run this revision on the real camera in Test mode (results are TEST)." }) });
   }
-  return el("div", { class: "row wrap gap-s" }, out);
+  if (withRevs) {
+    out.push({ key: "revisions", node: () => button(expanded.has(p.number) ? "Hide revisions" : "Revisions", (e, b) => toggle(p.number, b)) });
+  }
+  return out;
+}
+
+function actions(p, withRevs) {
+  const items = actionItems(p, withRevs);
+  const main = items.find((x) => x.ready) || items[0];
+  const rest = items.filter((x) => x !== main);
+  return el("div", { class: "row gap-s row-actions" }, main.node(true),
+    rest.length ? menuButton("More", rest.map((x) => x.node(false)), { ariaLabel: "More actions for P" + p.number + " r" + p.revision,
+      title: "More actions for program " + p.number + " r" + p.revision }) : null);
 }
 
 async function trial(p, b) {
@@ -41,16 +58,30 @@ const stateBadge = (s) => el("span", { class: "badge " + (PSTATE[s] || "s-idle")
 const columns = (withRevs) => [
   { label: "Active", render: activeCell },
   { label: "No.", cls: "num", render: (p) => el("strong", {}, p.number) },
-  { label: "Name", cls: "wrap", render: (p) => el("div", {}, p.name, p.revision_note ? el("div", { class: "small muted" }, p.revision_note) : null) },
+  { label: "Name", cls: "wrap", render: (p) => el("div", {}, p.name, p.revision_note ? revNote(p.revision_note) : null) },
   { label: "Rev", cls: "num", render: (p) => "r" + p.revision },
   { label: "State", render: (p) => stateBadge(p.state) },
   { label: "Signature", render: (p) => el("span", { class: "mono", title: "SHA-256 " + p.sha256 }, fmtSig(p.signature)) },
   { label: "Author", render: (p) => p.author || "-" },
   { label: "Approved by", cls: "wrap", render: (p) => p.approved_by ? el("span", {}, p.approved_by, el("div", { class: "small muted" }, fmtTime(p.approved_at))) : "-" },
   { label: "Checks", cls: "num", render: (p) => p.tools },
-  { label: "", render: (p) => el("div", { class: "row wrap gap-s" }, actions(p),
-      withRevs ? button(expanded.has(p.number) ? "Hide revisions" : "Revisions", (e, b) => toggle(p.number, b)) : null) },
+  { label: "", render: (p) => actions(p, withRevs) },
 ];
+
+// Night UI2: a long revision note (the live station has 10-line ones) is clamped to two lines so the row stays short;
+// a tap, click or Enter on it shows the whole note (touch screens cannot show the title tooltip).
+function revNote(text) {
+  const n = el("div", { class: "small muted rev-note", title: text }, text);
+  if (text.length <= 90) return n;
+  n.classList.add("clamp");
+  n.tabIndex = 0;
+  n.setAttribute("role", "button");
+  n.setAttribute("aria-expanded", "false");
+  const flip = () => { const open = n.classList.toggle("open"); n.setAttribute("aria-expanded", String(open)); };
+  n.addEventListener("click", flip);
+  n.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); flip(); } });
+  return n;
+}
 
 async function toggle(number, b) {
   if (expanded.has(number)) { expanded.delete(number); render(); return; }

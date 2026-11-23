@@ -8,6 +8,7 @@ import { renderResults } from "./results.js";
 import { LibraryPane, imageUrl } from "./library.js";
 import { openDialog, confirmDialog, settingsDialog, teachDialog, diffDialog, reportDialog } from "./dialogs.js";
 import { initScan } from "./scan.js";
+import { explain, helpTip, signIn } from "/static/js/ui.js";
 
 const RUN_DEBOUNCE_MS = 350;
 const STATE_CLASS = { draft: "s-idle", verified: "s-info", approved: "s-ok", active: "s-ok", retired: "s-idle" };
@@ -33,10 +34,13 @@ function blankProgram() {
 }
 
 // ------------------------------------------------------------------------------------------ revision bar
+// Night UI2: a refused action stays tappable and says why (toast), or offers the sign-in when a higher role would
+// unlock it - same behaviour as the locked buttons on the other pages. lifecycle() still re-checks before any request.
 function gate(btn, name, blocked) {
   const p = permission(name);
-  btn.disabled = !p.ok || !!blocked;
-  btn.title = blocked || p.why || "";
+  const why = blocked || (p.ok ? "" : p.why || "Not allowed.");
+  explain(btn, why);
+  btn.title = why;
 }
 
 function renderRevbar() {
@@ -70,7 +74,7 @@ function renderRevbar() {
   const save = $("btn-save");
   const nextRev = m && m.revisions.length ? Math.max(...m.revisions.map((r) => r.revision)) + 1 : p.revision + 1;
   save.textContent = !S.isNew && p.state !== "draft" ? "Save as rev " + nextRev : "Save draft";
-  save.disabled = !canEdit() || !dirty;
+  explain(save, !canEdit() ? permission("save").why : dirty ? "" : "No unsaved changes.");
   save.title = !canEdit() ? permission("save").why : dirty ? "Save draft (Ctrl+S)" : "No unsaved changes";
   const blocked = S.isNew ? "Save the new program first." : dirty ? "Save the draft first: this acts on the saved revision." : "";
   gate($("btn-verify"), "verify", blocked);
@@ -79,20 +83,30 @@ function renderRevbar() {
   $("btn-undo").disabled = !S.undo.length || !canEdit();
   $("btn-redo").disabled = !S.redo.length || !canEdit();
   const diff = $("btn-diff");
-  diff.disabled = !m || m.revisions.length < 2;
-  diff.title = diff.disabled ? "Only one revision so far" : "Compare this revision with an earlier one";
+  const noDiff = !m || m.revisions.length < 2;
+  explain(diff, noDiff ? (S.isNew ? "Save the new program first: there is nothing to compare yet." : "Only one revision so far: nothing to compare.") : "");
+  diff.title = noDiff ? diff.dataset.why : "Compare this revision with an earlier one";
 }
 
+// Night UI2: each notice is one short line; the full text sits behind its "?" (at 1366x768 two full-width banners
+// pushed the image down by about 90 px). [kind, short line, full text, optional action]
 function renderBanners() {
   const items = [];
-  if (!S.boot.engine.run) items.push(["warn", "The inspection engine is not loaded on this server: tools can be edited and saved, but not run or taught."]);
-  if (S.program && !canEdit()) items.push(["info", "Read-only: role '" + S.boot.user.role + "' cannot edit programs. Switch user (top right) to an engineer to edit; quality approves."]);
+  if (!S.boot.engine.run) items.push(["warn", "Engine not loaded: edit and save only",
+    "The inspection engine is not loaded on this server: tools can be edited and saved, but not run or taught."]);
+  if (S.program && !canEdit()) items.push(["info", "Read-only for " + S.boot.user.role,
+    "Read-only: role '" + S.boot.user.role + "' cannot edit programs. Switch user (top right) to an engineer to edit; quality approves.",
+    el("button", { class: "btn st-bn-act", type: "button", onclick: () => signIn("engineer", permission("edit").why) }, "Sign in to edit")]);
   if (S.program && !S.isNew && S.program.state !== "draft" && canEdit()) {
-    items.push(["info", "Revision " + S.program.revision + " is " + S.program.state + ". You may edit it: saving creates a new draft revision and leaves this one unchanged."]);
+    items.push(["info", "r" + S.program.revision + " is " + S.program.state + ": saving creates a new draft",
+      "Revision " + S.program.revision + " is " + S.program.state + ". You may edit it: saving creates a new draft revision and leaves this one unchanged."]);
   }
   const ap = permission("approve");
-  if (S.meta && !ap.ok && ["quality", "admin"].includes(S.boot.user.role) && /author/.test(ap.why)) items.push(["warn", ap.why]);
-  $("st-banners").replaceChildren(...items.map(([k, msg]) => el("div", { class: "banner " + k }, msg)));
+  if (S.meta && !ap.ok && ["quality", "admin"].includes(S.boot.user.role) && /author/.test(ap.why)) {
+    items.push(["warn", "You wrote this revision: another person must approve it", ap.why]);
+  }
+  $("st-banners").replaceChildren(...items.map(([k, short, full, extra]) => el("div", { class: "banner compact st-bn " + k },
+    el("span", { class: "st-bn-text", title: full }, short), helpTip("", full), extra || null)));
 }
 
 function renderAll() {

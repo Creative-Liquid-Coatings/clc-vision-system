@@ -17,6 +17,13 @@
 .st-banners { display: flex; flex-direction: column; gap: 6px; }
 .st-banners:empty { display: none; }
 .st-banners .banner { padding: 7px 12px; font-size: 14px; }
+/* Night UI2: notices side by side, one short line each, full text behind "?" (keeps the image up at 1366x768). */
+.st-banners { flex-direction: row; flex-wrap: wrap; }
+.st-banners .banner { margin: 0; }
+.st-banners .banner.st-bn { flex: 1 1 auto; min-width: 0; max-width: 100%; padding: 2px 6px 2px 12px; gap: 6px; align-items: center; min-height: 32px; }
+.st-bn-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 0 1 auto; }
+.st-bn details.help > summary { min-height: 24px; }
+.st-bn .st-bn-act { padding: 2px 10px; font-size: 13px; margin-left: auto; }
 
 /* Three panes */
 .st-panes { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 220px minmax(330px, 1fr) 380px; gap: 8px; }

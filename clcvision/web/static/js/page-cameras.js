@@ -80,7 +80,7 @@ function replaceWizard(b) {
         el("li", {}, el("a", { href: "/challenge" }, "Run the challenge parts"), ", then set CHALLENGED."), el("li", {}, "Quality verifies: set VERIFIED. Production may pass again.")));
     btn.remove();
     load();
-  }, { kind: "primary", disabled: !cands.length || !TECH(), why: needRole("technician") });
+  }, { kind: "primary", disabled: !cands.length || !TECH(), why: !TECH() ? needRole("technician") : "No unbound production camera found: connect it, then press Discover.", explain: true });
   dialog("Replace camera - " + b.role, body, [accept]);
 }
 
@@ -98,9 +98,12 @@ function bindingsCard() {
           (b.transitions || []).map((s) => button("Mark " + s, (e, btn) => transition(b, s, btn), { disabled: !TECH(), why: needRole("technician"),
             title: "Change role " + b.role + " from " + b.state + " to " + s + " (asks for a reason; recorded in the audit trail)" })),
           button("Replace...", () => replaceWizard(b), { disabled: !TECH(), why: needRole("technician") }),
-          button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !camOf(b.serial), why: needRole("technician") }),
+          button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !camOf(b.serial),
+            why: !TECH() ? needRole("technician") : "Camera " + b.serial + " is not in the camera list: press Discover.", explain: true }),
           button("Snapshot", (e, btn) => snapshot(b.serial, btn), { disabled: !TECH(), why: needRole("technician") }),
-          button("Apply profile", (e, btn) => applyProfile(b, btn), { disabled: !TECH() || !req.has(b.role), why: !TECH() ? needRole("technician") : "This role is not used by the active program." })) },
+          // Night UI2: a tap on a greyed "Apply profile" says why (touch screens cannot show the tooltip).
+          button("Apply profile", (e, btn) => applyProfile(b, btn), { disabled: !TECH() || !req.has(b.role),
+            why: !TECH() ? needRole("technician") : "Role " + b.role + " is not used by the active program, so there is no profile to apply.", explain: true })) },
     ], ov.bindings, { empty: empty("No camera is bound to this station.", "Press Discover, then bind a camera to each role the program uses.") }));
 }
 
@@ -136,8 +139,8 @@ function camerasCard() {
     { label: "Status", render: (c) => camStatus(c.status) },
     { label: "Bound", render: (c) => c.binding ? el("span", {}, c.binding.role, el("div", { class: "small muted" }, c.binding.state || "")) : el("span", { class: "muted" }, "unbound") },
     { label: "", render: (c) => el("div", { class: "row gap-s" },
-        button("Live view", () => openLive(c, { bindings: ov.bindings, onChange: load }), { kind: "primary", disabled: !TECH() || c.reachable === false, why: !TECH() ? needRole("technician") : "Camera not reachable" }),
-        button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable" }),
+        button("Live view", () => openLive(c, { bindings: ov.bindings, onChange: load }), { kind: "primary", disabled: !TECH() || c.reachable === false, why: !TECH() ? needRole("technician") : "Camera not reachable: check its cable and power, then press Discover.", explain: true }),
+        button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable: check its cable and power, then press Discover.", explain: true }),
         c.binding ? null : button("Remove", (e, btn) => forget(c, btn), { disabled: !TECH(), why: needRole("technician") })) },
   ], rows, { empty: empty("No cameras known yet.", "Press Discover to look for USB, network and industrial cameras.") }));
 }

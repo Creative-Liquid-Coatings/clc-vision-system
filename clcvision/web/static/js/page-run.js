@@ -1,6 +1,6 @@
 // Run screen: the trigger and the last verdict on top (sticky), big judgement tile, evidence with overlays, per-check bars, first-fail action, counters.
 import { el, api, fmtNum, fmtTime, badge, statusClass, fmtSig } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, cardHead, checkView, button, act, onLive, fmtAge, lockButton, helpTip, signIn } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, checkView, button, act, onLive, fmtAge, lockButton, helpTip, signIn, confirmBox } from "/static/js/ui.js";
 import { evidenceViewer, highlight } from "/static/js/overlay.js";
 
 const root = document.getElementById("root");
@@ -16,6 +16,8 @@ let progs = null;         // GET /api/programs (the program picker in the run ba
 let pickKey = "";         // the picker is rebuilt only when its content changes, so an open list is not closed
 let pickNode = null;
 let switching = false;    // a trial switch is being sent
+let pickList = [];        // the choices the picker shows (number, revision, name, state)
+let asking = false;       // the "Put ... on trial?" question is open
 
 const TILE = {
   OK: ["ok", "OK"], NG: ["ng", "NG"], NOT_EVALUATED: ["ne", "NOT EVALUATED"], TIMEOUT: ["ng", "NG - TIMEOUT"],
@@ -262,6 +264,7 @@ function programPicker(st, busy) {
   if (!progs) return el("span", { class: "rb-prog", title: text }, text);     // list not loaded: plain text as before
   const eng = can("engineer");
   const choices = pickChoices(cur, !!st.trial);
+  pickList = choices;
   const why = !eng ? "Changing the program needs the Engineer role."
     : busy ? "An inspection is running."
     : switching ? "Switching..."
@@ -291,9 +294,23 @@ function programPicker(st, busy) {
   return pickNode;
 }
 
+// Night UI2: switching the trial program asks once (OK/Cancel; Escape cancels) before POST /api/station/trial.
+const trialQuestion = (c) => "Put P" + c.number + " r" + c.revision + " (" + (c.state || "?") + ") on trial?";
+
 async function switchProgram(sel) {
-  if (!sel.value) return;
+  if (!sel.value || asking) return;
   const [number, revision] = sel.value.split(":").map(Number);
+  const c = pickList.find((x) => x.number === number && x.revision === revision) || { number, revision, state: "" };
+  asking = true;
+  let ok = false;
+  try {
+    ok = await confirmBox("Change the trial program", el("div", {},
+      el("p", { class: "confirm-q" }, trialQuestion(c)),
+      el("p", { class: "small muted" }, (c.name ? c.name + ". " : "") + "Test mode: results are flagged TEST and never release a part.")), "OK", "Cancel");
+  } finally {
+    asking = false;
+  }
+  if (!ok) { pickKey = ""; render(); return; }       // rebuild the picker: it shows the program still on the station
   switching = true; render();
   try {
     const st = await act(null, () => api("POST", "/api/station/trial", { number, revision }), "P" + number + " r" + revision + " is on trial (Test mode)");
