@@ -21,6 +21,7 @@ execute() keeps no state between calls (thread-safe; prepared models are cached 
 """
 from __future__ import annotations
 
+import copy
 import heapq
 import math
 import time
@@ -143,19 +144,26 @@ def _run_tool(spec: ToolSpec, ctx: ToolContext) -> ToolResult:
 
 
 def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[str, float] | None = None,
-            time_budget_ms: int | None = None) -> Execution:
-    """Run every tool of the program on the images (camera role -> frame); see the module rules."""
+            time_budget_ms: int | None = None, reuse: dict[str, ToolResult] | None = None) -> Execution:
+    """Run every tool of the program on the images (camera role -> frame); see the module rules.
+
+    reuse (added 2026-11-22): results of THIS program's overview tools on THESE images, from the station's aim
+    target search (overview_program). A tool that runs before the first aimed-role tool has the same inputs and the
+    same earlier results in both runs, so its result is taken over instead of computed again (about 0.18 s a part
+    for the fixture programs). Tools after the first aimed-role tool always run: they may read aimed results."""
     started = time.perf_counter()
     scales = role_scales(program, px_per_mm)
     aims = aim_specs(program)
     order, errors = plan(program)
+    first_aimed = next((pos for pos, i in enumerate(order) if program.tools[i].camera_role in aims), len(order))
     duplicates = {tool_id for tool_id, n in Counter(t.id for t in program.tools).items() if n > 1}
     by_index: dict[int, ToolResult] = {}
     by_id: dict[str, ToolResult] = {}
     timed_out = False
-    for idx in order:
+    for pos, idx in enumerate(order):
         spec = program.tools[idx]
         t0 = time.perf_counter()
+        reused: ToolResult | None = None
         if time_budget_ms is not None and (t0 - started) * 1000.0 > time_budget_ms:
             timed_out = True
         if timed_out:
@@ -165,9 +173,12 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
         elif not spec.enabled:
             res = _result(spec, ToolStatus.DISABLED, None)
             res.gating = False
+        elif reuse and pos < first_aimed and spec.id in reuse and spec.id not in duplicates:
+            reused = reuse[spec.id]
+            res = copy.deepcopy(reused)
         else:
             res = _evaluate(spec, images, scales, by_id, program.resources, aims)
-        res.time_ms = (time.perf_counter() - t0) * 1000.0
+        res.time_ms = reused.time_ms if reused is not None else (time.perf_counter() - t0) * 1000.0
         by_index[idx] = res
         if spec.id not in duplicates:            # an ERRORed fixture still makes dependents NOT_EXECUTED
             by_id[spec.id] = res

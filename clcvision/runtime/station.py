@@ -112,6 +112,7 @@ class _Run:
     timings: dict[str, float] = field(default_factory=dict)
     live_ok: bool = False
     identified: bool = False       # auto-select already decided for this trigger (re-grab after a switch)
+    phase1: Any = None             # (program, {tool id: result}) of the aim target search, reused by _execute
 
 
 def _settings_key(cam: Any) -> str:
@@ -819,6 +820,7 @@ class StationServiceImpl:
             return [reason(4002, NR_FAULT, f"Inspection engine error while looking for the aim target: "
                            f"{type(exc).__name__}: {exc}")]
         found = {r.tool_id: r for r in first.tools}
+        run.phase1 = (program, found)
         cams = {c.role: c for c in program.cameras}
         problems: list[Reason] = []
         plan: list[tuple[str, Any, tuple[float, float], Any]] = []
@@ -944,7 +946,11 @@ class StationServiceImpl:
                  budget_ms: int | None) -> InspectionResult:
         t_ex = time.perf_counter()
         try:
-            ex = self._engine.execute(program, images, px_per_mm=None, time_budget_ms=budget_ms)
+            # the aim target search already ran this program's overview tools on these images: the tools before the
+            # first close-up tool are taken over (engine.execute reuse; only for the very same program object)
+            reuse = run.phase1[1] if run.phase1 is not None and run.phase1[0] is program else None
+            ex = self._engine.execute(program, images, px_per_mm=None, time_budget_ms=budget_ms,
+                                      **({"reuse": reuse} if reuse else {}))
             run.timings["process"] = _ms(t_ex)
             try:
                 total = TotalStatus(int(ex.total))
