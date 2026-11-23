@@ -175,24 +175,32 @@ def code_blobs(gray: np.ndarray, max_candidates: int = MAX_CANDIDATES) -> list[t
     return boxes
 
 
-def _decode_crop(crop: np.ndarray, formats: Any) -> tuple[list[Any], float, str]:
-    for scale in (1.0, 2.0):
-        view = crop if scale == 1.0 else cv2.resize(crop, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+CROP_3X_MAX_PX = 400_000         # candidate crops up to this size also get a 3x pass (up to 3.6 MP decoded)
+
+
+def _decode_crop(crop: np.ndarray, formats: Any, allow_3x: bool = False) -> tuple[list[Any], float, str]:
+    # 3x (added 2026-11-22, param upscale_3x): a sharp Data Matrix at about 4.4 px per module on the Midnight label
+    # (zoom 12000) failed 1x and 2x once in 30 live reads (result 678) and read at 3x; it only runs after 1x and 2x
+    # found nothing. Opt-in per program, so existing programs keep their behaviour (a 1 px/module code in an
+    # overview can read at 3x, which changes what an overview alone decodes).
+    scales = (1.0, 2.0, 3.0) if allow_3x and crop.size <= CROP_3X_MAX_PX else (1.0, 2.0)
+    for scale in scales:
+        view = crop if scale == 1.0 else cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
         for suffix, binarizer in BINARIZERS:
             found = [b for b in zxingcpp.read_barcodes(view, formats=formats, binarizer=binarizer, try_invert=True)
                      if b.valid]
             if found:
-                return found, scale, ("-2x" if scale == 2.0 else "") + suffix
+                return found, scale, ("" if scale == 1.0 else f"-{scale:g}x") + suffix
     return [], 1.0, ""
 
 
 def search_codes(gray: np.ndarray, formats: Any,
-                 max_candidates: int = MAX_CANDIDATES) -> tuple[list[tuple[Any, np.ndarray]], str]:
+                 max_candidates: int = MAX_CANDIDATES, allow_3x: bool = False) -> tuple[list[tuple[Any, np.ndarray]], str]:
     """Decode every code candidate; returns (barcode, corners in gray px) without duplicates, and the first pass name."""
     decoded: list[tuple[Any, np.ndarray]] = []
     used = ""
     for kind, (x0, y0, x1, y1) in code_candidates(gray, max_candidates):
-        found, scale, how = _decode_crop(gray[y0:y1, x0:x1], formats)
+        found, scale, how = _decode_crop(gray[y0:y1, x0:x1], formats, allow_3x)
         for b in found:
             corners = (_corners(b) + 0.5) / scale - 0.5 + np.array([x0, y0], np.float64)
             centre, size = corners.mean(axis=0), float(np.linalg.norm(corners[2] - corners[0]))
@@ -230,6 +238,8 @@ class CodeRead(BaseTool):
         ParamSpec("formats", "str_list", ["DataMatrix", "QRCode", "Code128"], "Code formats to try (zxing-cpp names)"),
         ParamSpec("expected_regex", "str", None, "Regular expression the whole text must match (empty = any)",
                   nullable=True),
+        ParamSpec("upscale_3x", "bool", False, "search anywhere: also try 3x on small code candidates when 1x and 2x "
+                  "read nothing (only slower when a read fails)"),
         ParamSpec("search", "enum", "roi", "Decode the ROI as one image, or find codes anywhere in it (labels, "
                   "code-like patches) first", choices=SEARCH_MODES),
         ParamSpec("presence", "enum", "required", "required: no code is NG. if_present: no code is OK (count 0), "
@@ -262,7 +272,7 @@ class CodeRead(BaseTool):
         decoded: list[tuple[Any, np.ndarray]] = []
         used, tried = "", ["code candidates"] if anywhere else []
         if anywhere:
-            decoded, used = search_codes(gray, formats)
+            decoded, used = search_codes(gray, formats, allow_3x=bool(params["upscale_3x"]))
         if not decoded:
             for name in PASSES:
                 if anywhere and name == "upscale2x" and gray.size > UPSCALE_MAX_PX:

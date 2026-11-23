@@ -301,3 +301,29 @@ def test_find_judges_a_turned_label_by_its_own_size_not_its_upright_box():
     res = run_tool(img, tool("dm", "code.find", _whole(img), params={"kinds": "labels", "min_area_mm2": 4000 / S ** 2}))
     assert res.status == ToolStatus.OK and res.values["count"] == 1
     assert abs(res.pose.x - 600) < 60 and abs(res.pose.y - 760) < 40
+
+
+def test_a_small_code_crop_gets_a_3x_pass_after_1x_and_2x(monkeypatch):
+    # Live 2026-11-22 (result 678): a sharp Data Matrix at ~4.4 px per module failed 1x and 2x once in 30 reads and
+    # decoded at 3x. The 3x pass only runs after the others found nothing, and only on small crops.
+    from clcvision.tools import code as C
+    crop = np.full((120, 200), 200, np.uint8)
+    seen = []
+
+    class Hit:
+        valid = True
+
+    def fake(view, **kw):
+        seen.append(view.shape)
+        return [Hit()] if view.shape[0] >= 3 * crop.shape[0] else []
+
+    monkeypatch.setattr(C.zxingcpp, "read_barcodes", fake)
+    assert C._decode_crop(crop, None)[0] == []                         # off unless the program asks for it
+    seen.clear()
+    found, scale, how = C._decode_crop(crop, None, allow_3x=True)
+    assert found and scale == 3.0 and how.startswith("-3x")
+    assert seen[0] == crop.shape and (240, 400) in seen                # 1x and 2x were tried first
+    seen.clear()
+    monkeypatch.setattr(C.zxingcpp, "read_barcodes", lambda view, **kw: seen.append(view.shape) or [])
+    big = np.full((700, 700), 200, np.uint8)                            # 490000 px: no 3x pass
+    assert C._decode_crop(big, None, allow_3x=True)[0] == [] and max(s[0] for s in seen) == 1400
