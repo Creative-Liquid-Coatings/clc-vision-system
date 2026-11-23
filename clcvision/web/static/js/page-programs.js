@@ -28,7 +28,8 @@ async function trial(p, b) {
 }
 
 function activeCell(p) {
-  if (p.active) return el("span", { class: "badge s-ok", title: "Running on this station" }, "ACTIVE");
+  if (p.trial) return el("span", { class: "badge s-warn", title: "On trial on this station: Test mode, not approved" }, "TRIAL");
+  if (p.active) return el("span", { class: "badge s-ok", title: "Approved and active" }, "ACTIVE");
   if (p.active_revision !== null && p.active_revision !== undefined) return el("span", { class: "badge s-info", title: "An older revision is running" }, "active r" + p.active_revision);
   return "";
 }

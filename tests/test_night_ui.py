@@ -190,3 +190,23 @@ def test_no_template_literals_in_changed_modules() -> None:
     for name in CHANGED:
         assert "\x60" not in js(name), name
     assert not re.search(r"\bconsole\.log\(", js("page-run.js"))
+
+
+def test_the_programs_list_shows_a_trial_as_trial_not_as_active(tmp_path, monkeypatch):
+    # During a set-up trial the station runs a draft; GET /api/programs marked it ACTIVE (night UI lane finding).
+    from fastapi.testclient import TestClient
+    from clcvision.web.app import create_app
+    from clcvision.web.fakes import build_fake_context
+    from clcvision.web.routes import programs as programs_route
+    ctx = build_fake_context(data_dir=tmp_path)
+    client = TestClient(create_app(ctx, version="test"))
+    first = client.get("/api/programs").json()["items"][0]
+    key = (first["number"], first["revision"])
+    monkeypatch.setattr(programs_route, "active_program_key", lambda c: key)
+    monkeypatch.setattr(ctx.station, "trial", lambda: {"number": key[0], "revision": key[1]}, raising=False)
+    body = client.get("/api/programs").json()
+    row = next(r for r in body["items"] if (r["number"], r["revision"]) == key)
+    assert row["trial"] is True and body["trial"] == {"number": key[0], "revision": key[1]}
+    assert row["active"] == (row["state"] == "active")           # 'active' means approved and activated again
+    js = (Path(__file__).resolve().parents[1] / "clcvision" / "web" / "static" / "js" / "page-programs.js").read_text(encoding="utf-8")
+    assert '"TRIAL")' in js

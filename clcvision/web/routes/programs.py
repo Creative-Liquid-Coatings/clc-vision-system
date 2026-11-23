@@ -23,15 +23,34 @@ def _get(ctx: AppContext, number: int, revision: int | None) -> Program:
 
 @router.get("")
 def list_programs(request: Request) -> dict[str, Any]:
-    """Latest revision of every program; when the station runs an older revision it is reported alongside."""
+    """Latest revision of every program; when the station runs an older revision it is reported alongside.
+
+    During a set-up trial the station runs a draft: that revision is marked trial, and 'active' keeps meaning the
+    approved, activated revisions (it showed the draft on trial as ACTIVE; night UI lane, 2026-11-22)."""
     ctx = get_ctx(request)
-    active = active_program_key(ctx)
+    running = active_program_key(ctx)
+    trial = _trial_key(ctx)
+    active = None if trial is not None and running == trial else running
     items = []
     for p in sorted(ctx.programs.list(), key=lambda p: p.number):
         row = program_summary(p, active)
         row["active_revision"] = active[1] if active and active[0] == p.number else None
+        row["trial"] = trial == (p.number, p.revision)
         items.append(row)
-    return {"items": items, "active": {"number": active[0], "revision": active[1]} if active else None}
+    return {"items": items, "active": {"number": active[0], "revision": active[1]} if active else None,
+            "trial": {"number": trial[0], "revision": trial[1]} if trial else None}
+
+
+def _trial_key(ctx: Any) -> tuple[int, int] | None:
+    """(number, revision) of the set-up trial the station runs, or None."""
+    trial = getattr(ctx.station, "trial", None)
+    try:
+        t = trial() if callable(trial) else None
+    except Exception:  # noqa: BLE001 - no trial information: nothing is marked as a trial
+        return None
+    if isinstance(t, dict) and isinstance(t.get("number"), int) and isinstance(t.get("revision"), int):
+        return t["number"], t["revision"]
+    return None
 
 
 @router.get("/{number}/revisions")
