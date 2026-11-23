@@ -275,3 +275,20 @@ def test_paper_only_leaves_light_print_on_dark_paper_alone():
     patch = np.full((124, 495), 30, np.uint8)
     _cv2.putText(patch, "7/28/2026", (60, 70), _cv2.FONT_HERSHEY_SIMPLEX, 1.4, 230, 4)
     assert np.array_equal(paper_only(patch), patch)
+
+
+@needs_ocr
+def test_a_date_out_of_range_is_ng(monkeypatch):
+    # 2026-11-22 ("no false positives"): a sticker date in the future, or older than the program allows, is NG
+    # (reason 25) instead of passing on its form alone. Without limits nothing changes.
+    from datetime import date
+    img = paste(dark_scene(), label_patch(("7/28/2026", "6:27:24PM", "CLC")), (450, 350), 0.0)
+    monkeypatch.setattr(T, "_today", lambda: date(2026, 11, 22))
+    ok = read(img, **DATES, date_max_future_days=1.0, date_max_age_days=365.0)
+    assert ok.status == ToolStatus.OK and ok.values["date"] == "7/28/2026" and ok.values["date_age_days"] == 117
+    old = read(img, **DATES, date_max_age_days=30.0)
+    assert old.status == ToolStatus.NG and old.reason == T.R_DATE_RANGE
+    monkeypatch.setattr(T, "_today", lambda: date(2026, 7, 1))
+    future = read(img, **DATES, date_max_future_days=1.0)
+    assert future.status == ToolStatus.NG and future.reason == T.R_DATE_RANGE
+    assert read(img, **DATES).status == ToolStatus.OK

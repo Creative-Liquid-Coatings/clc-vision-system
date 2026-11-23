@@ -74,6 +74,13 @@ R_NO_MATCH = 21
 R_OCR = 22
 R_NO_LABEL = 23
 R_UNCONFIRMED = 24
+R_DATE_RANGE = 25
+
+
+def _today() -> Any:
+    """The station's calendar date (a function so tests can set it)."""
+    return datetime.now().date()
+
 CONFIRM_SCALES = (1.0, 1.15, 0.85)  # confirm = n: every region is read at the first n of these print scales
 # (2026-11-22, 19 live sticker close-ups: 1.0/1.15 agreed on 18 and never on a wrong date; 1.0/1.35 rejected 5)
 
@@ -600,6 +607,10 @@ class TextRead(BaseTool):
                   minimum=3, maximum=13),
         ParamSpec("timeout_s", "float", 5.0, "Longest OCR call before the read fails", "s", minimum=0.5,
                   maximum=30.0),
+        ParamSpec("date_max_future_days", "float", None, "A date more than this many days after today is NG (a misread "
+                  "or a wrong sticker); empty = no check", "days", minimum=0.0, nullable=True),
+        ParamSpec("date_max_age_days", "float", None, "A date older than this many days is NG; empty = no check",
+                  "days", minimum=0.0, nullable=True),
         ParamSpec("confirm", "int", 1, "Reads that must agree before text is accepted: 2 = every region is also read "
                   "at a second print scale and the date (or regex match) must come out the same, else NG 24",
                   minimum=1, maximum=len(CONFIRM_SCALES)),
@@ -620,6 +631,8 @@ class TextRead(BaseTool):
         ValueSpec("latest", "", "Newest date and time over all labels", numeric=False),
         ValueSpec("latest_complete", "", "yes when every label gave a date (the newest cannot be hidden)",
                   numeric=False),
+        ValueSpec("date_age_days", "days", "Days from the chosen date to today (negative: in the future); set when a "
+                  "date range is checked"),
         ValueSpec("confirmed", "", "confirm >= 2: yes when the accepted reading came out the same at every print "
                   "scale", numeric=False),
     )
@@ -629,6 +642,8 @@ class TextRead(BaseTool):
         R_NO_MATCH: ("Text not in the expected form", "Wrong or damaged label: check the label and the print."),
         R_OCR: ("OCR not available or failed", "Check the Tesseract installation on the station PC."),
         R_NO_LABEL: ("No label found", "Label missing or outside the ROI: check the part and the ROI."),
+        R_DATE_RANGE: ("Date out of range", "The date is in the future or older than allowed: check the sticker and the "
+                                            "sticker printer's clock; set the part aside for quality."),
         R_UNCONFIRMED: ("Reading not confirmed", ("Two reads of the same print disagree: check the print, focus "
                                                   "and light; set the part aside for a manual check.")),
     }
@@ -726,3 +741,15 @@ class TextRead(BaseTool):
         out.set("angle_deg", ((regions[pick.region].angle + pick.turn + 180.0) % 360.0) - 180.0)
         if params["pattern"] != "any" and not any(r.matched for r in chosen):
             raise ToolFailure(ToolStatus.NG, R_NO_MATCH, f"read {' | '.join(r.text for r in chosen)!r}")
+        when = pick.parsed.get("when")
+        future, oldest = params["date_max_future_days"], params["date_max_age_days"]
+        if when is not None and (future is not None or oldest is not None):
+            # 2026-11-22 ("no false positives"): a well-printed but impossible date no longer passes on its form alone
+            age = (_today() - when.date()).days
+            out.set("date_age_days", float(age))
+            if future is not None and -age > future:
+                raise ToolFailure(ToolStatus.NG, R_DATE_RANGE, f"the date {pick.parsed['date']} is {-age} day(s) in the "
+                                  f"future (at most {future:g} allowed)")
+            if oldest is not None and age > oldest:
+                raise ToolFailure(ToolStatus.NG, R_DATE_RANGE, f"the date {pick.parsed['date']} is {age} days old "
+                                  f"(at most {oldest:g} allowed)")

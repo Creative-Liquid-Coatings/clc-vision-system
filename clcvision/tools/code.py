@@ -130,12 +130,33 @@ def code_candidates(gray: np.ndarray, max_candidates: int = MAX_CANDIDATES) -> l
 Box = tuple[int, int, int, int]
 
 
+def _label_threshold(gray: np.ndarray) -> float:
+    """Grey level from which a pixel counts as label paper."""
+    return max(LABEL_MIN_GREY, float(np.percentile(gray, 97)) - 25.0)
+
+
+def _rect_area(gray: np.ndarray, box: Box, threshold: float) -> float:
+    """Area of the turned rectangle around the paper blob in box: a label's own size whatever its angle. The upright
+    box of a label turned 45 degrees is up to twice its area: a date sticker turned on the Midnight part could pass
+    the Data Matrix label search's minimum area and, scoring higher, take the label's place (2026-11-22)."""
+    x0, y0, x1, y1 = box
+    upright = float((x1 - x0) * (y1 - y0))
+    paper = cv2.morphologyEx((gray[y0:y1, x0:x1] >= threshold).astype(np.uint8), cv2.MORPH_CLOSE,
+                             np.ones((5, 5), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(paper)
+    if n < 2:
+        return upright
+    points = cv2.findNonZero((labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))).astype(np.uint8))
+    (_, _), (rw, rh), _ = cv2.minAreaRect(points)
+    return min(upright, float(rw * rh)) if rw * rh > 0 else upright
+
+
 def code_blobs(gray: np.ndarray, max_candidates: int = MAX_CANDIDATES) -> list[tuple[str, Box, Box]]:
     """Code candidates as (kind, blob box, crop box with a quiet-zone margin); boxes are (x0, y0, x1, y1)."""
     h, w = gray.shape[:2]
     max_area = 0.25 * h * w
     found: list[tuple[str, tuple[int, int, int, int]]] = []
-    threshold = max(LABEL_MIN_GREY, float(np.percentile(gray, 97)) - 25.0)
+    threshold = _label_threshold(gray)
     bright = cv2.morphologyEx((gray >= threshold).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     found += [("label", box) for box in _compact_blobs(bright, 150, max_area, 0.6)]
     grad = cv2.morphologyEx(gray, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
@@ -363,11 +384,13 @@ class CodeFind(BaseTool):
         mask = region.mask
         found: list[tuple[int, float, int, str, Box, float]] = []
         skip = _chosen_boxes(ctx, params["exclude_tools"])
+        threshold = _label_threshold(gray)
         for kind, (bx0, by0, bx1, by1), _ in code_blobs(gray):
             if params["kinds"] == "labels" and kind != "label":
                 continue
-            if (bx1 - bx0) * (by1 - by0) / ctx.px_per_mm ** 2 < params["min_area_mm2"]:
-                continue
+            area = _rect_area(gray, (bx0, by0, bx1, by1), threshold) if kind == "label" else (bx1 - bx0) * (by1 - by0)
+            if area / ctx.px_per_mm ** 2 < params["min_area_mm2"]:
+                continue                                  # bright hardware (clips), or a smaller label than wanted
             cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
             if mask is not None and not mask[min(cy, mask.shape[0] - 1), min(cx, mask.shape[1] - 1)]:
                 continue

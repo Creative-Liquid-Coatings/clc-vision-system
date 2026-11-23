@@ -292,3 +292,12 @@ def test_find_can_skip_the_spot_an_earlier_finder_chose():
     ctx = context(img, spec)
     ctx.upstream["dm"] = run_tool(img, tool("dm", "code.find", roi_rect(10, 10, 8, 8)))   # found nothing: no skip
     assert create(spec).run(ctx).values["count"] == 2
+
+
+def test_find_judges_a_turned_label_by_its_own_size_not_its_upright_box():
+    # A date sticker turned 45 degrees has an upright box about twice its own area: it passed the Data Matrix label
+    # search's minimum area and, scoring higher, could take the label's place (2026-11-22, program 12).
+    img = _place(_place(_dark_clutter(24), _label("26241A63034581AW000039", scale=1), 600, 760), _sticker(), 1140, 410, 45.0)
+    res = run_tool(img, tool("dm", "code.find", _whole(img), params={"kinds": "labels", "min_area_mm2": 4000 / S ** 2}))
+    assert res.status == ToolStatus.OK and res.values["count"] == 1
+    assert abs(res.pose.x - 600) < 60 and abs(res.pose.y - 760) < 40
