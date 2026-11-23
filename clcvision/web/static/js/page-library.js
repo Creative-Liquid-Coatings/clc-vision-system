@@ -1,6 +1,6 @@
 // Image library: collections, lazy thumbnail grid, upload, OK/NG labels, "Use in Studio".
 import { el, api, badge, toast, fmtTime } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, button, act, loading } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, button, act, loading, dialog } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 let cols = [];
@@ -43,7 +43,7 @@ async function loadImages() {
     r.items.forEach((i) => { counts[i.label || ""] = (counts[i.label || ""] || 0) + 1; });
     mount(grid, el("div", { class: "small muted", style: { marginBottom: "8px" } }, r.items.length + " image(s)" + (labelFilter ? "" : " - OK " + counts.ok + ", NG " + counts.ng + ", unlabelled " + counts[""])),
       r.items.length ? el("div", { class: "thumbs" }, r.items.map(thumb))
-        : empty("No images here yet.", can("technician") ? "Upload images with the form on the left, or capture evidence from the Run screen." : "A technician can upload images."));
+        : empty("No images here yet.", can("technician") ? "Use Capture from camera or Upload images (top right), or capture evidence from the Run screen." : "A technician can upload images."));
   } catch (err) { mount(grid, errorBox(err, loadImages)); }
 }
 
@@ -53,7 +53,7 @@ function renderCollections() {
       el("span", {}, c.label, c.kind ? el("div", { class: "small muted" }, c.kind) : null), el("span", { class: "muted" }, c.count))));
 }
 
-function uploadForm() {
+function uploadForm(close) {
   const tech = can("technician");
   const files = el("input", { type: "file", name: "files", multiple: true, accept: "image/png,image/bmp,image/tiff,image/jpeg", required: true });
   const col = el("select", { name: "collection" }, ["uploads"].concat(cols.map((c) => c.id).filter((x) => x !== "uploads")).map((c) => el("option", { value: c }, c)));
@@ -67,12 +67,12 @@ function uploadForm() {
     for (const f of files.files) fd.append("files", f);
     fd.append("collection", col.value); fd.append("label", label.value);
     const r = await act(submit, () => api("POST", "/api/library/upload", fd), (x) => x.items.length + " image(s) added to " + col.value);
-    if (r) { form.reset(); await loadCollections(); loadImages(); }
+    if (r) { form.reset(); if (close) close(); await loadCollections(); loadImages(); }
   });
-  return card("Upload", form);
+  return form;
 }
 
-function captureForm() {
+function captureForm(close) {
   const tech = can("technician");
   const list = el("datalist", { id: "lib-cols" }, cols.map((c) => el("option", { value: c.id })));
   const col = el("input", { type: "text", list: "lib-cols", value: current || "", placeholder: "e.g. part-1-ok", required: true });
@@ -84,13 +84,31 @@ function captureForm() {
     if (!col.value.trim()) { toast("Enter a collection name first.", "warn"); return; }
     const r = await act(b, () => api("POST", "/api/library/capture", { collection: col.value.trim(), role: role.value.trim() || "main",
       count: Number(count.value) || 1, interval_ms: 400, label: label.value, note: note.value }), (x) => x.items.length + " image(s) captured into " + col.value.trim());
-    if (r) { current = r.items.length ? r.items[0].collection : current; await loadCollections(); loadImages(); }
+    if (r) { current = r.items.length ? r.items[0].collection : current; if (close) close(); await loadCollections(); loadImages(); }
   }, { kind: "primary", disabled: !tech, why: needRole("technician") });
-  return card("Capture from camera", el("div", { class: "col gap-s" }, list,
+  go.id = "lib-capture-go";
+  return el("div", { class: "col gap-s" }, list,
     el("label", { class: "f" }, "Collection (new or existing)", col),
     el("div", { class: "row gap-s wrap" }, el("label", { class: "f" }, "Station role", role), el("label", { class: "f" }, "Images", count)),
-    el("label", { class: "f" }, "Label", label), el("label", { class: "f" }, "Note", note), go,
-    el("div", { class: "small muted" }, "Fresh frames from the camera bound to the role, saved as lossless PNG. Capture several good parts as OK, then make each defect and capture it as NG.")));
+    el("label", { class: "f" }, "Label", label), el("label", { class: "f" }, "Note", note),
+    go, el("div", { class: "small muted" }, "Fresh frames from the camera bound to the role, saved as lossless PNG. Capture several good parts as OK, then make each defect and capture it as NG."));
+}
+
+// Capture and Upload open from the page head (top right): visible without scrolling at 1366x768 (night pass).
+function formDialog(title, make) {
+  let dlg = null;
+  dlg = dialog(title, make(() => { if (dlg) dlg.close(); }), []);
+  const first = dlg.querySelector(".dlg-body input");
+  if (first) first.focus();
+}
+
+function headActions() {
+  const tech = can("technician");
+  const cap = button("Capture from camera", () => formDialog("Capture from camera", captureForm), { kind: "primary", disabled: !tech, why: needRole("technician") });
+  cap.id = "lib-capture";
+  const up = button("Upload images", () => formDialog("Upload images", uploadForm), { disabled: !tech, why: needRole("technician") });
+  up.id = "lib-upload";
+  mount("page-actions", cap, up);
 }
 
 async function loadCollections() {
@@ -109,8 +127,9 @@ async function start() {
     b.addEventListener("click", () => { labelFilter = v; seg.querySelectorAll("button").forEach((x) => x.setAttribute("aria-pressed", String(x === b))); loadImages(); });
     return b;
   }));
+  headActions();
   mount(root, el("div", { class: "lib-grid" },
-    el("div", { class: "stack" }, card("Collections", colBox), captureForm(), uploadForm()),
+    el("div", { class: "stack" }, card("Collections", colBox)),
     el("div", { class: "stack" }, el("div", { class: "row wrap" }, seg, el("span", { class: "small muted" }, "Click a thumbnail for the full-resolution PNG.")), grid)));
   loadImages();
 }

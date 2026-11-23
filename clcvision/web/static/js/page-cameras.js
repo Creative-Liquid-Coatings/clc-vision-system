@@ -94,7 +94,9 @@ function bindingsCard() {
       { label: "State", render: (b) => stateBadge(b.state) },
       { label: "Reason", cls: "wrap", render: (b) => el("div", {}, b.reason || "-", el("div", { class: "small muted" }, fmtAge(b.updated_at))) },
       { label: "Actions", render: (b) => el("div", { class: "row wrap gap-s" },
-          (b.transitions || []).map((s) => button("> " + s, (e, btn) => transition(b, s, btn), { disabled: !TECH(), why: needRole("technician") })),
+          // "Mark PENDING" instead of "> PENDING": says what the button does (night pass); the reason prompt is unchanged.
+          (b.transitions || []).map((s) => button("Mark " + s, (e, btn) => transition(b, s, btn), { disabled: !TECH(), why: needRole("technician"),
+            title: "Change role " + b.role + " from " + b.state + " to " + s + " (asks for a reason; recorded in the audit trail)" })),
           button("Replace...", () => replaceWizard(b), { disabled: !TECH(), why: needRole("technician") }),
           button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !camOf(b.serial), why: needRole("technician") }),
           button("Snapshot", (e, btn) => snapshot(b.serial, btn), { disabled: !TECH(), why: needRole("technician") }),

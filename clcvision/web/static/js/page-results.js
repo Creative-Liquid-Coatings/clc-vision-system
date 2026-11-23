@@ -20,8 +20,9 @@ const form = el("form", { class: "toolbar card", role: "search", "aria-label": "
   field("From", el("input", { name: "since", type: "datetime-local", value: params.get("since") || "" })),
   field("To", el("input", { name: "until", type: "datetime-local", value: params.get("until") || "" })),
   el("button", { class: "btn primary", type: "submit" }, "Apply"),
-  el("button", { class: "btn", type: "button", onclick: () => { form.reset(); [...form.elements].forEach((x) => { if (x.name) x.value = ""; }); offset = 0; load(); } }, "Clear"),
-  el("a", { class: "btn", id: "csv", href: "/api/results.csv", download: "" }, "Export CSV"));
+  el("button", { class: "btn", type: "button", onclick: () => { form.reset(); [...form.elements].forEach((x) => { if (x.name) x.value = ""; }); offset = 0; load(); } }, "Clear"));
+// Export sits in the page head (top right): the filter bar stays one row at 1366 px (night pass).
+mount("page-actions", el("a", { class: "btn", id: "csv", href: "/api/results.csv", download: "", title: "Download the rows matching the filter as CSV" }, "Export CSV"));
 
 function query(withPage) {
   const q = new URLSearchParams();

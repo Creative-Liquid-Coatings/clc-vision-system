@@ -45,9 +45,10 @@
   <noscript><div class="banner warn">This screen needs JavaScript to show live data.</div></noscript>
   {% block content %}{% endblock %}
   <div class="footer-note">
-    CLC Vision {{ version }} - station {{ station_id }} - signed in as <strong>{{ user.name }}</strong> ({{ user.role }}).
-    Users are not authenticated in this build: the user selector records who is acting, every change is written to the
-    audit trail, but nothing verifies identity. Do not use for regulated release until named log-in is enabled.
+    CLC Vision {{ version }} - station {{ station_id }} - signed in as <strong>{{ user.name }}</strong> ({{ user.role }}) - users are not authenticated in this build
+    <details class="help"><summary title="What this means" aria-label="Help: user log-in"><span class="help-q" aria-hidden="true">?</span></summary>
+      <div class="help-body" role="note">The user selector records who is acting and every change is written to the audit trail, but nothing
+      verifies identity. Do not use for regulated release until named log-in is enabled.</div></details>
   </div>
 </main>
 <div id="toasts" aria-live="polite"></div>

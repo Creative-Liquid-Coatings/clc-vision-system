@@ -24,7 +24,7 @@ function render(d) {
   const plc = d.plc || {};
   const hb = plc.heartbeat || {};
   mount(root, el("div", { class: "stack" },
-    card(el("h2", {}, "Why not ready?", stateBadge(st.state), el("span", { class: "badge s-idle" }, String(st.mode || "?").toUpperCase())),
+    card(el("h2", {}, (d.conditions || []).some((c) => !c.ok) ? "Why not ready?" : "Readiness: every condition met", stateBadge(st.state), el("span", { class: "badge s-idle" }, String(st.mode || "?").toUpperCase())),
       sectionError(d, "station"), conditions(d)),
     el("div", { class: "grid-2 collapse-md" },
       card("Cameras", sectionError(d, "bindings"), table([

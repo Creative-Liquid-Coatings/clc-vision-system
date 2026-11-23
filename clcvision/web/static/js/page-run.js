@@ -1,6 +1,6 @@
 // Run screen: the trigger and the last verdict on top (sticky), big judgement tile, evidence with overlays, per-check bars, first-fail action, counters.
 import { el, api, fmtNum, fmtTime, badge, statusClass, fmtSig } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, cardHead, checkView, button, act, onLive, fmtAge, lockButton } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, checkView, button, act, onLive, fmtAge, lockButton, helpTip, signIn } from "/static/js/ui.js";
 import { evidenceViewer, highlight } from "/static/js/overlay.js";
 
 const root = document.getElementById("root");
@@ -12,6 +12,10 @@ let evNode = null;
 let running = false;      // this page's trigger is waiting for its result
 let busySince = null;     // when the running inspection started (performance.now)
 let tick = null;          // timer for the elapsed seconds
+let progs = null;         // GET /api/programs (the program picker in the run bar); null = not loaded
+let pickKey = "";         // the picker is rebuilt only when its content changes, so an open list is not closed
+let pickNode = null;
+let switching = false;    // a trial switch is being sent
 
 const TILE = {
   OK: ["ok", "OK"], NG: ["ng", "NG"], NOT_EVALUATED: ["ne", "NOT EVALUATED"], TIMEOUT: ["ng", "NG - TIMEOUT"],
@@ -43,9 +47,11 @@ function banners(st, ch) {
   if (st.trial) {
     const t = st.trial;
     const end = can("technician") ? button("End trial", async (e, b) => { if (await act(b, () => api("DELETE", "/api/station/trial"), "Trial ended")) load(); }) : null;
-    out.push(el("div", { class: "banner info" }, el("div", { class: "grow" },
-      el("div", { class: "b-title" }, "TRIAL: program " + t.number + " r" + t.revision + " (" + t.state + ", not approved) on the real camera"),
-      "Results are flagged TEST and never release a part. Production needs Quality to approve this revision, then activate it."), end));
+    out.push(el("div", { class: "banner info compact" }, el("div", { class: "grow row gap-s wrap" },
+      el("span", { class: "b-title" }, "TRIAL: program " + t.number + " r" + t.revision + " (" + t.state + ", not approved) on the real camera"),
+      helpTip("What is a trial?", el("p", {}, "Results are flagged TEST and never release a part."),
+        el("p", {}, "Production needs Quality to approve this revision, then activate it on the Programs page."),
+        el("p", {}, "Engineers switch the trial program with the Program list in the bar above."))), end));
   }
   const reasons = (st.not_ready || []).filter((r) => r.bit !== 1);
   if (reasons.length && (st.mode === "production" || st.state === "FAULT")) {
@@ -75,7 +81,8 @@ function nextStep(st) {
   if (!st.active_program) {
     return el("div", { class: "next-step" },
       el("div", { class: "grow" }, el("div", { class: "b-title" }, "Set up a part to start testing"),
-        el("div", {}, "No part program is loaded yet. Set up a new part: capture pictures of a good part, let Auto-detect find the features and build the checks, then try the program here on the real camera.")),
+        el("div", { class: "row gap-s wrap" }, "No part program is loaded yet.",
+          helpTip("How?", "Set up a new part: capture pictures of a good part, let Auto-detect find the features and build the checks, then try the program here on the real camera. An engineer can also pick an existing program in the Program list above."))),
       el("div", { class: "row gap-s wrap" },
         linkBtn("Set up a new part", "/setup", "primary", "engineer"),
         el("a", { class: "btn", href: "/programs" }, "Existing programs"),
@@ -221,10 +228,79 @@ function runBar(st, r, busy) {
     ? el("span", { class: "rb-run" }, el("span", { class: "spinner", "aria-hidden": "true" }), "Inspecting the part... ",
       el("b", { id: "rb-elapsed" }, elapsedText()))
     : lastLine(r);
-  const prog = p ? "P" + p.number + " r" + p.revision + "  " + (p.name || "") : "No program loaded";
   return el("div", { class: "run-bar" }, trig,
-    el("div", { class: "rb-status" }, line, el("span", { class: "rb-prog", title: prog }, prog)),
+    el("div", { class: "rb-status" }, line, programPicker(st, busy)),
     modeSeg(st));
+}
+
+// Program picker (Casey 2026-11-22, night pass): an engineer switches the program on trial from the bar, without
+// leaving the Run page. It uses POST /api/station/trial {number, revision}; lower roles see it read-only.
+const progLabel = (c) => "P" + c.number + " r" + c.revision + "  " + (c.name || "") + (c.state ? "  (" + c.state + ")" : "");
+
+// During a trial the station reports the trial revision as its active program, so /api/programs marks that revision
+// "active" too: the label uses the stored life-cycle state, and the extra "active revision" row is added only when no
+// trial runs (End trial in the banner goes back to the production revision).
+function pickChoices(cur, trialOn) {
+  const out = [];
+  const seen = new Set();
+  const add = (c) => { const k = c.number + ":" + c.revision; if (!seen.has(k)) { seen.add(k); out.push(c); } };
+  for (const p of (progs && progs.items) || []) {
+    if (p.state === "retired" || !(p.tools > 0)) continue;
+    add({ number: p.number, revision: p.revision, name: p.name, state: p.state });
+    if (!trialOn && p.active_revision !== null && p.active_revision !== undefined && p.active_revision !== p.revision) {
+      add({ number: p.number, revision: p.active_revision, name: p.name, state: "active" });
+    }
+  }
+  if (cur) add({ number: cur.number, revision: cur.revision, name: cur.name, state: cur.state || "" });
+  return out.sort((a, b) => a.number - b.number || b.revision - a.revision);
+}
+
+function programPicker(st, busy) {
+  const cur = st.trial ? { ...(st.active_program || {}), ...st.trial } : st.active_program;
+  const curKey = cur ? cur.number + ":" + cur.revision : "";
+  const text = cur ? progLabel(cur) : "No program loaded";
+  if (!progs) return el("span", { class: "rb-prog", title: text }, text);     // list not loaded: plain text as before
+  const eng = can("engineer");
+  const choices = pickChoices(cur, !!st.trial);
+  const why = !eng ? "Changing the program needs the Engineer role."
+    : busy ? "An inspection is running."
+    : switching ? "Switching..."
+    : st.mode !== "test" ? "Production mode: the PLC picks the program (switch to Test to try another one)."
+    : "";
+  const key = [eng, curKey, why, choices.map((c) => c.number + ":" + c.revision + ":" + c.state).join(",")].join("|");
+  if (key === pickKey && pickNode) return pickNode;
+  const sel = el("select", { id: "rb-program", class: "rb-pick", "aria-label": "Program on the station" },
+    curKey ? null : el("option", { value: "" }, "No program loaded - pick one"),
+    choices.map((c) => el("option", { value: c.number + ":" + c.revision, selected: c.number + ":" + c.revision === curKey ? true : null }, progLabel(c))));
+  sel.title = why || "Pick a program: it runs on trial in Test mode (results are TEST and never release a part).";
+  if (!eng) {
+    // Read-only, but it says why and offers to switch user (same behaviour as the locked buttons).
+    sel.classList.add("locked");
+    sel.setAttribute("aria-disabled", "true");
+    const deny = (e) => { e.preventDefault(); signIn("engineer"); };
+    sel.addEventListener("mousedown", deny);
+    sel.addEventListener("keydown", (e) => { if (e.key !== "Tab") deny(e); });
+  } else if (why) {
+    sel.disabled = true;
+  } else {
+    sel.addEventListener("change", () => switchProgram(sel));
+  }
+  pickNode = el("div", { class: "rb-progrow" }, el("label", { class: "rb-plabel", for: "rb-program" }, "Program"), sel,
+    why ? el("span", { class: "rb-pickwhy" + (eng ? "" : " lock"), title: why }, eng ? (st.mode !== "test" && !busy && !switching ? "PLC picks it in Production" : why) : "Engineer") : null);
+  pickKey = key;
+  return pickNode;
+}
+
+async function switchProgram(sel) {
+  if (!sel.value) return;
+  const [number, revision] = sel.value.split(":").map(Number);
+  switching = true; render();
+  try {
+    const st = await act(null, () => api("POST", "/api/station/trial", { number, revision }), "P" + number + " r" + revision + " is on trial (Test mode)");
+    if (st) { status = st; data.status = st; }
+  } finally {
+    switching = false; pickKey = ""; render(); load();
+  }
 }
 
 function syncTick(busy) {
@@ -282,9 +358,15 @@ function render() {
   syncTick(busy);
 }
 
+let loadSeq = 0;          // a slower, older load() must not overwrite a newer answer (lane REVIEW F10)
+
 async function load() {
+  const seq = ++loadSeq;
   try {
-    data = await api("GET", "/api/run", undefined, { quiet: true });
+    const [d, p] = await Promise.all([api("GET", "/api/run", undefined, { quiet: true }),
+      api("GET", "/api/programs", undefined, { quiet: true }).catch(() => progs)]);   // the picker keeps its last list on error
+    if (seq !== loadSeq) return;
+    data = d; progs = p || progs;
     status = data.status;
     render();
   } catch (err) {
@@ -301,4 +383,6 @@ document.addEventListener("keydown", (e) => {
 onLive("status", (st) => { status = st; if (data) { data.status = st; render(); } });
 onLive("result", () => load());
 setInterval(() => { if (document.visibilityState === "visible") load(); }, 60000);
+// while another screen or the PLC runs an inspection, ask every 3 s: if live updates drop, the trigger is back soon
+setInterval(() => { if (document.visibilityState === "visible" && !running && status && status.busy) load(); }, 3000);
 load();

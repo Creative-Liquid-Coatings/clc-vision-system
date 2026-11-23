@@ -1,6 +1,6 @@
 // Challenge (red-rabbit) parts: status, catalogue for the active program, live or image-based runs, records.
 import { el, api, badge, fmtTime, fmtSig, statusClass, toast } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, button, act, onLive, fmtAge } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, button, act, onLive, fmtAge, helpTipRight } from "/static/js/ui.js";
 
 // The runtime reports expected_checks as {check_id: "NG"} and the last run as p.last {ts, outcome};
 // accept that shape as well as the list form this page was first written against.
@@ -41,19 +41,22 @@ const STATE = { REQUIRED: "NG", DUE_SOON: "WARNING", PASSED: "OK", NO_PROGRAM: "
 
 function statusCard(s, prog) {
   const cls = statusClass(STATE[s.state] || "NONE");
-  return card(el("h2", {}, "Status", el("span", { class: "badge " + cls }, String(s.state || "?").replaceAll("_", " "))),
-    s.required ? el("div", { class: "banner ng", role: "alert" }, el("div", {}, el("div", { class: "b-title" }, "Challenge required: production is blocked"), whyList(s.why))) : null,
+  // The IATF explanation sits behind "?" so the catalogue (the Run buttons) starts higher on the screen.
+  const why = helpTipRight("Why challenge parts?", el("p", {},
+      "IATF 16949 clause 10.2.4 (error-proofing) requires error-proofing devices to be tested for failure or simulated failure at the frequency " +
+      "in the control plan, with records kept and a reaction plan when a test fails."),
+    el("p", {}, "Each challenge part below is a known-defect (or golden) part from red-rabbit storage; the station must judge it exactly as expected."),
+    s.reaction_plan ? el("p", {}, el("b", {}, "Reaction plan: "), s.reaction_plan) : null);
+  return card(cardHead(el("h2", {}, "Status", el("span", { class: "badge " + cls }, String(s.state || "?").replaceAll("_", " "))), why),
+    s.required ? el("div", { class: "banner ng", role: "alert" }, el("div", {}, el("div", { class: "b-title" }, "Challenge required: production is blocked"), whyList(s.why),
+      s.reaction_plan ? el("div", {}, el("b", {}, "Reaction plan: "), s.reaction_plan) : null)) : null,
     el("div", { class: "grid-2 collapse-md" },
       kv([["Program", prog ? "P" + prog.number + " r" + prog.revision : "none active"],
         ["Last full pass", s.last_pass_at ? fmtTime(s.last_pass_at) + " by " + (s.last_pass_by || "?") : "never"],
         ["Next due", s.due_at ? fmtTime(s.due_at) + " (" + fmtAge(s.due_at) + ")" : "-"], ["Interval", s.interval_h ? s.interval_h + " h" : "-"]]),
       el("div", {}, el("div", { class: "small muted" }, "Parts passed in this window"),
         el("div", { class: "pill-row", style: { marginTop: "4px" } }, (s.parts || []).map((p) =>
-          el("span", { class: "badge " + (partPassed(p) ? "s-ok" : "s-idle"), title: p.description }, (partPassed(p) ? "PASSED " : "") + p.id))))),
-    el("p", { class: "small muted", style: { marginBottom: 0 } },
-      "IATF 16949 clause 10.2.4 (error-proofing) requires error-proofing devices to be tested for failure or simulated failure at the frequency " +
-      "in the control plan, with records kept and a reaction plan when a test fails. Each challenge part below is a known-defect (or golden) part " +
-      "from red-rabbit storage; the station must judge it exactly as expected. " + (s.reaction_plan || "")));
+          el("span", { class: "badge " + (partPassed(p) ? "s-ok" : "s-idle"), title: p.description }, (partPassed(p) ? "PASSED " : "") + p.id))))));
 }
 
 async function run(part, imageId, btn) {

@@ -1,6 +1,6 @@
 // Programs: latest revision per number, revisions on demand, approve (quality) and activate (engineer).
 import { el, api, fmtTime, fmtSig } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, table, button, act } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, table, button, act, helpTipRight } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 let items = [];
@@ -67,12 +67,16 @@ async function activate(p, b) {
   if (await act(b, () => api("POST", "/api/programs/" + p.number + "/" + p.revision + "/activate"), "Activated P" + p.number + " r" + p.revision)) load();
 }
 
+// The page actions sit in the page head (top right), so the program table starts right under the title.
 function header() {
   const add = can("engineer") ? el("a", { class: "btn primary", href: "/setup" }, "Set up a new part")
     : button("Set up a new part", () => {}, { kind: "primary", disabled: true, why: needRole("engineer") });
   const empty = can("engineer") ? el("a", { class: "btn", href: "/programs/new/studio", title: "Start from an empty program in Program Studio" }, "Empty program") : null;
-  return el("div", { class: "row gap-s wrap page-head" },
-    el("div", { class: "grow muted" }, "Draft > verified > approved by Quality > active in production. In Test mode any draft or verified revision can be tried on the real camera (Trial on station)."), empty, add);
+  mount("page-actions", helpTipRight("How a program reaches production",
+    el("p", {}, "Draft > verified > approved by Quality > active in production."),
+    el("p", {}, "In Test mode any draft or verified revision can be tried on the real camera: Trial on station here, or the Program list on the Run page.")),
+    empty, add);
+  return null;
 }
 
 function render() {
@@ -85,7 +89,7 @@ function render() {
     blocks.push(card("Program " + number + " - all revisions", table(columns(false), revs)));
   }
   const active = items.find((p) => p.active || p.active_revision !== null && p.active_revision !== undefined);
-  mount(root, header(), active ? null : el("div", { class: "banner info" }, "No program is active for production yet. To try a draft on the real camera now, use Trial on station."),
+  mount(root, header(), active ? null : el("div", { class: "banner info compact" }, "No program is active for production yet. To try a draft on the real camera now, use Trial on station."),
     el("div", { class: "stack" }, blocks));
 }
 

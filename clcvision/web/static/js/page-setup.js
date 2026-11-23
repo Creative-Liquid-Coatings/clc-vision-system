@@ -2,7 +2,7 @@
 // scan) -> tick the checks -> create the program (taught and proven on the pictures) -> try it on the station.
 // Everything here runs in Test mode: results are TEST and never release a part. Quality approval comes later.
 import { el, api, toast, fmtNum } from "/static/js/common.js";
-import { can, needRole, card, cardHead, button, act, mount, errorBox, signIn } from "/static/js/ui.js";
+import { can, needRole, card, cardHead, button, act, mount, errorBox, signIn, helpTip } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 const KIND = { locator: "Locator", bright_blob: "Bright feature", dark_blob: "Dark feature", slot_group: "Vent / grille",
@@ -72,9 +72,9 @@ function cameraStep() {
       el("div", { class: "stack" },
         el("label", { class: "f" }, "Part name", name), el("label", { class: "f" }, "Part number", part),
         el("label", { class: "f" }, "Camera", roleSel),
-        el("div", { class: "row gap-s wrap" }, el("label", { class: "f" }, "Pictures", count), cap),
-        el("div", { class: "small muted" }, "Pictures are saved without compression in the library (collection ", el("b", {}, slug(S.name || "part") + "-ok"),
-          "). Several pictures let Auto-detect measure the camera noise, so it only proposes features that are stable."),
+        el("div", { class: "row gap-s wrap" }, el("label", { class: "f" }, "Pictures", count), cap,
+          helpTip("Why several?", "Pictures are saved without compression in the library (collection ", el("b", {}, slug(S.name || "part") + "-ok"),
+            "). Several pictures let Auto-detect measure the camera noise, so it only proposes features that are stable.")),
         el("div", { class: "row gap-s wrap" }, colSel, useLib))),
     S.images.length ? el("div", { class: "su-thumbs" }, el("span", { class: "small muted" }, S.images.length + " pictures: "),
       S.images.map((id) => el("img", { src: thumbUrl(id), alt: "Captured picture", title: id }))) : null);

@@ -1,10 +1,10 @@
 // Insights per program: OK vs NG distributions per check (min / median / p5 / p95 + histogram), current and
 // suggested limits with margins, red flags, cycle-time phases, and the auto-select-program-on-trigger setting.
 import { el, api, badge, fmtNum, toast } from "/static/js/common.js";
-import { empty, errorBox, mount, card, cardHead, table, kv, button } from "/static/js/ui.js";
+import { empty, errorBox, mount, card, cardHead, table, kv, button, helpTipRight } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
-let program = root.dataset.program ? Number(root.dataset.program) : null;
+let program = root.dataset.program && !Number.isNaN(Number(root.dataset.program)) ? Number(root.dataset.program) : null;
 
 function num(v, unit) { return v === null || v === undefined ? "-" : fmtNum(v) + (unit ? " " + unit : ""); }
 function limits(c) {
@@ -89,9 +89,9 @@ function autoSelect(s) {
     } catch (err) { toast(err.message || "Not saved", "err", err.action || ""); }
     load();
   });
-  return card("Automatic program identification",
-    el("div", { class: "small muted" }, "On each trigger, run every active program's locator on the image and judge the part with the best match when it is confident. Off by default; refused in Production mode unless quality allows it. Every decision is recorded in the result."),
-    el("div", { class: "row wrap", style: { marginTop: "8px" } },
+  return card(cardHead("Automatic program identification", helpTipRight("What does this do?",
+      "On each trigger, run every active program's locator on the image and judge the part with the best match when it is confident. Off by default; refused in Production mode unless quality allows it. Every decision is recorded in the result.")),
+    el("div", { class: "row wrap" },
       el("label", { for: "as-enabled" }, enabled, " Auto-select program on trigger"),
       el("label", { for: "as-conf" }, "Minimum confidence ", conf),
       el("label", { for: "as-prod" }, prod, " Allowed in Production (quality)"), save,
@@ -100,9 +100,13 @@ function autoSelect(s) {
 
 async function picker() {
   const progs = await api("GET", "/api/programs", undefined, { quiet: true });
-  const list = Array.isArray(progs) ? progs : (progs.programs || []);
-  if (program === null && list.length) program = list[0].number;
-  const sel = el("select", { "aria-label": "Program", onchange: (e) => { program = Number(e.target.value); history.replaceState(null, "", "/insights?program=" + program); load(); } },
+  // GET /api/programs answers {items: [...]}; reading only .programs left this page saying "No programs yet" (night pass fix).
+  const list = Array.isArray(progs) ? progs : (progs.items || progs.programs || []);
+  const act = window.clcvStatus && window.clcvStatus.active_program;
+  if ((program === null || !list.some((p) => p.number === program)) && list.length) {
+    program = act && list.some((p) => p.number === act.number) ? act.number : list[0].number;
+  }
+  const sel = el("select", { "aria-label": "Program", title: "Program to analyse", onchange: (e) => { program = Number(e.target.value); history.replaceState(null, "", "/insights?program=" + program); load(); } },
     list.map((p) => el("option", { value: p.number, selected: p.number === program }, "P" + p.number + " " + (p.name || ""))));
   mount("page-actions", sel, el("a", { class: "btn", href: "/why" }, "Latest NG"));
   return list.length;

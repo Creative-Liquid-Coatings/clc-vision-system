@@ -179,6 +179,29 @@ export function dialog(title, body, actions) {
 
 export function onLive(name, fn) { window.addEventListener("clcv:" + name, (e) => fn(e.detail)); }
 
+// Explanations live behind a small "?" toggle instead of pushing the work area down (night UI pass, 2026-11-22).
+// helpTip("Why?", "text", node, ...) -> <details class="help"> with a floating panel; opts via helpTip.at(...).
+export function helpTip(label, ...content) {
+  const d = el("details", { class: "help" },
+    el("summary", { title: label ? label + " (click for help)" : "Help", "aria-label": "Help" + (label ? ": " + label : "") },
+      el("span", { class: "help-q", "aria-hidden": "true" }, "?"), label ? el("span", { class: "help-label" }, label) : null),
+    el("div", { class: "help-body", role: "note" }, ...content));
+  return d;
+}
+// Same, with the panel opening to the left (for a "?" near the right edge).
+export function helpTipRight(label, ...content) {
+  const d = helpTip(label, ...content);
+  d.classList.add("right");
+  return d;
+}
+// One open help panel at a time; a click elsewhere or Escape closes it.
+document.addEventListener("click", (e) => {
+  document.querySelectorAll("details.help[open]").forEach((d) => { if (!d.contains(e.target)) d.open = false; });
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") document.querySelectorAll("details.help[open]").forEach((d) => { d.open = false; });
+});
+
 export function totalBadge(name) { return badge(name || "NONE"); }
 
 export { el, badge, fmtNum, fmtTime, api, toast };
