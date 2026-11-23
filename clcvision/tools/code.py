@@ -433,7 +433,10 @@ def _chosen_boxes(ctx: ToolContext, tool_ids: Any) -> list[tuple[float, float, f
     boxes: list[tuple[float, float, float, float]] = []
     for tool_id in tool_ids or ():
         res = ctx.upstream.get(tool_id)
-        values = (res.values or {}) if res is not None else {}
+        if res is None:                                   # lane REVIEW F8: never skip an exclusion without a word
+            raise ParamError(f"exclude_tools: '{tool_id}' has no result before this tool: list it earlier in the "
+                             f"program, on the same camera role, or check the name")
+        values = res.values or {}
         try:
             x, y, w, h = (float(values[k]) for k in ("x_px", "y_px", "w_px", "h_px"))
         except (KeyError, TypeError, ValueError):

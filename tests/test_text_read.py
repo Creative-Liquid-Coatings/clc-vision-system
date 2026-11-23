@@ -248,7 +248,7 @@ def test_a_clean_label_is_confirmed_at_two_print_scales():
 
 @needs_ocr
 def test_reads_that_disagree_are_ng_24_never_a_read(monkeypatch):
-    monkeypatch.setattr(T, "confirmed_readings", lambda *a, **k: ([], ["9/4/2026 vs 9/1/2026"]))
+    monkeypatch.setattr(T, "unconfirmed_regions", lambda *a, **k: {0: ["9/4/2026 vs 9/1/2026"]})
     res = read(paste(dark_scene(), label_patch(), (450, 350), 0), confirm=2, **DATES)
     assert res.status == ToolStatus.NG and res.reason == T.R_UNCONFIRMED and "9/4/2026 vs 9/1/2026" in res.message
     assert res.values["confirmed"] == "no" and "date" not in res.values
@@ -292,3 +292,32 @@ def test_a_date_out_of_range_is_ng(monkeypatch):
     future = read(img, **DATES, date_max_future_days=1.0)
     assert future.status == ToolStatus.NG and future.reason == T.R_DATE_RANGE
     assert read(img, **DATES).status == ToolStatus.OK
+
+
+def test_a_view_the_shared_read_missed_is_read_again_on_its_own(monkeypatch):
+    # Live 2026-11-22: 4 of 30 sharp sticker close-ups were rejected as "7/28/2026 vs (no match)"; read on their own
+    # the missing views gave the same date. Only a view whose other print scales agree is read again.
+    calls = []
+
+    def fake(image, psm, allow, timeout_s):
+        calls.append(image.shape)
+        return [T.Word("7/28/2026", 90.0, 0, 0, 10, 10, (1, 1, 1))], 5.0
+
+    monkeypatch.setattr(T, "run_tesseract", fake)
+    views = [np.zeros((10, 10), np.uint8), np.ones((12, 10), np.uint8)]
+    readings = [_reading(0, "7/28/2026 6:27:24PM"), _reading(1, "7/28 2026")]
+    assert T.reread_unmatched(views, readings, "date", None, 11, "", 5.0) == 1
+    assert calls == [(12, 10)]                                       # only the view that was missed
+    chosen, disagree = T.confirmed_readings(readings, "date", None, 2)
+    assert [r.parsed["date"] for r in chosen] == ["7/28/2026"] and disagree == []
+    calls.clear()
+    conflict = [_reading(0, "9/4/2026"), _reading(1, "9/1/2026")]       # two different dates: never read again
+    assert T.reread_unmatched(views, conflict, "date", None, 11, "", 5.0) == 0 and calls == []
+    assert T.confirmed_readings(conflict, "date", None, 2) == ([], ["9/4/2026 vs 9/1/2026"])
+
+
+def test_a_re_read_that_finds_another_date_still_disagrees(monkeypatch):
+    monkeypatch.setattr(T, "run_tesseract", lambda *a: ([T.Word("7/23/2026", 90.0, 0, 0, 10, 10, (1, 1, 1))], 5.0))
+    readings = [_reading(0, "7/28/2026"), _reading(1, "")]
+    assert T.reread_unmatched([np.zeros((5, 5), np.uint8)] * 2, readings, "date", None, 11, "", 5.0) == 1
+    assert T.confirmed_readings(readings, "date", None, 2) == ([], ["7/28/2026 vs 7/23/2026"])

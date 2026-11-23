@@ -75,6 +75,7 @@ R_OCR = 22
 R_NO_LABEL = 23
 R_UNCONFIRMED = 24
 R_DATE_RANGE = 25
+R_CUT_PRINT = 26
 
 
 def _today() -> Any:
@@ -299,34 +300,80 @@ def upright(gray: np.ndarray, region: TextRegion, turn: int = 0, margin: float =
     return turn_view(patch, turn)
 
 
-def paper_only(patch: np.ndarray) -> np.ndarray:
-    """A label cut out at its own angle, with whatever lies outside the paper painted paper-white.
-
-    Added 2026-11-22: around the rounded date sticker of the black Midnight part, the dark corners of the part inside
-    the label's rectangle made Tesseract read 7/28/2026 as 7128/2026 in 3 of 4 live close-ups. With them painted
-    over, all 32 test reads were right (4 close-ups x 4 print sizes x psm 6 and 11). The patch is left as it is
-    unless the paper (the bright class) clearly is the label: light print on dark paper is not touched."""
+def _paper_hull(patch: np.ndarray) -> tuple[np.ndarray, float] | None:
+    """0/1 convex hull of the largest bright blob (the label paper with its print closed over) and its share of the
+    patch; None when there is nothing to measure."""
     if patch.size == 0 or min(patch.shape[:2]) < 8:
-        return patch
+        return None
     _, bright = cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    width = min(patch.shape[:2])
-    close = max(3, int(round(width * 0.12)) | 1)                 # the print lies inside the paper: close over it
-    bright = cv2.morphologyEx(bright, cv2.MORPH_CLOSE, np.ones((close, close), np.uint8))
+    # no closing: the print makes holes in the paper blob, and holes do not change its outer contour (a closing
+    # filled the part's dark corners near the patch border, which then counted as print at the edge)
     n, lab, stats, _ = cv2.connectedComponentsWithStats(bright)
     if n < 2:
-        return patch
+        return None
     paper = (lab == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))).astype(np.uint8)
     contours, _ = cv2.findContours(paper, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     inside = np.zeros_like(paper)
-    cv2.drawContours(inside, contours, -1, 1, -1)
-    edge = max(3, int(round(width * 0.04)) | 1)
-    inside = cv2.erode(inside, np.ones((edge, edge), np.uint8))
-    share = float(inside.mean())
-    if share < 0.6 or share > 0.995:                            # not a paper label, or nothing around it
+    # the convex hull: print that reaches the paper's edge leaves a notch in the bright blob, and stays inside
+    cv2.fillConvexPoly(inside, cv2.convexHull(max(contours, key=cv2.contourArea)), 1)
+    return inside, float(inside.mean())
+
+
+def paper_outline(patch: np.ndarray) -> np.ndarray | None:
+    """0/1 map of the label paper's outline in an upright label patch (the convex hull of the paper blob, so print
+    that reaches the paper's edge lies inside it), or None when the paper does not stand out from what lies around it
+    (the whole patch is paper, as a white sticker on a white part) or the bright class is not paper (light print on
+    dark paper)."""
+    hull = _paper_hull(patch)
+    if hull is None or not 0.6 <= hull[1] <= 0.995:
+        return None
+    return hull[0]
+
+
+def paper_only(patch: np.ndarray, inside: np.ndarray | None = None) -> np.ndarray:
+    """A label cut out at its own angle, with whatever lies outside the paper's outline painted paper-white.
+
+    Added 2026-11-22: around the rounded date sticker of the black Midnight part, the dark corners of the part inside
+    the label's rectangle made Tesseract read 7/28/2026 as 7128/2026 in 3 of 4 live close-ups. With them painted
+    over, all 32 test reads were right (4 close-ups x 4 print sizes x psm 6 and 11). The outline is the paper's convex
+    hull, so print reaching the edge is kept apart from the outermost 2 px; such print is reported by print_runs_off
+    (NG 26) before the read (lane REVIEW F3). The patch is left as it is when the paper does not stand out."""
+    inside = paper_outline(patch) if inside is None else inside
+    if inside is None:
+        return patch
+    # the 2 px rim of the outline is the anti-aliased edge between paper and part: painted too (OCR read 10 of 12
+    # with it, 12 of 12 without). Print reaching the edge is caught before this by print_runs_off (NG 26).
+    keep = cv2.erode(inside, np.ones((3, 3), np.uint8), iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    if not keep.any():
         return patch
     out = patch.copy()
-    out[inside == 0] = np.uint8(np.percentile(patch[inside > 0], 90))
+    out[keep == 0] = np.uint8(np.percentile(patch[keep > 0], 90))
     return out
+
+
+def print_runs_off(patch: np.ndarray, inside: np.ndarray | None = None) -> bool:
+    """True when print reaches the edge of the label: a character cut by the die-cut edge reads as another, valid
+    text (lane REVIEW F11, 2026-11-22: a sticker printed 12/28/2026 with the '1' over the edge was read and confirmed
+    as 2/28/2026). The edge is the paper's outline, and the patch's own border where the paper reaches it (the label
+    region lies on or inside its paper). The outermost 2 px are the anti-aliased rim, not print; a dark stroke at least
+    a fifth of the label's height within 4 px of the edge is. False when the patch is not a paper label."""
+    if inside is None:
+        hull = _paper_hull(patch)
+        if hull is None or hull[1] < 0.6:
+            return False
+        inside = hull[0] if hull[1] <= 0.995 else np.ones(patch.shape[:2], np.uint8)
+    k = np.ones((3, 3), np.uint8)
+    core = cv2.erode(inside, k, iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    rim = inside & (1 - core)
+    near = cv2.dilate(rim, k, iterations=2) & inside
+    otsu, _ = cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink = ((patch < otsu) & (inside > 0) & (rim == 0)).astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(ink)
+    tall = 0.2 * min(patch.shape[:2])
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_HEIGHT] >= tall and bool((near[lab == i] > 0).any()):
+            return True
+    return False
 
 
 def turn_view(patch: np.ndarray, turn: int) -> np.ndarray:
@@ -538,6 +585,60 @@ def confirmed_readings(readings: list[Reading], pattern: str, regex: re.Pattern[
     return [r for r in best_per_region(confirmed) if r.text], disagree
 
 
+def reread_unmatched(views: list[np.ndarray], readings: list[Reading], pattern: str, regex: re.Pattern[str] | None,
+                     psm: int, allow: str, timeout_s: float, regions: set[int] | None = None) -> int:
+    """confirm >= 2: read again, one by one, the views whose read gave nothing in the expected form while the other
+    print scales of the same region and orientation agree on one text. readings[i] belongs to views[i].
+
+    All views are normally read in one shared Tesseract call (stacked). Live on 2026-11-22, 4 of 30 sharp sticker
+    close-ups were rejected as "7/28/2026 vs (no match)", and each missing view gave 7/28/2026 when read on its own.
+    Two different texts are a real disagreement and are never read again, and the date is still accepted only when
+    every print scale gives the same text. Returns how many views were read again."""
+    groups: dict[tuple[int, int], list[int]] = {}
+    for i, r in enumerate(readings):
+        groups.setdefault((r.region, r.turn), []).append(i)
+    again = 0
+    for (region, _), idxs in groups.items():
+        if regions is not None and region not in regions:
+            continue
+        keys = [reading_key(readings[i], pattern, regex) for i in idxs]
+        if None not in keys or len(set(keys) - {None}) != 1:
+            continue                        # nothing missing, nothing read at all, or two different texts
+        for i, key in zip(idxs, keys):
+            if key is not None or i >= len(views):
+                continue
+            try:
+                words, _ = run_tesseract(views[i], psm, allow, timeout_s)
+            except OcrError:
+                return again                # the shared read's verdict stands
+            r = readings[i]
+            text = words_text(words)
+            conf = float(np.mean([w.conf for w in words])) if words else 0.0
+            readings[i] = Reading(r.region, r.turn, text, conf, text_matches(text, pattern, regex),
+                                  parse_date_time(text), r.variant)
+            again += 1
+    return again
+
+
+def unconfirmed_regions(readings: list[Reading], pattern: str, regex: re.Pattern[str] | None,
+                        need: int) -> dict[int, list[str]]:
+    """confirm >= 2: region -> its disagreements, for every region where some print scale gave the expected form but
+    no orientation of the region came out the same at every scale. One such region makes the read NG 24, even when
+    another region is confirmed (lane REVIEW F1, 2026-11-22)."""
+    groups: dict[tuple[int, int], list[Reading]] = {}
+    for r in readings:
+        groups.setdefault((r.region, r.turn), []).append(r)
+    confirmed: set[int] = set()
+    disagree: dict[int, list[str]] = {}
+    for (region, _), rs in groups.items():
+        keys = [reading_key(r, pattern, regex) for r in sorted(rs, key=lambda r: r.variant)]
+        if len(rs) >= need and keys[0] is not None and all(k == keys[0] for k in keys):
+            confirmed.add(region)
+        elif any(k is not None for k in keys):
+            disagree.setdefault(region, []).append(" vs ".join(k or "(no match)" for k in keys))
+    return {region: ds for region, ds in sorted(disagree.items()) if region not in confirmed}
+
+
 def latest_summary(readings: list[Reading], regions: int) -> tuple[Reading | None, bool]:
     """The reading with the newest date-time, and whether that is certain: every region gave a date, the newest
     has a time, and no other label of the same day lacks its time (else a newer one may be among them)."""
@@ -607,6 +708,8 @@ class TextRead(BaseTool):
                   minimum=3, maximum=13),
         ParamSpec("timeout_s", "float", 5.0, "Longest OCR call before the read fails", "s", minimum=0.5,
                   maximum=30.0),
+        ParamSpec("paper_only", "bool", False, "Labels mode: paint what lies outside the label paper white before "
+                  "reading, and reject print that runs off the paper (rounded stickers on a dark part)"),
         ParamSpec("date_max_future_days", "float", None, "A date more than this many days after today is NG (a misread "
                   "or a wrong sticker); empty = no check", "days", minimum=0.0, nullable=True),
         ParamSpec("date_max_age_days", "float", None, "A date older than this many days is NG; empty = no check",
@@ -631,6 +734,8 @@ class TextRead(BaseTool):
         ValueSpec("latest", "", "Newest date and time over all labels", numeric=False),
         ValueSpec("latest_complete", "", "yes when every label gave a date (the newest cannot be hidden)",
                   numeric=False),
+        ValueSpec("rereads", "", "confirm >= 2: views read again on their own because the shared read gave nothing "
+                  "for them while the other print scales agreed"),
         ValueSpec("date_age_days", "days", "Days from the chosen date to today (negative: in the future); set when a "
                   "date range is checked"),
         ValueSpec("confirmed", "", "confirm >= 2: yes when the accepted reading came out the same at every print "
@@ -642,6 +747,9 @@ class TextRead(BaseTool):
         R_NO_MATCH: ("Text not in the expected form", "Wrong or damaged label: check the label and the print."),
         R_OCR: ("OCR not available or failed", "Check the Tesseract installation on the station PC."),
         R_NO_LABEL: ("No label found", "Label missing or outside the ROI: check the part and the ROI."),
+        R_CUT_PRINT: ("Print runs off the label", "A character touches the edge of the sticker and may be cut off "
+                                                  "(12/28 reads as 2/28): check the sticker by eye; re-apply a "
+                                                  "properly printed sticker."),
         R_DATE_RANGE: ("Date out of range", "The date is in the future or older than allowed: check the sticker and the "
                                             "sticker printer's clock; set the part aside for quality."),
         R_UNCONFIRMED: ("Reading not confirmed", ("Two reads of the same print disagree: check the print, focus "
@@ -671,7 +779,7 @@ class TextRead(BaseTool):
                 raise ToolFailure(ToolStatus.NG, R_NO_LABEL, "no paper label in the ROI")
             turns: tuple[int, ...] = {"auto": (0, 180), "upright": (0,), "all": (0, 90, 180, 270)}[orientation]
             margin = 0.0
-            paper = True
+            paper = bool(params["paper_only"])
         else:
             h, w = gray.shape
             angle, strength = (0.0, 99.0) if orientation == "upright" else text_angle(gray)
@@ -683,9 +791,12 @@ class TextRead(BaseTool):
             paper = False
         scales = CONFIRM_SCALES[:params["confirm"]]
         views, keys = [], []
+        cut: set[int] = set()
         for index, reg in enumerate(regions):
             patch = upright(gray, reg, 0, margin)
             if paper:
+                if print_runs_off(patch):
+                    cut.add(index)
                 patch = paper_only(patch)
             for variant, scale in enumerate(scales):
                 clean = clean_view(patch, params["char_height_px"] * scale)
@@ -709,8 +820,20 @@ class TextRead(BaseTool):
         chosen = [r for r in best_per_region(readings) if r.text]
         if len(scales) > 1:
             confirmed, disagree = confirmed_readings(readings, params["pattern"], regex, len(scales))
-            out.set("confirmed", "yes" if confirmed else "no")
-            if not confirmed and disagree:
+            bad = unconfirmed_regions(readings, params["pattern"], regex, len(scales))
+            if bad:
+                again = reread_unmatched(views, readings, params["pattern"], regex, params["psm"], allow,
+                                         params["timeout_s"], regions=set(bad))
+                if again:
+                    out.set("rereads", again)
+                    confirmed, disagree = confirmed_readings(readings, params["pattern"], regex, len(scales))
+                    bad = unconfirmed_regions(readings, params["pattern"], regex, len(scales))
+                    chosen = [r for r in best_per_region(readings) if r.text]
+            out.set("confirmed", "yes" if confirmed and not bad else "no")
+            if bad:
+                # any region whose print scales disagree and that has no confirmed reading is NG, even when another
+                # region is confirmed (lane REVIEW F1: a confirmed old sticker hid a newer one read 9/4 vs 9/7)
+                disagree = [d for ds in bad.values() for d in ds]
                 out.set("count", len(chosen))
                 out.set("matches", 0)
                 out.set("texts", " | ".join(r.text for r in chosen))
@@ -741,6 +864,9 @@ class TextRead(BaseTool):
         out.set("angle_deg", ((regions[pick.region].angle + pick.turn + 180.0) % 360.0) - 180.0)
         if params["pattern"] != "any" and not any(r.matched for r in chosen):
             raise ToolFailure(ToolStatus.NG, R_NO_MATCH, f"read {' | '.join(r.text for r in chosen)!r}")
+        if pick.region in cut:
+            raise ToolFailure(ToolStatus.NG, R_CUT_PRINT, f"read {pick.text!r}, but print runs off the label: a "
+                              "character may be cut off")
         when = pick.parsed.get("when")
         future, oldest = params["date_max_future_days"], params["date_max_age_days"]
         if when is not None and (future is not None or oldest is not None):

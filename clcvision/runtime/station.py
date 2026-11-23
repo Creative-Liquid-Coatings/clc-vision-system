@@ -743,7 +743,9 @@ class StationServiceImpl:
     def _acquire_and_execute(self, run: _Run, program: Program, purpose: str, mode: str) -> InspectionResult:
         aims = aimed_roles(program)
         roles = [c.role for c in program.cameras if c.role not in aims]   # aimed roles come after phase 1
+        t_home = time.perf_counter()
         home_problems = self._wait_home(aims, program)
+        home_ms = _ms(t_home)
         if home_problems:
             return self._save_evidence(run, program, self._not_evaluated(run, program, home_problems), {})
         t_settings = time.perf_counter()
@@ -788,7 +790,8 @@ class StationServiceImpl:
                 return self._save_evidence(run, program, self._not_evaluated(run, program, aim_problems), images)
         # writing a new program's camera settings (exposure, white balance, PTZ view: about 2 s on the ValueHD) is a
         # changeover, not inspection time: the first part after a program change failed as TIMEOUT (budget 1 ms)
-        budget = max(1, int(program.max_cycle_ms - ((time.perf_counter() - run.t0) * 1000.0 - settings_ms)))
+        # (the wait for the camera's return from the last close-ups is not inspection time either; lane REVIEW F9)
+        budget = max(1, int(program.max_cycle_ms - ((time.perf_counter() - run.t0) * 1000.0 - settings_ms - home_ms)))
         return AutoSelect.record(self._execute(run, program, images, budget), decision)
 
     def _wait_home(self, aims: dict[str, Any], program: Program | None = None) -> list[Reason]:
@@ -889,6 +892,7 @@ class StationServiceImpl:
                 keys.pop(cam.role, None)   # moved since: power cycle, another program or a change on the Cameras page
             profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
                                     strobe=dict(cam.strobe))
+            epoch = self.__dict__.get("_settings_epoch", 0)
             try:
                 applied = self._fleet.apply_profile(self._station_id, cam.role, profile)
             except Exception as exc:  # noqa: BLE001
@@ -902,11 +906,29 @@ class StationServiceImpl:
                                        "trigger again", cam.role))
                 continue
             landed = self._land_focus(cam, program, b.serial)
-            if landed is not None and isinstance(applied.read_back, dict):
-                applied.read_back["Focus"] = landed
-                if _focus_close(landed, cam.features["Focus"]) and isinstance(applied.mismatches, dict):
-                    applied.mismatches.pop("Focus", None)
-            if applied.ok or mode != "production":
+            if landed is not None:
+                got, still = landed
+                if not still:
+                    problems.append(reason(2004, NR_CAMERA, f"The camera of role '{cam.role}' was still moving after "
+                                           "its focus was set", "Check that nothing blocks the camera, then trigger "
+                                           "again", cam.role))
+                    continue
+                try:
+                    # the program's own settings are the last ones written: each frame records their hash and the
+                    # camera's health compares against them (lane REVIEW F7); pan, tilt, zoom and focus are already
+                    # there, so nothing moves
+                    applied = self._fleet.apply_profile(self._station_id, cam.role, profile)
+                except Exception as exc:  # noqa: BLE001
+                    problems.append(reason(2002, NR_SETTINGS, f"Camera settings for role '{cam.role}' could not be "
+                                           f"written: {exc}", "Check the camera on the Cameras page, then retry.",
+                                           cam.role))
+                    continue
+                if isinstance(applied.mismatches, dict):
+                    if _focus_close(got, cam.features["Focus"]):
+                        applied.mismatches.pop("Focus", None)
+                    elif got is not None:              # lane REVIEW F6: a focus that never landed is a mismatch
+                        applied.mismatches["Focus"] = (cam.features["Focus"], got)
+            if (applied.ok or mode != "production") and self.__dict__.get("_settings_epoch", 0) == epoch:
                 keys[cam.role] = key
             if not applied.ok:
                 bad = "; ".join(f"{k}: asked {v[0]}, camera reports {v[1]}" for k, v in sorted(applied.mismatches.items()))
@@ -960,7 +982,9 @@ class StationServiceImpl:
 
     def forget_camera_settings(self) -> None:
         """Camera settings were changed by hand (Cameras page): the program's own settings are written again before
-        the next inspection, instead of judging parts with the hand-set ones (2026-11-22)."""
+        the next inspection, instead of judging parts with the hand-set ones (2026-11-22). The epoch keeps a trigger
+        that is writing settings right now from storing them as done (lane REVIEW F2)."""
+        self.__dict__["_settings_epoch"] = self.__dict__.get("_settings_epoch", 0) + 1
         self.__dict__.setdefault("_profile_keys", {}).clear()
 
     def _camera_still_set(self, cam: Any, serial: str) -> bool:
@@ -981,9 +1005,12 @@ class StationServiceImpl:
 
         try:
             now = live()
-            if off_target(now, {k: f[k] for k in ("Pan", "Tilt", "Zoom") if k in f}):
+            readable = {k: f[k] for k in ("Pan", "Tilt", "Zoom") if k in f and now.get(k) is not None}
+            if not readable:
+                return True                                # lane REVIEW F4: nothing readable, cannot tell
+            if off_target(now, readable):
                 return False
-            focus = f.get("Focus")
+            focus = f.get("Focus") if now.get("Focus") is not None else None
             manual = str(f.get("FocusAuto", "Off")).strip().lower() in ("off", "false", "0", "manual")
             if manual and isinstance(focus, (int, float)) and not isinstance(focus, bool):
                 deadline = time.monotonic() + 0.8      # a focus still coming home from above gets there
@@ -1011,15 +1038,17 @@ class StationServiceImpl:
             return None
         overshoot = _focus_overshoot(program, cam)
         got: Any = None
+        # returns (the focus the camera reports last, whether the image is still afterwards)
         for value in ([int(focus) + overshoot] if overshoot else []) + [int(focus)]:
             applied = self._fleet.apply_profile(self._station_id, cam.role, CameraProfile(
                 role=cam.role, imaging_class=cam.imaging_class, features={"FocusAuto": "Off", "Focus": value},
                 strobe=dict(cam.strobe)))
             got = self._wait_focus(serial, value, (applied.read_back or {}).get("Focus"))
+            if got is None:
+                break                                      # the focus cannot be read: nothing to wait for
         # the lens reports its focus before the picture is sharp (live: focus 14899 reported, image still blurred)
         time.sleep(0.3)
-        self._aim.settle(cam.role)
-        return got
+        return got, bool(self._aim.settle(cam.role))      # lane REVIEW F5: a camera still moving is reported
 
     def _wait_focus(self, serial: str, value: int, got: Any) -> Any:
         """Poll the camera's focus (read only) until it reports value, at most FOCUS_LAND_S."""
@@ -1033,6 +1062,8 @@ class StationServiceImpl:
                 got = (((read(serial) or {}).get("controls") or {}).get("Focus") or {}).get("value")
             except Exception:  # noqa: BLE001 - the grab and its image quality check still judge the result
                 break
+            if got is None:
+                break                                      # lane REVIEW F4: no focus to read, do not wait 4 s
         return got
 
     def _encode_evidence(self, run: _Run, images: dict[str, np.ndarray]) -> dict[str, Any]:

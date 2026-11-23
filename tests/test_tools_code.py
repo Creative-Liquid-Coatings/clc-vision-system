@@ -283,11 +283,11 @@ def test_find_can_skip_the_spot_an_earlier_finder_chose():
     dm = run_tool(img, tool("dm", "code.find", _whole(img), params={"kinds": "labels", "min_area_mm2": 5500 / S ** 2}))
     assert dm.status == ToolStatus.OK and abs(dm.pose.x - 600) < 60 and abs(dm.pose.y - 760) < 40
     spec = tool("st", "code.find", _whole(img), params={"kinds": "labels", "exclude_tools": ["dm"]})
-    plain = create(spec).run(context(img, spec))
+    plain = create(spec).run(context(img, spec))     # the label search has not run: a configuration error
     ctx = context(img, spec)
     ctx.upstream["dm"] = dm
     st = create(spec).run(ctx)
-    assert plain.values["count"] == 2 and st.values["count"] == 1
+    assert plain.status == ToolStatus.ERROR and st.values["count"] == 1
     assert st.status == ToolStatus.OK and abs(st.pose.x - 1140) < 30 and abs(st.pose.y - 410) < 40
     ctx = context(img, spec)
     ctx.upstream["dm"] = run_tool(img, tool("dm", "code.find", roi_rect(10, 10, 8, 8)))   # found nothing: no skip

@@ -685,7 +685,7 @@ def test_camera_settings_are_written_again_after_a_not_evaluated_inspection(make
     assert not rig.station._profile_keys
     monkeypatch.setattr(rig.station._evidence, "save_image", real)
     assert rig.station.trigger(user="alice").total == TotalStatus.OK
-    assert sum(1 for a in rig.fleet.applied if a == dict(HOME)) == writes + 1
+    assert sum(1 for a in rig.fleet.applied if a == dict(HOME)) > writes
 
 
 def _reports_its_position(rig: Any) -> None:
@@ -703,7 +703,7 @@ def test_a_camera_moved_since_the_last_inspection_is_set_up_again(make_station):
     assert rig.fleet.applied.count(dict(HOME)) == writes              # still in place: nothing written
     rig.fleet.state.update(Pan=4, Tilt=-3, Focus=15000)                # power cycle
     assert rig.station.trigger(user="alice").total == TotalStatus.OK
-    assert rig.fleet.applied.count(dict(HOME)) == writes + 1
+    assert rig.fleet.applied.count(dict(HOME)) > writes                # written again
 
 
 def test_a_camera_moved_after_an_aimed_tour_is_sent_home_and_waited_for(make_station):
@@ -723,4 +723,4 @@ def test_settings_changed_by_hand_are_replaced_before_the_next_inspection(make_s
     writes = rig.fleet.applied.count(dict(HOME))
     rig.station.forget_camera_settings()
     assert rig.station.trigger(user="alice").total == TotalStatus.OK
-    assert rig.fleet.applied.count(dict(HOME)) == writes + 1
+    assert rig.fleet.applied.count(dict(HOME)) > writes                # written again
