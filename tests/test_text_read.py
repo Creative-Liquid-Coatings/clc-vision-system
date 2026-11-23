@@ -321,3 +321,28 @@ def test_a_re_read_that_finds_another_date_still_disagrees(monkeypatch):
     readings = [_reading(0, "7/28/2026"), _reading(1, "")]
     assert T.reread_unmatched([np.zeros((5, 5), np.uint8)] * 2, readings, "date", None, 11, "", 5.0) == 1
     assert T.confirmed_readings(readings, "date", None, 2) == ([], ["7/28/2026 vs 7/23/2026"])
+
+
+def test_a_print_size_that_misreads_is_replaced_by_the_next_size(monkeypatch):
+    # Live 2026-11-22, result 619: at print size 1.15 Tesseract read the sticker as 7128/2026 ('1' for '/') every time;
+    # the next size (0.85) read 7/28/2026, which agrees with size 1.0: confirmed by two sizes.
+    answers = iter(["7128/2026 6:27:24PM", "7/28/2026 6:27:24PM"])          # the re-read alone, then size 0.85
+    monkeypatch.setattr(T, "run_tesseract", lambda *a: ([T.Word(w, 90.0, 0, 0, 10, 10, (1, 1, 1))
+                                                         for w in next(answers).split()], 5.0))
+    rendered = []
+    readings = [_reading(0, "7/28/2026 6:27:24PM"), _reading(1, "7128/2026 6:27:24PM")]
+    views = [np.zeros((5, 5), np.uint8)] * 2
+    n = T.reread_unmatched(views, readings, "date", None, 11, "", 5.0, regions={0},
+                           render=lambda region, turn, scale: rendered.append(scale) or np.zeros((6, 6), np.uint8))
+    assert n == 2 and rendered == [T.CONFIRM_SCALES[2]]
+    chosen, disagree = T.confirmed_readings(readings, "date", None, 2)
+    assert [r.parsed["date"] for r in chosen] == ["7/28/2026"] and disagree == []
+
+
+def test_a_third_size_that_reads_another_date_is_a_disagreement(monkeypatch):
+    answers = iter(["7128/2026", "7/23/2026"])
+    monkeypatch.setattr(T, "run_tesseract", lambda *a: ([T.Word(next(answers), 90.0, 0, 0, 10, 10, (1, 1, 1))], 5.0))
+    readings = [_reading(0, "7/28/2026"), _reading(1, "7128/2026")]
+    T.reread_unmatched([np.zeros((5, 5), np.uint8)] * 2, readings, "date", None, 11, "", 5.0,
+                       render=lambda *a: np.zeros((6, 6), np.uint8))
+    assert T.confirmed_readings(readings, "date", None, 2) == ([], ["7/28/2026 vs 7/23/2026"])

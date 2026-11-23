@@ -586,14 +586,21 @@ def confirmed_readings(readings: list[Reading], pattern: str, regex: re.Pattern[
 
 
 def reread_unmatched(views: list[np.ndarray], readings: list[Reading], pattern: str, regex: re.Pattern[str] | None,
-                     psm: int, allow: str, timeout_s: float, regions: set[int] | None = None) -> int:
+                     psm: int, allow: str, timeout_s: float, regions: set[int] | None = None,
+                     render: Any = None) -> int:
     """confirm >= 2: read again, one by one, the views whose read gave nothing in the expected form while the other
     print scales of the same region and orientation agree on one text. readings[i] belongs to views[i].
 
     All views are normally read in one shared Tesseract call (stacked). Live on 2026-11-22, 4 of 30 sharp sticker
     close-ups were rejected as "7/28/2026 vs (no match)", and each missing view gave 7/28/2026 when read on its own.
     Two different texts are a real disagreement and are never read again, and the date is still accepted only when
-    every print scale gives the same text. Returns how many views were read again."""
+    every print scale gives the same text. Returns how many views were read again.
+
+    render(region, turn, scale) -> view, when given: a view that still gives nothing in the expected form is replaced
+    by the same print at the next unused size of CONFIRM_SCALES (live 2026-11-22, result 619: at 1.15 Tesseract read
+    the sticker as 7128/2026, '1' for '/', at every try; at 0.85, 1.0, 1.3 and 0.75 it read 7/28/2026). Two print
+    sizes must still give the same text, and a size that gives another text in the expected form is a disagreement,
+    so a wrong date needs two sizes to misread it the same way, as before."""
     groups: dict[tuple[int, int], list[int]] = {}
     for i, r in enumerate(readings):
         groups.setdefault((r.region, r.turn), []).append(i)
@@ -617,6 +624,24 @@ def reread_unmatched(views: list[np.ndarray], readings: list[Reading], pattern: 
             readings[i] = Reading(r.region, r.turn, text, conf, text_matches(text, pattern, regex),
                                   parse_date_time(text), r.variant)
             again += 1
+            if render is None or reading_key(readings[i], pattern, regex) is not None:
+                continue
+            used = {readings[j].variant for j in idxs}
+            for variant in range(len(CONFIRM_SCALES)):
+                if variant in used:
+                    continue
+                try:
+                    words, _ = run_tesseract(render(region, r.turn, CONFIRM_SCALES[variant]), psm, allow, timeout_s)
+                except OcrError:
+                    return again
+                text = words_text(words)
+                conf = float(np.mean([w.conf for w in words])) if words else 0.0
+                extra = Reading(r.region, r.turn, text, conf, text_matches(text, pattern, regex),
+                                parse_date_time(text), variant)
+                again += 1
+                if reading_key(extra, pattern, regex) is not None:
+                    readings[i] = extra          # agrees: confirmed by two sizes; another text: a disagreement
+                    break
     return again
 
 
@@ -792,12 +817,14 @@ class TextRead(BaseTool):
         scales = CONFIRM_SCALES[:params["confirm"]]
         views, keys = [], []
         cut: set[int] = set()
+        prints: dict[int, np.ndarray] = {}
         for index, reg in enumerate(regions):
             patch = upright(gray, reg, 0, margin)
             if paper:
                 if print_runs_off(patch):
                     cut.add(index)
                 patch = paper_only(patch)
+            prints[index] = patch
             for variant, scale in enumerate(scales):
                 clean = clean_view(patch, params["char_height_px"] * scale)
                 for turn in turns:
@@ -823,7 +850,9 @@ class TextRead(BaseTool):
             bad = unconfirmed_regions(readings, params["pattern"], regex, len(scales))
             if bad:
                 again = reread_unmatched(views, readings, params["pattern"], regex, params["psm"], allow,
-                                         params["timeout_s"], regions=set(bad))
+                                         params["timeout_s"], regions=set(bad),
+                                         render=lambda region, turn, scale: turn_view(
+                                             clean_view(prints[region], params["char_height_px"] * scale), turn))
                 if again:
                     out.set("rereads", again)
                     confirmed, disagree = confirmed_readings(readings, params["pattern"], regex, len(scales))
