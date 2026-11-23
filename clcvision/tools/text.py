@@ -75,6 +75,8 @@ R_OCR = 22
 R_NO_LABEL = 23
 R_UNCONFIRMED = 24
 R_DATE_RANGE = 25
+FACTOR_MIN, FACTOR_MAX = 0.25, 4.0   # clean_view's print scale range (was 0.5 - 3.0: big print gave the same picture at
+                                     # every confirming size; lane REVIEW2 R5)
 R_CUT_PRINT = 26
 
 
@@ -346,8 +348,15 @@ def paper_only(patch: np.ndarray, inside: np.ndarray | None = None) -> np.ndarra
     keep = cv2.erode(inside, np.ones((3, 3), np.uint8), iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
     if not keep.any():
         return patch
+    # each painted pixel gets the paper level beside it (lane REVIEW2 R1): one bright value next to a shaded sticker end
+    # left a dark step that clean_view turned into a bracket hiding the first character (12/28/2026 read 2/28/2026)
+    bg = cv2.morphologyEx(patch, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    weight = (keep > 0).astype(np.float32)
+    num = cv2.GaussianBlur(bg.astype(np.float32) * weight, (0, 0), 6.0)
+    den = cv2.GaussianBlur(weight, (0, 0), 6.0)
+    level = np.where(den > 1e-4, num / np.maximum(den, 1e-4), float(np.percentile(patch[keep > 0], 90)))
     out = patch.copy()
-    out[keep == 0] = np.uint8(np.percentile(patch[keep > 0], 90))
+    out[keep == 0] = np.clip(level[keep == 0], 0, 255).astype(patch.dtype)
     return out
 
 
@@ -374,6 +383,70 @@ def print_runs_off(patch: np.ndarray, inside: np.ndarray | None = None) -> bool:
         if stats[i, cv2.CC_STAT_HEIGHT] >= tall and bool((near[lab == i] > 0).any()):
             return True
     return False
+
+
+def die_cut_ends(patch: np.ndarray) -> bool:
+    """Sticker mode: True when both short ends of an upright label patch show the sticker's own rounded corners.
+
+    A region that ends inside the paper - a shadow, a fold, a finger or anything else over one end - has paper in its
+    corners there, and the print may be cut at that end (lane REVIEW2 R2, 2026-11-22: a shadow ended the region
+    through the '1' of 12/28/2026, which was read and confirmed as 2/28/2026). Each corner square (15 % of the label's
+    short side) must lie at least 10 % more outside the paper than the square in the middle of the same long side
+    (the patch may hold a few rows of the part along its long sides); on a rounded CLC sticker the corners are about
+    40 % outside."""
+    hull = _paper_hull(patch)
+    if hull is None:
+        return False
+    inside = hull[0]
+    h, w = inside.shape
+    s = max(4, int(round(0.15 * min(h, w))))
+    if 3 * s >= w or 2 * s >= h:
+        return False                                   # too small to tell: not trusted
+
+    def outside(rows: slice, cols: slice) -> float:
+        return float((inside[rows, cols] == 0).mean())
+
+    middle = slice(w // 2 - s // 2, w // 2 - s // 2 + s)
+    for rows in (slice(0, s), slice(h - s, h)):
+        side = outside(rows, middle)
+        for cols in (slice(0, s), slice(w - s, w)):
+            if outside(rows, cols) - side < 0.10:
+                return False
+    return True
+
+
+def print_edge_px(patch: np.ndarray) -> float | None:
+    """Closest approach (px) of print at least a fifth of the label's height to the paper's outline; None without a
+    paper outline or print. Reported so that print creeping toward the sticker's edge shows before print_runs_off
+    rejects good parts (lane REVIEW2 R7: on 72 real close-ups the closest was 6.7 px, the reject band is 4 px)."""
+    hull = _paper_hull(patch)
+    if hull is None:
+        return None
+    inside = hull[0]
+    core = cv2.erode(inside, np.ones((3, 3), np.uint8), iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    otsu, _ = cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink = ((patch < otsu) & (core > 0)).astype(np.uint8)       # the 2 px rim is the paper's edge, not print
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(ink)
+    tall = 0.2 * min(patch.shape[:2])
+    dist = cv2.distanceTransform(cv2.copyMakeBorder(inside, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0), cv2.DIST_L2,
+                                 3)[1:-1, 1:-1]
+    best = None
+    for i in range(1, n):
+        if stats[i, cv2.CC_STAT_HEIGHT] >= tall:
+            d = float(dist[lab == i].min())
+            best = d if best is None else min(best, d)
+    return best
+
+
+def print_factor(patch: np.ndarray, target_px: float) -> float:
+    """The scale clean_view gives patch so that its capitals come out about target_px tall (1.0 when no
+    character-sized print is found)."""
+    smooth = cv2.medianBlur(patch, 3)
+    if float(np.median(smooth)) < 100:
+        smooth = 255 - smooth
+    _, otsu = cv2.threshold(smooth, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    height = char_height(otsu)
+    return float(np.clip(target_px / height, FACTOR_MIN, FACTOR_MAX)) if height else 1.0
 
 
 def turn_view(patch: np.ndarray, turn: int) -> np.ndarray:
@@ -452,7 +525,7 @@ def clean_view(patch: np.ndarray, target_px: float) -> np.ndarray:
         smooth = 255 - smooth
     _, otsu = cv2.threshold(smooth, 0, 1, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
     height = char_height(otsu)
-    factor = float(np.clip(target_px / height, 0.5, 3.0)) if height else 1.0
+    factor = float(np.clip(target_px / height, FACTOR_MIN, FACTOR_MAX)) if height else 1.0
     view = smooth if abs(factor - 1.0) < 0.05 else cv2.resize(smooth, None, fx=factor, fy=factor,
                                                                interpolation=cv2.INTER_CUBIC)
     view = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4)).apply(view)
@@ -733,12 +806,17 @@ class TextRead(BaseTool):
                   minimum=3, maximum=13),
         ParamSpec("timeout_s", "float", 5.0, "Longest OCR call before the read fails", "s", minimum=0.5,
                   maximum=30.0),
-        ParamSpec("paper_only", "bool", False, "Labels mode: paint what lies outside the label paper white before "
-                  "reading, and reject print that runs off the paper (rounded stickers on a dark part)"),
-        ParamSpec("date_max_future_days", "float", None, "A date more than this many days after today is NG (a misread "
-                  "or a wrong sticker); empty = no check", "days", minimum=0.0, nullable=True),
-        ParamSpec("date_max_age_days", "float", None, "A date older than this many days is NG; empty = no check",
-                  "days", minimum=0.0, nullable=True),
+        ParamSpec("paper_only", "bool", False, "Labels mode, sticker mode for die-cut stickers with rounded corners on a "
+                  "dark part: paint what lies outside the paper before reading; NG 26 when print runs off the paper "
+                  "or the sticker's rounded corners do not show at both ends (shadow, fold or something over it)"),
+        ParamSpec("all_labels_read", "bool", False, "Labels mode: every label at least half as large as the largest "
+                  "one must give a reading in the expected form, else NG 21 (an unreadable newer sticker cannot hide "
+                  "behind an older one); smaller bright parts such as clips are not labels here"),
+        ParamSpec("date_max_future_days", "float", None, "A date more than this many whole calendar days after today "
+                  "is NG 25 (a misread or a wrong sticker; 1 allows tomorrow's date); empty = no check. Needs pattern "
+                  "date or date_time", "days", minimum=0.0, nullable=True),
+        ParamSpec("date_max_age_days", "float", None, "A date more than this many whole calendar days before today is "
+                  "NG 25; empty = no check. Needs pattern date or date_time", "days", minimum=0.0, nullable=True),
         ParamSpec("confirm", "int", 1, "Reads that must agree before text is accepted: 2 = every region is also read "
                   "at a second print scale and the date (or regex match) must come out the same, else NG 24",
                   minimum=1, maximum=len(CONFIRM_SCALES)),
@@ -759,6 +837,9 @@ class TextRead(BaseTool):
         ValueSpec("latest", "", "Newest date and time over all labels", numeric=False),
         ValueSpec("latest_complete", "", "yes when every label gave a date (the newest cannot be hidden)",
                   numeric=False),
+        ValueSpec("print_edge_px", "px", "Sticker mode: closest approach of the print to the sticker's edge (NG 26 at "
+                  "4 px or less)"),
+        ValueSpec("labels_checked", "", "all_labels_read: labels that had to give a reading"),
         ValueSpec("rereads", "", "confirm >= 2: views read again on their own because the shared read gave nothing "
                   "for them while the other print scales agreed"),
         ValueSpec("date_age_days", "days", "Days from the chosen date to today (negative: in the future); set when a "
@@ -772,9 +853,9 @@ class TextRead(BaseTool):
         R_NO_MATCH: ("Text not in the expected form", "Wrong or damaged label: check the label and the print."),
         R_OCR: ("OCR not available or failed", "Check the Tesseract installation on the station PC."),
         R_NO_LABEL: ("No label found", "Label missing or outside the ROI: check the part and the ROI."),
-        R_CUT_PRINT: ("Print runs off the label", "A character touches the edge of the sticker and may be cut off "
-                                                  "(12/28 reads as 2/28): check the sticker by eye; re-apply a "
-                                                  "properly printed sticker."),
+        R_CUT_PRINT: ("Print may be cut off", "Print runs off the sticker, or the sticker's edge does not show at both "
+                                              "ends (shadow, fold or something over it): a character may be cut off "
+                                              "(12/28 reads as 2/28). Check the sticker by eye and what covers it."),
         R_DATE_RANGE: ("Date out of range", "The date is in the future or older than allowed: check the sticker and the "
                                             "sticker printer's clock; set the part aside for quality."),
         R_UNCONFIRMED: ("Reading not confirmed", ("Two reads of the same print disagree: check the print, focus "
@@ -790,6 +871,9 @@ class TextRead(BaseTool):
                 regex = re.compile(params["expected_regex"])
             except re.error as exc:
                 raise ParamError(f"expected_regex is not a valid regular expression: {exc}") from exc
+        if (params["date_max_future_days"] is not None or params["date_max_age_days"] is not None) \
+                and params["pattern"] not in ("date", "date_time"):
+            raise ParamError("date_max_future_days / date_max_age_days need pattern date or date_time")
         region = self.region(ctx, img, out)
         gray = img.gray_u8(region.box)
         x0, y0 = region.box[0], region.box[1]
@@ -818,10 +902,12 @@ class TextRead(BaseTool):
         views, keys = [], []
         cut: set[int] = set()
         prints: dict[int, np.ndarray] = {}
+        raws: dict[int, np.ndarray] = {}
         for index, reg in enumerate(regions):
             patch = upright(gray, reg, 0, margin)
             if paper:
-                if print_runs_off(patch):
+                raws[index] = patch
+                if print_runs_off(patch) or not die_cut_ends(patch):
                     cut.add(index)
                 patch = paper_only(patch)
             prints[index] = patch
@@ -830,6 +916,12 @@ class TextRead(BaseTool):
                 for turn in turns:
                     views.append(turn_view(clean, turn))
                     keys.append((index, turn, variant))
+        same_size: set[int] = set()
+        if len(scales) > 1:      # lane REVIEW2 R5: two "print sizes" that are the same picture confirm nothing
+            for index, p in prints.items():
+                sizes = [round(print_factor(p, params["char_height_px"] * s), 2) for s in CONFIRM_SCALES]
+                if len(set(sizes)) < len(sizes):
+                    same_size.add(index)
         picture, spans = stack_views(views)
         allow = params["allow"] if params["allow"] is not None else CHARSETS[params["charset"]]
         try:
@@ -881,7 +973,22 @@ class TextRead(BaseTool):
             if params["presence"] == "if_present":
                 return
             raise ToolFailure(ToolStatus.NG, R_NO_TEXT, f"nothing legible in {len(regions)} region(s)")
-        newest, complete = latest_summary(chosen, len(regions))
+        must = list(range(len(regions)))
+        if params["search"] == "labels" and params["all_labels_read"]:
+            # lane REVIEW2 R4: every label of a sticker's size must give a reading; one that gives none (smeared,
+            # half covered) could be the newest, and the part must not pass on an older label's date
+            biggest = max(r.length * r.width for r in regions)
+            must = [i for i, r in enumerate(regions) if r.length * r.width >= 0.5 * biggest]
+            out.set("labels_checked", len(must))
+            read_ok = {r.region for r in chosen if r.matched}
+            missing = [i for i in must if i not in read_ok]
+            if missing:
+                raise ToolFailure(ToolStatus.NG, R_NO_MATCH, f"{len(missing)} of {len(must)} label(s) gave no reading in "
+                                  "the expected form: an unreadable label may be the newest")
+            if any(i in cut for i in must):
+                raise ToolFailure(ToolStatus.NG, R_CUT_PRINT, "a label's print may be cut off: its edge does not show "
+                                  "all round")
+        newest, complete = latest_summary([r for r in chosen if r.region in must], len(must))
         if newest is not None:
             out.set("latest", " ".join(v for v in (newest.parsed["date"], newest.parsed["time"]) if v))
             out.set("latest_complete", "yes" if complete else "no")
@@ -893,11 +1000,20 @@ class TextRead(BaseTool):
         out.set("angle_deg", ((regions[pick.region].angle + pick.turn + 180.0) % 360.0) - 180.0)
         if params["pattern"] != "any" and not any(r.matched for r in chosen):
             raise ToolFailure(ToolStatus.NG, R_NO_MATCH, f"read {' | '.join(r.text for r in chosen)!r}")
+        if pick.region in raws:
+            edge = print_edge_px(raws[pick.region])
+            if edge is not None:
+                out.set("print_edge_px", edge)
         if pick.region in cut:
-            raise ToolFailure(ToolStatus.NG, R_CUT_PRINT, f"read {pick.text!r}, but print runs off the label: a "
-                              "character may be cut off")
+            raise ToolFailure(ToolStatus.NG, R_CUT_PRINT, f"read {pick.text!r}, but print runs off the sticker or its "
+                              "edge does not show at both ends: a character may be cut off")
+        if pick.region in same_size:
+            raise ToolFailure(ToolStatus.NG, R_UNCONFIRMED, f"read {pick.text!r}, but the print could not be read at two "
+                              "different sizes (print too large or too small, or no character-sized print)")
         when = pick.parsed.get("when")
         future, oldest = params["date_max_future_days"], params["date_max_age_days"]
+        if when is None and (future is not None or oldest is not None):
+            raise ToolFailure(ToolStatus.NG, R_DATE_RANGE, f"no valid date in {pick.text!r} to check the date range")
         if when is not None and (future is not None or oldest is not None):
             # 2026-11-22 ("no false positives"): a well-printed but impossible date no longer passes on its form alone
             age = (_today() - when.date()).days

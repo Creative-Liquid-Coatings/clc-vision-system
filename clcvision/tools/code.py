@@ -446,6 +446,10 @@ def _chosen_boxes(ctx: ToolContext, tool_ids: Any) -> list[tuple[float, float, f
         if res is None:                                   # lane REVIEW F8: never skip an exclusion without a word
             raise ParamError(f"exclude_tools: '{tool_id}' has no result before this tool: list it earlier in the "
                              f"program, on the same camera role, or check the name")
+        if res.status in (ToolStatus.DISABLED, ToolStatus.ERROR, ToolStatus.NOT_EXECUTED):
+            # lane REVIEW2 R3: a finder that is switched off or did not run chose no spot; skipping nothing would let
+            # this search land on the very spot it must avoid
+            raise ParamError(f"exclude_tools: '{tool_id}' is {res.status.name}: its spot cannot be skipped")
         values = res.values or {}
         try:
             x, y, w, h = (float(values[k]) for k in ("x_px", "y_px", "w_px", "h_px"))

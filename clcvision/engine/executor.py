@@ -157,6 +157,8 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
     order, errors = plan(program)
     first_aimed = next((pos for pos, i in enumerate(order) if program.tools[i].camera_role in aims), len(order))
     duplicates = {tool_id for tool_id, n in Counter(t.id for t in program.tools).items() if n > 1}
+    if duplicates or errors:
+        reuse = None     # lane REVIEW2 R6: with a duplicate id or a plan error, phase 1 saw other upstream results
     by_index: dict[int, ToolResult] = {}
     by_id: dict[str, ToolResult] = {}
     timed_out = False
