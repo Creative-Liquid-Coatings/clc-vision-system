@@ -1,4 +1,4 @@
-// Run screen: big judgement tile, evidence with overlays, per-check bars, first-fail action, counters, mode/trigger.
+// Run screen: the trigger and the last verdict on top (sticky), big judgement tile, evidence with overlays, per-check bars, first-fail action, counters.
 import { el, api, fmtNum, fmtTime, badge, statusClass, fmtSig } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, cardHead, checkView, button, act, onLive, fmtAge, lockButton } from "/static/js/ui.js";
 import { evidenceViewer, highlight } from "/static/js/overlay.js";
@@ -9,6 +9,9 @@ let status = null;
 let selRole = null;
 let evKey = "";
 let evNode = null;
+let running = false;      // this page's trigger is waiting for its result
+let busySince = null;     // when the running inspection started (performance.now)
+let tick = null;          // timer for the elapsed seconds
 
 const TILE = {
   OK: ["ok", "OK"], NG: ["ng", "NG"], NOT_EVALUATED: ["ne", "NOT EVALUATED"], TIMEOUT: ["ng", "NG - TIMEOUT"],
@@ -171,27 +174,67 @@ function countersCard(st, cyc) {
       "Since " + fmtTime(c.since) + "  -  max " + ms(cycle.max) + " over " + (cycle.n || 0) + " parts" + (test ? "  -  Test mode: TEST results never count as production" : "  -  test results " + ((st.test_counters || {}).total ?? "-") + ", challenge parts " + ((c.challenge_pass || 0) + (c.challenge_fail || 0)))));
 }
 
-function controlsCard(st) {
+// Casey, 2026-11-22: "I have to scroll all the way down to take a photo? Put it up top." The trigger, the last
+// verdict and the station mode stay at the top of the page (sticky), above the evidence and the checks.
+function modeSeg(st) {
   const tech = can("technician");
   const NAMES = { test: "Test", production: "Production" };
-  const TIPS = { test: "Set up and try parts on the real camera (USB cameras too). PLC and software triggers work; every result is flagged TEST and never releases a part.",
-    production: "Production: only the PLC triggers; only an approved program on a verified industrial camera passes parts." };
-  const seg = el("div", { class: "seg", role: "group", "aria-label": "Station mode" }, ["test", "production"].map((m) => {
+  const TIPS = {
+    test: "Set up and try parts on the real camera (USB cameras too). PLC and software triggers work; every result is flagged TEST and never releases a part.",
+    production: "Production: only the PLC triggers; only an approved program on a verified industrial camera passes parts.",
+  };
+  return el("div", { class: "seg", role: "group", "aria-label": "Station mode" }, ["test", "production"].map((m) => {
     const b = el("button", { type: "button", "aria-pressed": String(st.mode === m), title: TIPS[m] }, NAMES[m]);
     if (!tech) return lockButton(b, "technician", needRole("technician"));
     b.disabled = st.mode === m;
     b.addEventListener("click", () => setMode(m, b));
     return b;
   }));
-  const offline = st.mode === "test";
+}
+
+const elapsedText = () => (busySince ? ((performance.now() - busySince) / 1000).toFixed(1) : "0.0") + " s";
+
+// The last verdict in one line: what, why, how long (the whole story is below).
+function lastLine(r) {
+  if (!r) return el("span", { class: "rb-last muted" }, "No inspection yet");
+  const f = r.first_fail_detail;
+  const why = r.total_name === "OK" ? "All checks passed"
+    : f ? f.name + ": " + (f.message || String(f.status_name || "").replaceAll("_", " ")) : (r.headline || "");
+  return el("span", { class: "rb-last" }, badge(r.total_name), el("span", { class: "rb-why", title: why }, why),
+    el("span", { class: "rb-meta" }, (r.cycle_ms !== null && r.cycle_ms !== undefined ? ms(r.cycle_ms) + "  " : "") + "#" + r.id));
+}
+
+function runBar(st, r, busy) {
+  const tech = can("technician");
   const noProg = !st.active_program;
-  const trig = button("Trigger  (F5)", (e, b) => doTrigger(b), { kind: "primary big", disabled: !(tech && offline) || noProg,
-    why: !tech ? needRole("technician") : noProg ? "No program loaded yet: set up a part first."
-      : "The software trigger works in Test mode; in Production mode the PLC triggers." });
+  const trig = button(busy ? "Inspecting..." : "Trigger  (F5)", (e, b) => doTrigger(b), {
+    kind: "primary big trigger",
+    disabled: busy || !(tech && st.mode === "test") || noProg,
+    why: busy ? "An inspection is running."
+      : !tech ? needRole("technician")
+      : noProg ? "No program loaded yet: set up a part first."
+      : "The software trigger works in Test mode; in Production mode the PLC triggers.",
+  });
   trig.id = "btn-trigger";
-  const hint = st.mode === "production" ? "Production: the PLC triggers. Switch to Test mode to try changes with the software trigger."
-    : "Test mode on the real camera: PLC and software triggers work; results are flagged TEST and never release a part.";
-  return card("Station", el("div", { class: "controls" }, seg, trig), el("div", { class: "controls hint", style: { marginTop: "8px" } }, hint));
+  const p = st.active_program;
+  const line = busy
+    ? el("span", { class: "rb-run" }, el("span", { class: "spinner", "aria-hidden": "true" }), "Inspecting the part... ",
+      el("b", { id: "rb-elapsed" }, elapsedText()))
+    : lastLine(r);
+  const prog = p ? "P" + p.number + " r" + p.revision + "  " + (p.name || "") : "No program loaded";
+  return el("div", { class: "run-bar" }, trig,
+    el("div", { class: "rb-status" }, line, el("span", { class: "rb-prog", title: prog }, prog)),
+    modeSeg(st));
+}
+
+function syncTick(busy) {
+  if (busy && !tick) {
+    tick = setInterval(() => {
+      const n = document.getElementById("rb-elapsed");
+      if (n) n.textContent = elapsedText();
+    }, 100);
+  }
+  if (!busy && tick) { clearInterval(tick); tick = null; }
 }
 
 function historyCard(recent) {
@@ -210,18 +253,33 @@ async function setMode(m, b) {
 }
 
 async function doTrigger(b) {
-  const r = await act(b, () => api("POST", "/api/station/trigger", { test: false }));
-  if (r) { data.result = r; render(); }
+  if (running) return;
+  running = true;
+  busySince = performance.now();
+  render();                                     // "Inspecting..." at once, the last result dimmed
+  try {
+    const r = await act(b, () => api("POST", "/api/station/trigger", { test: false }));
+    if (r) data.result = r;
+  } finally {
+    running = false;
+    render();
+    load();                                     // counters and history
+  }
 }
 
 function render() {
   if (!data) return;
   const st = status || data.status;
   const r = data.result;
-  mount(root, ...banners(st, data.challenge), nextStep(st),
+  const busy = running || !!st.busy;            // this page's trigger, the PLC or another screen
+  if (busy && !busySince) busySince = performance.now();
+  if (!busy) busySince = null;
+  root.classList.toggle("is-busy", busy);
+  mount(root, runBar(st, r, busy), ...banners(st, data.challenge), nextStep(st),
     el("div", { class: "run-grid" },
       el("div", { class: "stack" }, evidencePanel(r, st), historyCard(data.recent)),
-      el("div", { class: "stack" }, tile(st, r), firstFail(r), toolsCard(r), countersCard(st, data.cycle), controlsCard(st))));
+      el("div", { class: "stack" }, tile(st, r), firstFail(r), toolsCard(r), countersCard(st, data.cycle))));
+  syncTick(busy);
 }
 
 async function load() {
@@ -236,6 +294,7 @@ async function load() {
 
 document.addEventListener("keydown", (e) => {
   if (e.key !== "F5") return;
+  if (running || (status && status.busy)) { e.preventDefault(); return; }   // never reload in the middle of an inspection
   const b = document.getElementById("btn-trigger");
   if (b && !b.disabled) { e.preventDefault(); b.click(); }
 });

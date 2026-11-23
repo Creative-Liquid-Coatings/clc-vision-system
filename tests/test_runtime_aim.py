@@ -397,7 +397,8 @@ def test_station_tours_every_label_reads_all_codes_and_goes_home_once(make_stati
     zoomed = [i for i, a in enumerate(applied) if a.get("Zoom") == 12000]
     assert len({(applied[i]["Pan"], applied[i]["Tilt"]) for i in zoomed}) == 2     # two labels visited
     assert applied[zoomed[0]]["Focus"] == 3550 + 300 and applied[zoomed[0] + 2] == {"Focus": 3550}  # from above
-    homes = [i for i, a in enumerate(applied) if a.get("Zoom") == 0 and "Width" not in a]
+    # (the overview settings land the focus above first, before the tour: not a return home)
+    homes = [i for i, a in enumerate(applied) if a.get("Zoom") == 0 and "Width" not in a and i > zoomed[0]]
     assert len(homes) == 1 and homes[0] > zoomed[-1]                        # home once, after the last label
     assert applied[homes[0]]["Focus"] == HOME["Focus"] + 300                # lands above; wait_home comes down
     again = rig.station.trigger(user="alice")
@@ -647,3 +648,41 @@ def test_a_label_missing_from_the_part_is_ng_and_nothing_is_read(make_station):
     assert res.total == TotalStatus.NG and res.first_fail == "find"
     assert tools["code"].status == ToolStatus.NOT_EXECUTED and "text" not in tools["code"].values
     assert not any(a.get("Zoom") == 12000 for a in rig.fleet.applied)
+
+
+
+# ------------------------------------------------------- Jarvis 2026-11-22: overview focus from above, self-healing
+def test_the_overview_focus_is_written_last_and_approached_from_above(make_station):
+    # The ValueHD's focus move was cut short by the pan/tilt/zoom writes that follow it in one batch (asked 14900, it
+    # stopped at 14230): the overview was blurred and every trigger NOT EVALUATED. The focus is now written on its
+    # own after the other settings; with aimed shots (overshoot 300) it lands above first and comes down onto it.
+    rig = make_station(world(second_label=True), tour_program())
+    res = rig.station.trigger(user="alice")
+    assert res.total == TotalStatus.OK, [(t.tool_id, t.status.name, t.message) for t in res.tools]
+    first = rig.fleet.applied.index(dict(HOME))
+    assert rig.fleet.applied[first + 1] == {"FocusAuto": "Off", "Focus": HOME["Focus"] + 300}
+    assert rig.fleet.applied[first + 2] == {"FocusAuto": "Off", "Focus": HOME["Focus"]}
+
+
+def test_without_aimed_shots_the_overview_focus_is_written_again_on_its_own(make_station):
+    rig = make_station(world(), ptz_program())
+    rig.station.trigger(user="alice")
+    first = rig.fleet.applied.index(dict(HOME))
+    assert rig.fleet.applied[first + 1] == {"FocusAuto": "Off", "Focus": HOME["Focus"]}
+
+
+def test_camera_settings_are_written_again_after_a_not_evaluated_inspection(make_station, monkeypatch):
+    rig = make_station(world(), ptz_program())
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    writes = sum(1 for a in rig.fleet.applied if a == dict(HOME))
+    real = rig.station._evidence.save_image
+
+    def disk_full(*args, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(rig.station._evidence, "save_image", disk_full)
+    assert rig.station.trigger(user="alice").total == TotalStatus.NOT_EVALUATED
+    assert not rig.station._profile_keys
+    monkeypatch.setattr(rig.station._evidence, "save_image", real)
+    assert rig.station.trigger(user="alice").total == TotalStatus.OK
+    assert sum(1 for a in rig.fleet.applied if a == dict(HOME)) == writes + 1

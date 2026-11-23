@@ -71,6 +71,16 @@ def create_app(ctx: AppContext, *, version: str = "") -> FastAPI:
     app.state.ctx = ctx
     app.state.sse_stop = threading.Event()
     app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
+
+    @app.middleware("http")
+    async def _revalidate_static(request, call_next):  # type: ignore[no-untyped-def]
+        # Scripts and styles change with the station software: the browser asks again every time (a 304 when
+        # unchanged) instead of running an old script after an update (2026-11-22).
+        response = await call_next(request)
+        if request.url.path.startswith("/static/"):
+            response.headers.setdefault("Cache-Control", "no-cache")
+        return response
+
     app.state.route_errors = _include_routers(app)
     _install_error_handlers(app)
     app.include_router(_shell_router())

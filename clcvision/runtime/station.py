@@ -121,6 +121,29 @@ def _settings_key(cam: Any) -> str:
     return repr((cam.imaging_class, sorted(cam.features.items()), sorted(cam.strobe.items())))
 
 
+def _focus_overshoot(program: Program, cam: Any) -> int:
+    """How far above its manual overview focus a camera role is sent before coming down onto it: the largest focus
+    overshoot of the program's aimed shots taken with that camera (0 = the focus is written directly)."""
+    focus = cam.features.get("Focus")
+    if isinstance(focus, bool) or not isinstance(focus, (int, float)):
+        return 0
+    if str(cam.features.get("FocusAuto", "Off")).strip().lower() not in ("off", "false", "0", "manual"):
+        return 0
+    return max((int(c.aim.focus_overshoot or 0) for c in program.cameras
+                if c.aim is not None and c.aim.camera_role == cam.role), default=0)
+
+
+FOCUS_LAND_S = 4.0       # at most this long for a PTZ camera's focus to reach a value written on its own
+
+
+def _focus_close(got: Any, value: Any) -> bool:
+    """True when a focus read back is the value asked for (the camera reports 14899 for 14900)."""
+    try:
+        return abs(float(got) - float(value)) <= max(3.0, 0.001 * abs(float(value)))
+    except (TypeError, ValueError):
+        return False
+
+
 def _ms(t0: float) -> float:
     return round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -653,6 +676,10 @@ class StationServiceImpl:
             result = self._not_evaluated(run, program, [reason(
                 4002, NR_FAULT, f"Internal error: {type(exc).__name__}: {exc}",
                 "Part goes NG. If it repeats, call engineering (details in the station log)")])
+        if result.total == TotalStatus.NOT_EVALUATED:
+            # The camera settings are written again on the next trigger: a camera that was moved, refocused or power
+            # cycled since heals itself instead of staying NOT EVALUATED until the program changes (2026-11-22).
+            self.__dict__.setdefault("_profile_keys", {}).clear()
         counts = purpose == CHALLENGE and mode == "production" and run.live_ok and not run.is_test
         return self._finish(run, program, result, purpose, user, counts)
 
@@ -872,6 +899,11 @@ class StationServiceImpl:
                                        "turning to the program's view", "Check that nothing blocks the camera, then "
                                        "trigger again", cam.role))
                 continue
+            landed = self._land_focus(cam, program, b.serial)
+            if landed is not None and isinstance(applied.read_back, dict):
+                applied.read_back["Focus"] = landed
+                if _focus_close(landed, cam.features["Focus"]) and isinstance(applied.mismatches, dict):
+                    applied.mismatches.pop("Focus", None)
             if applied.ok or mode != "production":
                 keys[cam.role] = key
             if not applied.ok:
@@ -924,13 +956,69 @@ class StationServiceImpl:
         result.first_fail = STATION_TOOL_ID
         return result
 
+    def _land_focus(self, cam: Any, program: Program, serial: str) -> Any:
+        """Write a PTZ camera's manual overview focus last and on its own, and wait until the camera reports it.
+
+        Written in one batch with the other settings, the ValueHD's focus move was cut short by the pan, tilt and zoom
+        writes that follow it (asked 14900, the camera stopped at 14230): the overview was blurred and every trigger
+        was NOT EVALUATED (2026-11-22). With aimed shots on the same camera the focus first lands above its value and
+        comes down onto it, as the aimed shots do. Returns the focus the camera reports last (None: nothing to do)."""
+        focus = cam.features.get("Focus")
+        if (isinstance(focus, bool) or not isinstance(focus, (int, float))
+                or not any(k in cam.features for k in ("Pan", "Tilt", "Zoom"))
+                or str(cam.features.get("FocusAuto", "Off")).strip().lower() not in ("off", "false", "0", "manual")):
+            return None
+        overshoot = _focus_overshoot(program, cam)
+        got: Any = None
+        for value in ([int(focus) + overshoot] if overshoot else []) + [int(focus)]:
+            applied = self._fleet.apply_profile(self._station_id, cam.role, CameraProfile(
+                role=cam.role, imaging_class=cam.imaging_class, features={"FocusAuto": "Off", "Focus": value},
+                strobe=dict(cam.strobe)))
+            got = self._wait_focus(serial, value, (applied.read_back or {}).get("Focus"))
+        # the lens reports its focus before the picture is sharp (live: focus 14899 reported, image still blurred)
+        time.sleep(0.3)
+        self._aim.settle(cam.role)
+        return got
+
+    def _wait_focus(self, serial: str, value: int, got: Any) -> Any:
+        """Poll the camera's focus (read only) until it reports value, at most FOCUS_LAND_S."""
+        read = getattr(self._fleet, "controls", None)
+        if not callable(read):
+            return got
+        deadline = time.monotonic() + FOCUS_LAND_S
+        while not _focus_close(got, value) and time.monotonic() < deadline:
+            time.sleep(0.12)
+            try:
+                got = (((read(serial) or {}).get("controls") or {}).get("Focus") or {}).get("value")
+            except Exception:  # noqa: BLE001 - the grab and its image quality check still judge the result
+                break
+        return got
+
+    def _encode_evidence(self, run: _Run, images: dict[str, np.ndarray]) -> dict[str, Any]:
+        """The lossless PNG of every role, written side by side (OpenCV releases the GIL while encoding): one after
+        the other, three 1080p images took 0.34-0.42 s of a good part's cycle (2026-11-22). Role -> path, or the
+        exception that role raised."""
+        def save(role: str) -> Any:
+            try:
+                return self._evidence.save_image(run.iid, role, images[role], run.day)
+            except Exception as exc:  # noqa: BLE001 - reported per role by _save_evidence
+                return exc
+        roles = list(images)
+        if len(roles) < 2:
+            return {role: save(role) for role in roles}
+        with ThreadPoolExecutor(max_workers=min(4, len(roles)), thread_name_prefix="evidence") as pool:
+            return dict(zip(roles, pool.map(save, roles)))
+
     def _save_evidence(self, run: _Run, program: Program | None, result: InspectionResult,
                        images: dict[str, np.ndarray]) -> InspectionResult:
         """Lossless PNG per role (+ overlay thumbnail). A failed PNG turns any verdict into NOT_EVALUATED."""
         t0 = time.perf_counter()
+        pngs = self._encode_evidence(run, images)
         for role, image in images.items():
             try:
-                png = self._evidence.save_image(run.iid, role, image, run.day)
+                png = pngs[role]
+                if isinstance(png, BaseException):
+                    raise png
             except Exception as exc:  # noqa: BLE001
                 log.exception("evidence write failed for %s/%s", run.iid, role)
                 if result.total != TotalStatus.NOT_EVALUATED:
