@@ -262,3 +262,36 @@ def test_the_api_answers_on_a_station_without_these_features(tmp_path):
     assert client.get("/api/station/test-set").json()["available"] is False
     r = client.post("/api/station/auto-trigger", json={"enabled": True}, headers={"Cookie": "clcv_user=Jarvis%7Ctechnician"})
     assert r.status_code >= 400
+
+
+# ---------------------------------------------------------------------------------------------- tool limits (setup lane)
+def _small_sticker(text_x: int) -> np.ndarray:
+    """A die-cut sticker at the fixed camera's scale: 200 x 51 px, rounded corners, on the dark part."""
+    p = np.full((61, 210), 40, np.uint8)
+    r = 9
+    cv2.rectangle(p, (5 + r, 5), (204 - r, 55), 228, -1)
+    cv2.rectangle(p, (5, 5 + r), (204, 55 - r), 228, -1)
+    for cx, cy in ((5 + r, 5 + r), (204 - r, 5 + r), (5 + r, 55 - r), (204 - r, 55 - r)):
+        cv2.circle(p, (cx, cy), r, 228, -1)
+    cv2.putText(p, "7/28/2026", (text_x, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, 25, 2, cv2.LINE_AA)
+    cv2.putText(p, "6:27:24PM", (text_x, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.62, 25, 2, cv2.LINE_AA)
+    return p
+
+
+def test_a_small_sticker_with_print_close_to_its_edge_is_not_taken_for_cut_print():
+    from clcvision.tools import text as T
+    good = _small_sticker(9)                       # print about 4 px inside the paper, as on the fixed camera
+    assert not T.print_runs_off(good)
+    cut = _small_sticker(9)
+    cut[18:48, 4:8] = 22                           # a stroke over the sticker's edge
+    assert T.print_runs_off(cut)
+
+
+def test_the_code_finder_takes_a_label_up_to_five_to_one():
+    from clcvision.tools import code as C
+    assert C.MAX_ASPECT == 5.0
+    gray = np.full((300, 600), 40, np.uint8)
+    cv2.rectangle(gray, (100, 130), (330, 180), 230, -1)        # 230 x 50: 4.6 to 1, like a long date sticker
+    cv2.putText(gray, "7/28/2026 6:27PM", (108, 162), cv2.FONT_HERSHEY_SIMPLEX, 0.6, 20, 2)
+    kinds = [k for k, box, _ in C.code_blobs(gray) if k == "label"]
+    assert kinds, "the long sticker is not a label candidate"

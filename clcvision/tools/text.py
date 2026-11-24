@@ -360,21 +360,31 @@ def paper_only(patch: np.ndarray, inside: np.ndarray | None = None) -> np.ndarra
     return out
 
 
+def _edge_px(patch: np.ndarray) -> int:
+    """Width (px) of the paper's anti-aliased rim and of the band beyond it where print counts as running off: 2 px on
+    the live close-ups (sticker about 305 px long), 1 px when the sticker is about 150 px long or less, 3 px on big
+    ones. A fixed 2 + 2 px band flagged good stickers at the fixed camera's scale, where the print sits 3.8-4.8 px from
+    the edge (night-2 setup lane, 2026-11-23)."""
+    return max(1, min(3, int(round(0.0065 * max(patch.shape[:2])))))
+
+
 def print_runs_off(patch: np.ndarray, inside: np.ndarray | None = None) -> bool:
     """True when print reaches the edge of the label: a character cut by the die-cut edge reads as another, valid
     text (lane REVIEW F11, 2026-11-22: a sticker printed 12/28/2026 with the '1' over the edge was read and confirmed
     as 2/28/2026). The edge is the paper's outline, and the patch's own border where the paper reaches it (the label
-    region lies on or inside its paper). The outermost 2 px are the anti-aliased rim, not print; a dark stroke at least
-    a fifth of the label's height within 4 px of the edge is. False when the patch is not a paper label."""
+    region lies on or inside its paper). The outermost _edge_px() px are the anti-aliased rim, not print; a dark stroke at
+    least a fifth of the label's height within as many px beyond the rim is. False when the patch is not a paper
+    label."""
     if inside is None:
         hull = _paper_hull(patch)
         if hull is None or hull[1] < 0.6:
             return False
         inside = hull[0] if hull[1] <= 0.995 else np.ones(patch.shape[:2], np.uint8)
     k = np.ones((3, 3), np.uint8)
-    core = cv2.erode(inside, k, iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    edge = _edge_px(patch)
+    core = cv2.erode(inside, k, iterations=edge, borderType=cv2.BORDER_CONSTANT, borderValue=0)
     rim = inside & (1 - core)
-    near = cv2.dilate(rim, k, iterations=2) & inside
+    near = cv2.dilate(rim, k, iterations=edge) & inside
     otsu, _ = cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     ink = ((patch < otsu) & (inside > 0) & (rim == 0)).astype(np.uint8)
     n, lab, stats, _ = cv2.connectedComponentsWithStats(ink)
@@ -423,9 +433,10 @@ def print_edge_px(patch: np.ndarray) -> float | None:
     if hull is None:
         return None
     inside = hull[0]
-    core = cv2.erode(inside, np.ones((3, 3), np.uint8), iterations=2, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    core = cv2.erode(inside, np.ones((3, 3), np.uint8), iterations=_edge_px(patch), borderType=cv2.BORDER_CONSTANT,
+                     borderValue=0)
     otsu, _ = cv2.threshold(patch, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    ink = ((patch < otsu) & (core > 0)).astype(np.uint8)       # the 2 px rim is the paper's edge, not print
+    ink = ((patch < otsu) & (core > 0)).astype(np.uint8)       # the rim is the paper's edge, not print
     n, lab, stats, _ = cv2.connectedComponentsWithStats(ink)
     tall = 0.2 * min(patch.shape[:2])
     dist = cv2.distanceTransform(cv2.copyMakeBorder(inside, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0), cv2.DIST_L2,

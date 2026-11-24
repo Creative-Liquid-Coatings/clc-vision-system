@@ -102,12 +102,12 @@ def _compact_blobs(mask: np.ndarray, min_area: float, max_area: float,
     blobs = []
     for i in range(1, n):
         x, y, w, h, area = (int(v) for v in stats[i])
-        if not (min_area <= area <= max_area) or not 0.25 <= w / h <= 4.0:
+        if not (min_area <= area <= max_area) or not 1.0 / MAX_ASPECT <= w / h <= MAX_ASPECT:
             continue
         sub = (labels[y:y + h, x:x + w] == i).astype(np.uint8)
         contours, _ = cv2.findContours(sub, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         (_, _), (rw, rh), _ = cv2.minAreaRect(max(contours, key=cv2.contourArea))
-        if rw * rh <= 0 or area / (rw * rh) < min_fill or not 0.25 <= rw / rh <= 4.0:
+        if rw * rh <= 0 or area / (rw * rh) < min_fill or not 1.0 / MAX_ASPECT <= rw / rh <= MAX_ASPECT:
             continue
         blobs.append((area, x, y, w, h))
     blobs.sort(reverse=True)
@@ -149,6 +149,11 @@ def _rect_area(gray: np.ndarray, box: Box, threshold: float) -> float:
     points = cv2.findNonZero((labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))).astype(np.uint8))
     (_, _), (rw, rh), _ = cv2.minAreaRect(points)
     return min(upright, float(rw * rh)) if rw * rh > 0 else upright
+
+
+# Longest side over shortest of a candidate. 5 (was 4): the CLC date sticker measures about 4.0:1 and was missed
+# whenever blur or the fixed camera's scale made it a little longer (night-2 setup lane, 2026-11-23).
+MAX_ASPECT = 5.0
 
 
 def code_blobs(gray: np.ndarray, max_candidates: int = MAX_CANDIDATES) -> list[tuple[str, Box, Box]]:
