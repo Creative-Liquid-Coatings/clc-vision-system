@@ -2,7 +2,7 @@
 liner recipe (clcvision.setup) and the quick-setup API (web/routes/quick_setup.py).
 
 The scenes are built here: a dark (Midnight) or light (Glacier White) part on a wood-grain background, with the real
-Data Matrix label and CLC date sticker cut out of zoom-14000 close-ups (tests/data/night2_setup, 0.6 scale) pasted at
+Data Matrix label and CLC date sticker cut out of zoom-14000 close-ups (tests/fixtures/night2_setup, 0.6 scale) pasted at
 a chosen Data Matrix module size, and two spring clips. OCR checks skip without Tesseract. The lane folder's 4K
 synthetic pictures (see its make_synthetic.py) are used when present.
 """
@@ -24,7 +24,7 @@ from clcvision.tools import text as T
 from clcvision.web.app import create_app
 from clcvision.web.fakes import build_fake_context
 
-DATA = Path(__file__).parent / "data" / "night2_setup"
+DATA = Path(__file__).parent / "fixtures" / "night2_setup"
 LANE = Path(r"C:\Users\W4-E9\.openclaw\workspace\research\machine-vision\night2-2026-11-23\lane-setup\data\synthetic")
 OCR = T.find_tesseract() is not None
 needs_ocr = pytest.mark.skipif(not OCR, reason="Tesseract OCR not installed")
