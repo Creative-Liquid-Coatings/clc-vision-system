@@ -295,3 +295,41 @@ def test_the_code_finder_takes_a_label_up_to_five_to_one():
     cv2.putText(gray, "7/28/2026 6:27PM", (108, 162), cv2.FONT_HERSHEY_SIMPLEX, 0.6, 20, 2)
     kinds = [k for k, box, _ in C.code_blobs(gray) if k == "label"]
     assert kinds, "the long sticker is not a label candidate"
+
+
+# ---------------------------------------------------------------------------------------------- QA lane findings
+def test_an_unplugged_camera_makes_the_station_not_ready_in_test_mode(make_station):
+    rig = make_station(world(), ptz_program())
+    assert rig.station.status()["ready"] is True
+    rig.fleet.cameras = lambda: [{"identity": {"serial": "PTZ0001"}, "present": False, "status": "weak-identity"}]
+    st = rig.station.status()
+    why = [r for r in st["not_ready_reasons"] if "not connected" in str(r)]
+    assert st["ready"] is False and why and "Use for this station" in str(why[0])
+    # (Test-mode triggers are not gated by design: on the real station the grab of an unplugged camera gives
+    # NOT EVALUATED; the lamp and the reason are what changed)
+    rig.fleet.cameras = lambda: [{"identity": {"serial": "PTZ0001"}, "present": True}]
+    assert rig.station.status()["ready"] is True
+    rig.fleet.cameras = lambda: []                                   # unknown in Test mode: not blocked
+    assert rig.station.status()["ready"] is True
+
+
+def test_exposure_on_a_black_part_is_judged_on_the_label_paper():
+    from clcvision.setup import readability as R
+    from tests.test_night2_setup import REGION, scene
+    img = scene(4.0)
+    black = img.copy()
+    dark = (img < 150).all(axis=2) if img.ndim == 3 else img < 150
+    black[dark] = 10                                                 # everything but paper: a black part
+    ex = R.check(black, REGION)["exposure"]
+    assert ex["verdict"] == "ok", ex
+    dim = (img * 0.25).astype(np.uint8)
+    assert R.check(dim, REGION)["exposure"]["verdict"] == "too_dark"
+
+
+def test_tool_frames_on_the_picture_carry_the_tool_name():
+    from clcvision.tools.common import short_label
+    assert short_label(SimpleNamespace(name="Paint colour (Midnight)", id="part_colour")) == "Paint colour (Midnight)"
+    assert short_label(SimpleNamespace(name="", id="dm_code")) == "dm_code"
+    long = short_label(SimpleNamespace(name="Data Matrix (RH arch liner, Midnight 1AW)", id="dm_code"))
+    assert len(long) == 28 and long.endswith("\u2026")
+

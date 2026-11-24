@@ -551,6 +551,11 @@ class FakeFleet:
 
 # ------------------------------------------------------------------ library
 class FakeLibrary:
+    def write_meta(self, collection: str, metas: dict[str, dict[str, Any]]) -> None:
+        """Extra metadata for pictures of a collection (the real library keeps it next to the files)."""
+        with self._lock:
+            self.__dict__.setdefault("_meta", {}).setdefault(collection, {}).update(dict(metas or {}))
+
     def __init__(self, t0: dt.datetime) -> None:
         self._lock = threading.RLock()
         self._cols = {"legacy-117": ("Legacy import: program 117 launch set", "legacy"), "challenge": ("Challenge parts (red rabbits)", "challenge"),
@@ -650,6 +655,10 @@ class FakeStation:
         self._since = _iso(t0 - dt.timedelta(hours=5, minutes=12))
         self._faults: list[dict[str, Any]] = []
         self._listeners: list[Callable[..., None]] = []
+
+    @property
+    def mode(self) -> str:
+        return self._mode
 
     # -- helpers
     def make(self, program: Program, seq: int, at: dt.datetime, *, defect: str | None, kind: str | None = None,

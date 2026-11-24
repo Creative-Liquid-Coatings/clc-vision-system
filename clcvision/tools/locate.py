@@ -17,7 +17,8 @@ from ..model.program import Limits, ROISpec
 from ..model.status import ToolStatus
 from .base import ToolContext
 from .common import (R_NOT_TAUGHT, BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure,
-                     ValueSpec, binarize, local_frame, region_from_polygon, register_tool, roi_polygon)
+                     ValueSpec, binarize, local_frame, region_from_polygon, register_tool, roi_polygon,
+                     short_label)
 from .matching import PatternModel
 from .resources import LruCache, digest, png_b64_decode
 
@@ -155,7 +156,7 @@ class PatternLocate(BaseTool):
         ref = np.asarray(model.levels[0].ref)
         corners = np.array([[-0.5, -0.5], [w - 0.5, -0.5], [w - 0.5, h - 0.5], [-0.5, h - 0.5]])
         outline = (corners - ref) @ r.T + np.array([x, y])
-        out.draw("polygon", outline, f"{self.spec.id} {m.score:.2f}")
+        out.draw("polygon", outline, f"{short_label(self.spec)} {m.score:.2f}")
         out.draw("point", [[x, y]])
         axis = 0.25 * min(w, h)
         out.draw("line", [[x, y], [x + axis * r[0, 0], y + axis * r[1, 0]]])

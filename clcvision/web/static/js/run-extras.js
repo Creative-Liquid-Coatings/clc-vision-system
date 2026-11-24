@@ -2,6 +2,7 @@
 // identification among a test set of programs (white / black arch liner). Mounted by page-run.js into #rb-extras;
 // page-run.js forwards every station status (it carries auto_trigger and test_set) to update().
 import { el, api, toast } from "/static/js/common.js";
+import { confirmBox } from "/static/js/ui.js";
 
 const RANK = { operator: 0, technician: 1, engineer: 2, quality: 3, admin: 4 };
 function role() {
@@ -101,7 +102,9 @@ export function mountRunExtras(slot, { onChange } = {}) {
     if (!tech) locked(teach, "Sign in as Technician to teach the empty holder.");
     else if (busy) locked(teach, "An inspection is running.");
     else teach.addEventListener("click", async () => {
-      if (!window.confirm("Take the part out of the holder, keep hands out of the picture, then press OK.")) return;
+      const go = await confirmBox("Teach the empty holder", "Take the part out of the holder and keep hands out of the " +
+        "picture, then press Teach.", "Teach", "Cancel");
+      if (!go) return;
       const r = await call("POST", "/api/station/auto-trigger/reference", undefined, "Empty holder taught.");
       if (r) { last.auto = r; render(); }
     });

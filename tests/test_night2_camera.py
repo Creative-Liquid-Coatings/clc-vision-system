@@ -374,7 +374,7 @@ def test_grab_returns_a_frame_taken_after_the_trigger_and_measures_the_wait(worl
             f = h.grab(2000)
             assert image_time(f.image) > t_call              # exposed (captured) after the trigger
             assert f.meta["fresh"] is True and f.meta["frames_waited"] == uvc.UVCStreamHandle.FRESH_FRAMES
-            assert 0 < f.meta["trigger_to_frame_ms"] < 1000
+            assert 0 <= f.meta["trigger_to_frame_ms"] < 1000   # 0.0 under load; freshness: the image time above
         t = h.timing()
         assert t["grabs"] == 3 and t["avg_ms"] > 0 and t["max_ms"] >= t["avg_ms"] and t["fps"] > 10
     finally:

@@ -39,6 +39,8 @@ DM_GOOD, DM_MARGINAL = 3.0, 2.0
 PRINT_GOOD, PRINT_MARGINAL = 15.0, 9.0
 EDGE_SHARP, EDGE_SOFT = 2.5, 4.0
 CLIP_LEVEL, DARK_LEVEL = 250, 8
+PAPER_DIM = 100.0        # label paper median below this grey level: too dark (the part itself may be black)
+BRIGHT_DIM = 80.0        # without a label: the part's brightest 1 % below this: too dark
 LABEL_TO_MODULE = 93.0          # label long side / module size on the RH arch liner label (18 x 18 code)
 STICKER_PRINT_RATIO = 0.27      # capital height / sticker short side on the CLC date sticker (close-ups)
 ARCH_RE = re.compile(r"\d{5}[A-Z]6303458\d[A-Z]{2}\d{6}")
@@ -335,22 +337,31 @@ def _sticker(gray, box, dm_label, read_sticker) -> dict[str, Any]:
 
 
 def _exposure(gray, box, dm_label) -> dict[str, Any]:
+    """Exposure in plain words. Darkness is judged on the label paper when a label was found (night 2, QA lane): the
+    black Midnight part is dark by nature, and "too dark" on it pushed technicians to over-expose the label."""
     x0, y0, x1, y1 = box
     part = gray[y0:y1, x0:x1]
     clip = 100.0 * float(np.mean(part >= CLIP_LEVEL))
     dark = 100.0 * float(np.mean(part <= DARK_LEVEL))
     mean = float(part.mean())
-    paper_clip = None
+    paper_clip = paper_level = None
     if dm_label is not None:
         lx0, ly0, lx1, ly1 = dm_label["box"]
         lab = gray[ly0:ly1, lx0:lx1]
-        paper = lab[lab >= np.percentile(lab, 40)]
-        paper_clip = round(100.0 * float(np.mean(paper >= CLIP_LEVEL)), 1) if paper.size else None
+        paper = lab[lab >= np.percentile(lab, 40)] if lab.size else lab
+        if paper.size:
+            paper_clip = round(100.0 * float(np.mean(paper >= CLIP_LEVEL)), 1)
+            paper_level = round(float(np.median(paper)), 1)
+    brightest = float(np.percentile(part, 99)) if part.size else 0.0
     if (paper_clip is not None and paper_clip > 25.0) or clip > 5.0:
         verdict, msg = "too_bright", "Exposure: too bright - the label is washed out. Lower the exposure or the light."
-    elif mean < 25.0 or dark > 35.0:
+    elif paper_level is not None and paper_level < PAPER_DIM:
+        verdict, msg = "too_dark", ("Exposure: too dark - the label paper is dim (grey %.0f). Raise the exposure or add "
+                                    "light." % paper_level)
+    elif paper_level is None and brightest < BRIGHT_DIM:
         verdict, msg = "too_dark", "Exposure: too dark. Raise the exposure or add light."
     else:
-        verdict, msg = "ok", "Exposure: good."
+        verdict = "ok"
+        msg = "Exposure: good." + (" Label paper at grey %.0f." % paper_level if paper_level is not None else "")
     return {"verdict": verdict, "clipped_pct": round(clip, 2), "dark_pct": round(dark, 2), "mean": round(mean, 1),
-            "label_clipped_pct": paper_clip, "message": msg}
+            "label_clipped_pct": paper_clip, "label_level": paper_level, "message": msg}

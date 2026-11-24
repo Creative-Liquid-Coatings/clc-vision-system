@@ -508,21 +508,29 @@ class StationServiceImpl:
                 out.append(reason(6001, NR_CHALLENGE, f"Camera {b.serial} on role '{role}' is {state.value}: "
                                   "challenge parts must pass before production",
                                   "Run the challenge parts (Challenge page)", role))
-            if mode == "production":
-                if index is None:
-                    index = self._camera_index()
-                seen = index.get(b.serial)
-                if seen is None or seen == "offline":
-                    out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} (role '{role}') is not connected",
-                                      role=role))
-                elif seen == "dev":
+            if index is None:
+                index = self._camera_index()
+            seen = index.get(b.serial)
+            if seen == "offline" or (seen is None and mode == "production"):
+                # Test mode too (night 2): an unplugged camera showed READY and every trigger failed on its grab
+                out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} (role '{role}') is not connected",
+                                  "Plug the camera in (same USB port), or plug in the new camera and press 'Use for "
+                                  "this station' on the Cameras page", role))
+            elif mode == "production":
+                if seen == "dev":
                     out.append(reason(2003, NR_CAMERA, f"Camera {b.serial} (role '{role}') is a development "
                                       "camera and not allowed in production",
-                                      "Bind an industrial (GenICam) camera to this role", role))
+                                          "Bind an industrial (GenICam) camera to this role", role))
         return out
 
     def _camera_index(self) -> dict[str, str]:
         """serial -> "ok" | "dev" | "offline" from fleet.cameras(); identity unknown means not allowed."""
+        watch = getattr(self._fleet, "watch", None)
+        if callable(watch) and not self._busy:
+            try:
+                watch(self._station_id)      # plug-in check (device names, about 2 ms; rate-limited by the fleet)
+            except Exception:  # noqa: BLE001 - presence then stays as last seen
+                log.debug("camera plug-in check failed", exc_info=True)
         try:
             entries = self._fleet.cameras() or []
         except Exception:  # noqa: BLE001
@@ -536,7 +544,8 @@ class StationServiceImpl:
             serial = ident.get("serial") or e.get("serial")
             if not serial:
                 continue
-            if e.get("reachable") is False or str(e.get("status", "ok")) in ("not-detected", "offline"):
+            if (e.get("reachable") is False or e.get("present") is False
+                    or str(e.get("status", "ok")) in ("not-detected", "offline")):
                 out[str(serial)] = "offline"
             else:
                 allowed = ident.get("production_allowed", e.get("production_allowed"))

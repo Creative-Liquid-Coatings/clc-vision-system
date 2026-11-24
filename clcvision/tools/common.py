@@ -580,8 +580,14 @@ class BaseTool:
     def region(self, ctx: ToolContext, img: FrameImage, out: ResultBuilder, label: str = "") -> RoiRegion:
         """ROI through the fixture pose, checked (empty / outside) and always drawn."""
         poly = roi_polygon(self.spec.roi, ctx.pose)
-        out.draw("polygon", poly, label or self.spec.id)
+        out.draw("polygon", poly, label or short_label(self.spec))
         return region_from_polygon(poly, img.shape)
+
+
+def short_label(spec: Any, limit: int = 28) -> str:
+    """A tool's name for its frame on the picture (the id when it has none), cut to limit characters."""
+    name = str(getattr(spec, "name", "") or getattr(spec, "id", "") or "")
+    return name if len(name) <= limit else name[:limit - 1].rstrip() + "\u2026"
 
 
 def register_tool(cls: type[BaseTool]) -> type[BaseTool]:
