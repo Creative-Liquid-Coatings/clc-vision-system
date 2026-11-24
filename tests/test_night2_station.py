@@ -88,7 +88,8 @@ class StubStation:
     def watch_role(self) -> str:
         return "main"
 
-    def trigger(self, *, source: str, user: str) -> None:
+    def trigger(self, *, source: str, user: str, test: bool = False) -> None:
+        assert test is True                                          # an automatic inspection is always TEST
         self.triggers.append((source, user))
 
     def _emit_status(self) -> None:
@@ -229,8 +230,9 @@ def test_the_test_set_switches_to_the_program_that_recognises_the_part():
     assert sel.apply(station, d, "engineering").number == 32 and calls == [(32, 2, "auto-identify")]
     assert d.tool_result().values["kind"] == "test_set"
     assert sel.decide(None, prog(31), {}, "production") is None            # never in Production mode
-    assert selector(best=32, confidence=0.3).decide(None, prog(31), {}, "test").action == "kept"
-    assert selector(best=None).decide(None, prog(31), {}, "test").action == "kept"
+    # not recognised: nobody judges the part (NOT EVALUATED), the current program does not (lane REVIEW R2)
+    assert selector(best=32, confidence=0.3).decide(None, prog(31), {}, "test").action == "unrecognised"
+    assert selector(best=None).decide(None, prog(31), {}, "test").action == "unrecognised"
     assert selector(best=31).decide(None, prog(31), {}, "test").action == "confirmed"
 
 

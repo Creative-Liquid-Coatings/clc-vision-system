@@ -207,23 +207,25 @@ class AutoSelect:
                 continue
             cands.append(prog)
             revisions[prog.number] = prog.revision
-        d = Decision("kept", "", program.number, program, {}, ts["min_confidence"], kind="test_set")
+        # Only a part the test set gives to one of its programs is judged; anything else is NOT EVALUATED (lane REVIEW
+        # R2): "keeping" the current program let the program of the PREVIOUS part judge this one.
+        d = Decision("unrecognised", "", program.number, program, {}, ts["min_confidence"], kind="test_set")
         if len(cands) < 2:
-            d.action = "refused"
-            d.text = f"Test set: fewer than two of its programs exist; program {program.number} judged the part."
+            d.text = "Test set: fewer than two of its programs exist: the part is not judged."
         else:
             ident = self.identifier.identify(images, cands, prefer=program.number)
             d.identification = ident
             best = ident.get("best")
             conf = float(ident.get("confidence") or 0.0)
             if best is None:
-                d.text = f"Test set: {ident.get('text')} Program {program.number} judged the part."
-            elif int(best["number"]) == program.number and revisions.get(program.number) == program.revision:
-                d.action = "confirmed"
-                d.text = f"Test set: program {program.number} recognised the part (confidence {conf:.2f})."
+                d.text = f"Test set: {ident.get('text')} Part not recognised: not judged."
             elif conf < ts["min_confidence"]:
                 d.text = (f"Test set: best match program {best['number']} with confidence {conf:.2f}, below the "
-                          f"minimum {ts['min_confidence']:.2f}: program {program.number} judged the part.")
+                          f"minimum {ts['min_confidence']:.2f}: part not recognised, not judged.")
+            elif int(best["number"]) == program.number:
+                # by number: a revision an engineer put on trial by hand stays on trial (lane REVIEW R7)
+                d.action = "confirmed"
+                d.text = f"Test set: program {program.number} recognised the part (confidence {conf:.2f})."
             else:
                 d.action = "switched"
                 d.program = None
@@ -283,9 +285,9 @@ class AutoSelect:
                 blocking, new = [exc.message], None
             if new is None or blocking or new.number != number:
                 why = "; ".join(getattr(b, "text", str(b)) for b in blocking) or "not loaded"
-                decision.action = "kept"
-                decision.text = (f"Test set: program {number} matched but cannot judge the part ({why}): program "
-                                 f"{decision.from_number} judged it.")
+                decision.action = "unrecognised"
+                decision.text = (f"Test set: program {number} recognised the part but could not be put on trial "
+                                 f"({why}): the part is not judged.")
                 return None
             decision.program = new
             return new

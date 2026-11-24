@@ -9,6 +9,7 @@
 import { el, api, fmtNum, fmtTime, badge, statusClass } from "/static/js/common.js";
 import { can, needRole, errorBox, mount, cardHead, button, act, onLive, fmtAge, lockButton, helpTip, signIn, confirmBox, limitsText, vbar } from "/static/js/ui.js";
 import { zoomViewer } from "/static/js/overlay.js";
+import "/static/js/run-extras.js";   // automatic trigger and part identification (lead), mounted into #rb-extras
 
 const root = document.getElementById("root");
 const $ = (id) => document.getElementById(id);

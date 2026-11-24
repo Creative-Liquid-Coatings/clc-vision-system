@@ -226,6 +226,15 @@ class StationServiceImpl:
         with self._lock:
             return self._busy
 
+    def _trigger_source(self) -> str:
+        """What starts inspections now (bottom status bar)."""
+        if self._mode == "production":
+            return "PLC"
+        at = getattr(self, "auto_trigger", None)
+        if at is not None and at.status().get("enabled"):
+            return "Automatic (part in holder) + F5"
+        return "Software (F5) + PLC"
+
     def watch_role(self) -> str:
         """The camera role the automatic trigger watches: the selected program's first role without aimed shots."""
         try:
@@ -315,6 +324,7 @@ class StationServiceImpl:
             "cycle_ms": _cycle_stats(cycle),
             "trial": self.trial(),
             "auto_trigger": self.auto_trigger.status() if hasattr(self, "auto_trigger") else None,
+            "trigger_source": self._trigger_source(),
             "test_set": self.auto_select.test_set(),
             "last_result": last,
             "challenge": self._challenge_due() if self._challenges is not None else None,
@@ -804,6 +814,12 @@ class StationServiceImpl:
         if purpose != CHALLENGE and not run.identified:    # optional auto-select (runtime/autoselect.py)
             decision = self.auto_select.decide(self, program, images, mode)
             new = self.auto_select.apply(self, decision, purpose) if decision is not None else None
+            if decision is not None and decision.action == "unrecognised":
+                # the test set did not give this part to one of its programs: nobody judges it (lane REVIEW R2)
+                problem = reason(2010, NR_PROGRAM, decision.text, "Check that the part is one of the test set's "
+                                 "parts and sits in the holder, or switch part identification off on the Run page.")
+                return AutoSelect.record(self._save_evidence(run, program, self._not_evaluated(run, program, [problem]),
+                                                             images), decision)
             if new is not None:
                 run.identified = True
                 if not AutoSelect.same_frame(program, new):    # the new program's settings, a fresh grab
