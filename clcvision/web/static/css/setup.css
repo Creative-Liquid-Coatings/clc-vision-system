@@ -29,9 +29,9 @@
   background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 4px;
   max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 .qs-read { display: grid; gap: 8px; }
-.qs-read .qs-row { display: grid; grid-template-columns: 136px minmax(0, 1fr); gap: 10px; align-items: start; padding: 10px 12px;
+.qs-read .qs-row { display: grid; grid-template-columns: 172px minmax(0, 1fr); gap: 10px; align-items: start; padding: 10px 12px;
   border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2); }
-.qs-verdict { font-weight: 700; text-transform: uppercase; font-size: 12px; letter-spacing: .4px; text-align: center; padding: 4px 6px;
+.qs-verdict { white-space: nowrap; font-weight: 700; text-transform: uppercase; font-size: 12px; letter-spacing: .4px; text-align: center; padding: 4px 6px;
   border-radius: 4px; border: 1px solid var(--line); }
 .qs-verdict.good { color: var(--ok); background: var(--ok-bg); border-color: var(--ok); }
 .qs-verdict.marginal { color: var(--warn); background: var(--warn-bg); border-color: var(--warn); }
