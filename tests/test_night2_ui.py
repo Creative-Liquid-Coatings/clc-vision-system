@@ -180,6 +180,12 @@ def test_navigation_has_icons_and_collapses(client: TestClient) -> None:
     assert 'html[data-nav="collapsed"] { --nav-w: var(--nav-w-collapsed); }' in src("css/shell.css")
 
 
+def test_top_bar_follows_the_status_the_run_page_received() -> None:
+    assert 'window.addEventListener("clcv:station", (e) => { if (e.detail) { window.clcvStatus = e.detail; renderTopbar(e.detail); } });' in src("js/shell.js")
+    run = src("js/page-run.js")
+    assert run.count('window.dispatchEvent(new CustomEvent("clcv:station", { detail: ') == 3     # load, trial, mode
+
+
 def test_status_bar_shows_camera_trigger_cycle_and_version(client: TestClient) -> None:
     html = client.get("/results").text
     bar = between(html, '<footer class="statusbar"', "</footer>")
@@ -313,6 +319,7 @@ def test_changed_modules_parse(rel: str, tmp_path: Path) -> None:
 def test_counter_helpers_compute_cycle_average_and_top_reasons(tmp_path: Path) -> None:
     run = src("js/page-run.js")
     code = run[run.index("// Results of the current kind"):run.index("function updateCounters(st) {")]
+    assert "function countRecent(list) {" in code
     recent = [
         {"id": 6, "total_name": "NG", "first_fail": "clip1", "cycle_ms": 150, "is_test": True, "challenge_part": None},
         {"id": 5, "total_name": "OK", "first_fail": None, "cycle_ms": 130, "is_test": True, "challenge_part": None},
@@ -323,7 +330,7 @@ def test_counter_helpers_compute_cycle_average_and_top_reasons(tmp_path: Path) -
     harness = ("const has = (v) => v !== null && v !== undefined;\nlet hist = null;\n"
                "let data = " + json.dumps({"recent": recent, "result": {"tools": [{"tool_id": "clip1", "name": "Clip 1 seated"}]}}) + ";\n"
                + code +
-               "\nconsole.log(JSON.stringify({ cyc: cycleNow({}, true), prod: cycleNow({}, false), why: ngReasons(true) }));\n")
+               "\nconsole.log(JSON.stringify({ cyc: cycleNow({}, true), prod: cycleNow({}, false), why: ngReasons(true), cnt: countRecent(sameKind(true)) }));\n")
     script = tmp_path / "cnt.mjs"
     script.write_text(harness, encoding="utf-8")
     done = subprocess.run([NODE, str(script)], capture_output=True, text=True, timeout=60)
@@ -332,6 +339,8 @@ def test_counter_helpers_compute_cycle_average_and_top_reasons(tmp_path: Path) -
     assert out["cyc"] == {"last": 150, "avg": 135, "n": 4}                   # TEST results only in Test mode
     assert out["prod"] == {"last": 999, "avg": 999, "n": 1}
     assert out["why"] == {"n": 5, "top": [["Clip 1 seated", 2], ["NOT EVALUATED", 1], ["edge", 1]]}
+    cnt = out["cnt"]                                                         # Test mode without station test counters
+    assert {k: cnt[k] for k in ("total", "ok", "ng", "not_evaluated", "yield_pct")} == {"total": 5, "ok": 1, "ng": 3, "not_evaluated": 1, "yield_pct": 20}
 
 
 def test_no_template_literals_or_console_logs_in_changed_modules() -> None:

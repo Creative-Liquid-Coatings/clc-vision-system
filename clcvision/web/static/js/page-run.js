@@ -177,7 +177,7 @@ function checkRow(t) {
   const bad = !["OK", "REPORT_ONLY", "DISABLED"].includes(t.status_name);
   const ran = !(t.status_name === "NOT_EXECUTED" || t.status_name === "ERROR");
   const c = ran ? mainCheck(t) : null;
-  const value = c && c.valid ? fmtNum(c.value) + (c.unit ? " " + c.unit : "") : valueText(t);
+  const value = c && c.valid ? fmtNum(c.value) + (c.unit ? " " + c.unit : "") : ran ? valueText(t) : "no value";   // the message is on the line below
   const tip = t.name + " (" + t.type + ")" + (t.gating ? "" : ", report only") +
     (t.checks || []).map((k) => "\n" + k.name + ": " + (k.valid ? fmtNum(k.value) + (k.unit ? " " + k.unit : "") : "no value") + "   limits " + limitsText(k)).join("");
   const row = el("div", { class: "ck" + (bad ? " bad" : "") + (t.gating ? "" : " ro") + (t.tool_id === selTool ? " sel" : ""), role: "button", tabindex: "0",
@@ -227,6 +227,14 @@ function sameKind(test) {
   return ((data && data.recent) || []).filter((r) => (test ? r.is_test : !r.is_test && r.challenge_part === null));
 }
 
+// Test mode without station test counters: count the TEST results among the last ones.
+function countRecent(list) {
+  if (!list.length) return {};
+  const ok = list.filter((r) => r.total_name === "OK").length;
+  const ng = list.filter((r) => r.total_name !== "OK" && r.total_name !== "NOT_EVALUATED").length;
+  return { total: list.length, ok, ng, not_evaluated: list.length - ok - ng, yield_pct: (100 * ok) / list.length, since: list[list.length - 1].finished_at || list[list.length - 1].started_at };
+}
+
 function cycleNow(st, test) {
   const vals = sameKind(test).map((r) => r.cycle_ms).filter((v) => typeof v === "number");
   if (vals.length) return { last: vals[0], avg: vals.reduce((a, b) => a + b, 0) / vals.length, n: vals.length };
@@ -255,7 +263,7 @@ function ngReasons(test) {
 
 function updateCounters(st) {
   const test = st.mode !== "production";                 // Test mode: the TEST results are what matters
-  const c = (test ? st.test_counters : st.counters) || {};
+  const c = (test ? st.test_counters : st.counters) || (test ? countRecent(sameKind(true)) : {});
   const cyc = cycleNow(st, test);
   const why = ngReasons(test);
   if (!changed("counters", JSON.stringify([test, c, cyc, why]))) return;
@@ -430,7 +438,7 @@ async function switchProgram(sel) {
   switching = true; render();
   try {
     const st = await act(null, () => api("POST", "/api/station/trial", { number, revision }), "P" + number + " r" + revision + " is on trial (Test mode)");
-    if (st) { status = st; data.status = st; }
+    if (st) { status = st; data.status = st; window.dispatchEvent(new CustomEvent("clcv:station", { detail: st })); }
   } finally {
     switching = false; pickKey = ""; render(); load();
   }
@@ -641,7 +649,7 @@ async function setMode(m, b) {
   if (m === "production" && status.mode !== "production" &&
       !confirm("Switch to Production mode? Only the PLC triggers, and only an approved program on a verified industrial camera can pass parts.")) return;
   const st = await act(b, () => api("POST", "/api/station/mode", { mode: m }), "Mode is now " + (m === "production" ? "Production" : "Test"));
-  if (st) { status = st; data.status = st; if (m === "production" && view === "live") backToLive(); render(); }
+  if (st) { status = st; data.status = st; window.dispatchEvent(new CustomEvent("clcv:station", { detail: st })); if (m === "production" && view === "live") backToLive(); render(); }
 }
 
 async function doTrigger(b) {
@@ -691,6 +699,7 @@ async function load() {
     if (seq !== loadSeq) return;
     data = d; progs = p || progs;
     status = data.status;
+    window.dispatchEvent(new CustomEvent("clcv:station", { detail: status }));   // top bar follows this answer
     render();
   } catch (err) {
     if (!data) mount($("run-judge"), errorBox(err, load));

@@ -126,6 +126,8 @@ function connect() {
 // Every result (any page): last cycle in the status bar. The Run page also reports the size of the image it shows.
 window.addEventListener("clcv:result", (e) => { const r = e.detail || {}; if (r.cycle_ms !== undefined) { renderStatusbar.cycleSet = true; setCycle(r.cycle_ms); } });
 window.addEventListener("clcv:cycle", (e) => { renderStatusbar.cycleSet = true; setCycle(e.detail); });
+// A page that got a fresh station status from its own request (Run: /api/run, trial, mode) refreshes the top bar too.
+window.addEventListener("clcv:station", (e) => { if (e.detail) { window.clcvStatus = e.detail; renderTopbar(e.detail); } });
 window.addEventListener("clcv:image-size", (e) => { if (e.detail && !camSize) { camSize = e.detail; renderCamera(); } });
 
 // ------------------------------------------------------------------------------------------------ top bar controls
