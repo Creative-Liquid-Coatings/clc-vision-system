@@ -33,7 +33,15 @@ from ...setup import arch_liner as A
 from ...setup import readability as R
 from ..deps import get_ctx
 from ._common import not_found, require_at_least
-from .studio import _engine_slot, _load_image, _next_number, _revisions, program_payload, program_problems, to_jsonable
+from .studio import (
+    _engine_slot,
+    _load_image,
+    _next_number,
+    _revisions,
+    program_payload,
+    program_problems,
+    to_jsonable,
+)
 
 router = APIRouter()
 MAX_MASTERS = 8

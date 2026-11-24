@@ -24,7 +24,15 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..tools.code import _formats, _label_threshold, _rect_area, code_blobs, code_likeness, module_size, search_codes
+from ..tools.code import (
+    _formats,
+    _label_threshold,
+    _rect_area,
+    code_blobs,
+    code_likeness,
+    module_size,
+    search_codes,
+)
 from ..tools.text import TextRegion, char_height, find_labels, print_edge_px, upright
 
 DM_GOOD, DM_MARGINAL = 3.0, 2.0

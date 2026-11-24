@@ -5,7 +5,7 @@
 // Everything runs in Test mode: results are TEST and never release a part. Quality approval comes later.
 // Deep links (resume / screenshots): /setup?images=id1,id2&step=2|3, /setup?setup=<id>&step=4|5|6[&extra=id,id][&sel=id]
 import { el, api, toast, fmtNum } from "/static/js/common.js";
-import { can, needRole, card, cardHead, button, act, mount, errorBox, signIn } from "/static/js/ui.js";
+import { can, needRole, card, cardHead, button, act, mount, errorBox, signIn, helpTip } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 const STEPS = [[1, "Camera"], [2, "Master images"], [3, "Part position"], [4, "Checks"], [5, "Test"], [6, "Save & run"]];
@@ -215,7 +215,9 @@ function mastersStep() {
       el("div", { class: "stack-s" }, S.images.length ? picture(imgUrl(S.images[0]), readBoxes(), { alt: "Master picture 1 with the code and sticker found" }) :
         el("div", { class: "muted" }, "No pictures yet."), thumbs),
       el("div", { class: "stack" },
-        el("div", { class: "row gap-s wrap" }, el("label", { class: "f" }, "Pictures", count), cap),
+        el("div", { class: "row gap-s wrap" }, el("label", { class: "f" }, "Pictures", count), cap,
+          helpTip("Why several?", "Pictures are saved without compression in the library (collection ", el("b", {}, slug(S.name) + "-ok"),
+            "). Two or three placements of the same good part let the recipe teach the part position, the paint and the clips on more than one picture.")),
         el("div", { class: "row gap-s wrap" }, colSel, useLib),
         readCard())),
     nav(button("Back", () => go(1)), button("Next: part position", () => go(3), { kind: "primary big", disabled: !S.images.length, why: "Take or pick pictures first." })));
@@ -327,6 +329,7 @@ async function runTest() {
   try {
     const r = await api("POST", "/api/quick-setup/" + S.setup.setup_id + "/test", { image_ids: S.extra });
     S.tests = r.results;
+    if (S.toolAuto) { S.tool = null; S.toolAuto = false; }      // follow the first failing check of the picture
     if (!S.sel || !S.tests.find((x) => x.image_id === S.sel)) {
       const bad = S.tests.find((x) => !x.ok);
       S.sel = (bad || S.tests[0]).image_id;
@@ -351,10 +354,11 @@ function fixPanel() {
   if (!S.tool) {
     const sel = S.tests && S.tests.find((x) => x.image_id === S.sel);
     S.tool = sel && sel.first_fail && sel.first_fail.id ? sel.first_fail.id : tools[0].id;
+    S.toolAuto = true;
   }
   const t = tools.find((x) => x.id === S.tool) || tools[0];
   const pick = el("select", { "aria-label": "Check to fix" }, tools.map((x) => el("option", { value: x.id, selected: x.id === t.id }, x.name)));
-  pick.addEventListener("change", () => { S.tool = pick.value; S.draw = null; render(); });
+  pick.addEventListener("change", () => { S.tool = pick.value; S.toolAuto = false; S.draw = null; render(); });
   const box = S.setup.boxes[t.id];
   const follows = t.fixture === "dm_find" || t.fixture === "sticker_find";
   const drawPic = picture(viewUrl(S.setup.image_ids[0], 1280), [...(box ? [{ ...box, cls: "sel", label: t.name }] : []), ...(S.draw ? [{ ...S.draw, cls: "new", label: "new box" }] : [])],
@@ -402,7 +406,7 @@ function testStep() {
   const res = S.tests || [];
   const nOk = res.filter((r) => r.ok).length;
   const tiles = el("div", { class: "qs-tiles" }, res.map((r) => el("button", { type: "button", class: "qs-tile " + (r.ok ? "ok" : "ng") + (r.image_id === S.sel ? " sel" : ""),
-    onclick: () => { S.sel = r.image_id; S.tool = null; S.draw = null; render(); } },
+    onclick: () => { S.sel = r.image_id; S.tool = null; S.toolAuto = false; S.draw = null; render(); } },
     el("img", { src: thumbUrl(r.image_id), alt: (r.master ? "Master" : "Test picture") + " " + r.image_id }),
     el("div", { class: "row gap-s" }, el("span", { class: "qs-judge " + (r.ok ? "ok" : "ng") }, r.ok ? "OK" : "NG"), el("span", { class: "small muted" }, r.master ? "master" : "test")),
     el("div", { class: "qs-fail" }, r.ok ? fmtNum(r.time_ms, 0) + " ms" : (r.first_fail ? r.first_fail.name + ": " + (r.first_fail.message || "") : r.total)))));
@@ -491,6 +495,7 @@ async function load() {
       S.extra = (q.get("extra") || "").split(",").filter(Boolean);
       S.sel = q.get("sel") || null;
       S.tool = q.get("tool") || null;
+      if ((S.setup.tests || []).length) S.tests = S.setup.tests;     // the last test run of this setup
     } else if (q.get("images")) {
       S.images = q.get("images").split(",").filter(Boolean).slice(0, 8);
     }

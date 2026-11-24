@@ -16,8 +16,6 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
-from clcvision.engine import execute
-from clcvision.model.status import TotalStatus
 from clcvision.setup import arch_liner as A
 from clcvision.setup import readability as R
 from clcvision.tools import text as T

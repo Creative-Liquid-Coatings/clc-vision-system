@@ -1,4 +1,4 @@
-"""Arch liner recipe (night 2, lane SETUP, 2026-11-23): a complete program for the Rivian RH wheel arch liner
+r"""Arch liner recipe (night 2, lane SETUP, 2026-11-23): a complete program for the Rivian RH wheel arch liner
 (Glacier White 2AW / Midnight 1AW) from master pictures of a good part on a FIXED camera (one image, camera role
 "main", no aimed close-ups).
 
@@ -28,7 +28,8 @@ from __future__ import annotations
 import math
 import re
 import time
-from typing import Any, Callable, Iterable
+from collections.abc import Callable, Iterable
+from typing import Any
 
 import cv2
 import numpy as np

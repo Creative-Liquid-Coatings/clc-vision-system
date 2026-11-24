@@ -12,7 +12,10 @@
 .qs-steps .current .qs-n { border-color: var(--accent); background: var(--accent); color: var(--panel); }
 .qs-body { display: grid; grid-template-columns: minmax(0, 3fr) minmax(320px, 2fr); gap: 14px; align-items: start; }
 @media (max-width: 1150px) { .qs-body { grid-template-columns: 1fr; } }
-.qs-img { position: relative; display: inline-block; max-width: 100%; user-select: none; touch-action: none; }
+.qs-body > * { min-width: 0; }
+.qs-body select, .qs-body input[type="text"] { max-width: 100%; }
+.qs-nav .btn, .qs-tile { min-width: 0; }
+.qs-img { position: relative; display: inline-block; max-width: 100%; user-select: none; touch-action: none; overflow: hidden; }
 .qs-img img { max-width: 100%; max-height: 68vh; display: block; border-radius: var(--radius); background: var(--panel-2); }
 .qs-img.draw { cursor: crosshair; }
 .qs-box { position: absolute; border: 2px solid var(--info); pointer-events: none; }
@@ -23,7 +26,8 @@
 .qs-box.sel { border-color: var(--accent-2); border-width: 3px; }
 .qs-box.new { border-style: dashed; border-color: var(--accent-2); }
 .qs-box .qs-tag { position: absolute; left: -2px; top: -20px; font-size: 11px; padding: 1px 5px; white-space: nowrap;
-  background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 4px; }
+  background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 4px;
+  max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 .qs-read { display: grid; gap: 8px; }
 .qs-read .qs-row { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 10px; align-items: start; padding: 10px 12px;
   border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2); }
