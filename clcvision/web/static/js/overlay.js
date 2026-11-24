@@ -14,7 +14,23 @@ function circleParams(p) {
   return r ? [cx, cy, Math.abs(r)] : null;
 }
 
-function drawOne(g, o, scale) {
+// night 2 QA: labels must not pile up (9 paint spots wrote "Midnight" on top of each other; two tools sharing a box
+// corner printed one name over the other). A label moves up a line when it would cover another one; the same text
+// already written right there is not written again. Returns the y to use, or null to skip the label.
+function placeLabel(placed, label, x, y, scale) {
+  if (!placed) return y;
+  const h = 14 * scale, w = Math.max(1, String(label).length) * 7.4 * scale;
+  for (let k = 0; k < 4; k++) {
+    const yy = y - k * h * 1.05;
+    const b = [x, yy - h, x + w, yy + 2 * scale];
+    const hit = placed.find((q) => b[0] < q.b[2] && b[2] > q.b[0] && b[1] < q.b[3] && b[3] > q.b[1]);
+    if (!hit) { placed.push({ b, label }); return yy; }
+    if (hit.label === label) return null;
+  }
+  return null;
+}
+
+function drawOne(g, o, scale, placed) {
   const c = COLOR[o.style] || COLOR.info;
   const pts = o.points || [];
   const stroke = { fill: "none", stroke: c, "stroke-width": 2, "vector-effect": "non-scaling-stroke" };
@@ -29,8 +45,9 @@ function drawOne(g, o, scale) {
     const cp = circleParams(pts);
     if (cp) { g.appendChild(svgEl("circle", { ...stroke, cx: cp[0], cy: cp[1], r: cp[2] })); anchor = [cp[0] - cp[2], cp[1] - cp[2]]; }
   }
-  if (o.label && anchor) {
-    g.appendChild(svgEl("text", { x: anchor[0], y: anchor[1] - 5 * scale, fill: c, "font-size": 13 * scale, "stroke-width": 3 * scale }, o.label));
+  const y = o.label && anchor ? placeLabel(placed, o.label, anchor[0], anchor[1] - 5 * scale, scale) : null;
+  if (y !== null) {
+    g.appendChild(svgEl("text", { x: anchor[0], y, fill: c, "font-size": 13 * scale, "stroke-width": 3 * scale }, o.label));
   }
 }
 
@@ -40,10 +57,11 @@ export function drawOverlays(svg, tools, role, width, height) {
   svg.setAttribute("viewBox", "0 0 " + width + " " + height);
   const scale = Math.max(width, height) / 900;
   const root = svgEl("g", { transform: "translate(0.5 0.5)" });
+  const placed = [];
   for (const t of tools || []) {
     if (role && t.camera_role && t.camera_role !== role) continue;
     const g = svgEl("g", { class: "tool", "data-tool": t.tool_id });
-    for (const o of t.overlays || []) drawOne(g, o, scale);
+    for (const o of t.overlays || []) drawOne(g, o, scale, placed);
     root.appendChild(g);
   }
   svg.appendChild(root);

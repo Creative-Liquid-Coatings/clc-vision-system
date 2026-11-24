@@ -77,7 +77,9 @@ function whyLine(r) {
   if (r.total_name === "OK") return "All checks passed";
   return f ? f.name + ": " + (f.message || String(f.status_name || "").replaceAll("_", " ")) : (r.headline || "");
 }
-const metaLine = (r) => "#" + r.id + "  -  part " + r.part_seq + (has(r.cycle_ms) ? "  -  " + ms(r.cycle_ms) : "");
+// night 2 QA: with "Identify part" on, each part is judged by the program that recognised it - the tile names it
+const metaLine = (r) => (has(r.program_number) ? "P" + r.program_number + (has(r.program_revision) ? " r" + r.program_revision : "") + "  -  " : "") +
+  "#" + r.id + "  -  part " + r.part_seq + (has(r.cycle_ms) ? "  -  " + ms(r.cycle_ms) : "");
 
 function updateJudge(st, r) {
   const [cls, text, sub, meta] = judgeView(st, r);
@@ -164,10 +166,19 @@ function updateBanners(st, ch) {
 }
 
 // ------------------------------------------------------------------------------------------------ checks
+// night 2 QA: a check without a limit showed every raw value ("count 1.00, texts 2624..., text 26..." or
+// "regions 1.00, ocr_ms 168.02, ..."): show what an operator reads - the code text, the date, the paint - else the
+// first two values.
+const PRIMARY = ["text", "latest", "date", "paint", "paint_name", "colour", "color", "color_name", "found", "code"];
 function valueText(t) {
   const v = t.values || {};
-  const bits = Object.entries(v).filter(([k]) => !["x_px", "y_px", "angle_deg"].includes(k)).map(([k, x]) => k + " " + (typeof x === "number" ? fmtNum(x) : x));
   if (t.status_name === "NOT_EXECUTED" || t.status_name === "ERROR") return t.message || "no value";
+  for (const k of PRIMARY) {
+    const x = v[k];
+    if (x !== undefined && x !== null && x !== "" && typeof x !== "object") return typeof x === "number" ? k + " " + fmtNum(x) : String(x);
+  }
+  const bits = Object.entries(v).filter(([k, x]) => !["x_px", "y_px", "angle_deg"].includes(k) && !/_ms$/.test(k) && typeof x !== "object")
+    .slice(0, 2).map(([k, x]) => k + " " + (typeof x === "number" ? fmtNum(x) : x));
   return bits.join(", ") || "-";
 }
 
@@ -215,9 +226,11 @@ function updateChecks(r) {
   box.hidden = false;
   if (selTool && !(r.tools || []).some((t) => t.tool_id === selTool)) selTool = null;
   const bad = (r.tools || []).filter((t) => !["OK", "REPORT_ONLY", "DISABLED"].includes(t.status_name)).length;
-  mount(box, cardHead(el("h2", {}, "Checks ", el("span", { class: "muted small tnum" }, (r.tools || []).length + (bad ? "  -  " + bad + " not OK" : ""))),
+  // switched-off helpers (e.g. the clip templates a quick setup teaches) are not checks for the operator
+  const list = (r.tools || []).filter((t) => t.status_name !== "DISABLED");
+  mount(box, cardHead(el("h2", {}, "Checks ", el("span", { class: "muted small tnum" }, list.length + (bad ? "  -  " + bad + " not OK" : ""))),
     helpTip("", "Click a check to mark it on the image; click it again to clear. Hover to see its limits.")),
-  (r.tools || []).length ? el("div", { class: "cklist" }, r.tools.map(checkRow)) : el("div", { class: "muted small" }, "This result carries no check results. " + (r.headline || "")));
+  list.length ? el("div", { class: "cklist" }, list.map(checkRow)) : el("div", { class: "muted small" }, "This result carries no check results. " + (r.headline || "")));
 }
 
 // ------------------------------------------------------------------------------------------------ counters

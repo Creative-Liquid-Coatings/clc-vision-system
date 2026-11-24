@@ -10,6 +10,8 @@ const docEl = document.documentElement;
 let lastState = null;
 let camText = "";          // camera model from /api/cameras
 let camSize = "";          // resolution: from the camera list, else from the last evidence image the Run page showed
+let camBad = false;        // the main camera is not bound or not connected (status bar in red)
+let camLoadedAt = 0;
 
 function setLampState(node, text, cls) {
   node.textContent = text;
@@ -37,10 +39,20 @@ export function renderTopbar(st) {
   const reasons = (st.not_ready || []).filter((r) => r.bit !== 1).map((r) => r.text).join("; ");
   $("tb-state").title = reasons ? (st.mode === "production" ? "Not ready for production: " : "Needed before testing: ") + reasons : "Station state";
   const p = st.active_program;
+  // night 2 QA: with "Identify part" on (Test mode) every part is judged by the program that recognises it - one
+  // program number in the top bar would be wrong for every other part
+  const ts = st.test_set;
+  if (String(st.mode) === "test" && ts && ts.enabled && (ts.programs || []).length > 1) {
+    $("tb-pnum").textContent = "IDENTIFY";
+    $("tb-prog").textContent = ts.programs.map((e) => "P" + e.number).join(" / ");
+    $("tb-sig").textContent = "";
+    renderStatusbar(st);
+  } else {
   $("tb-pnum").textContent = p ? "P" + p.number + " r" + p.revision : "P---";
   $("tb-prog").textContent = p ? (p.name || "") : "No program active";
   $("tb-sig").textContent = p ? (p.signature !== null && p.signature !== undefined ? fmtSig(p.signature) : (p.signature_hex || "")) : "";
   renderStatusbar(st);
+  }
   // A PLC cycle passes through "not ready" for a few hundred ms (result waiting for its acknowledge): show a
   // not-ready state only when it lasts, so the lamp does not flicker and no toast is raised for every part.
   const show = () => {
@@ -71,8 +83,9 @@ function setCycle(ms) {
 }
 
 function renderCamera() {
-  const t = [camText || "Camera -", camSize].filter(Boolean).join("  ");
+  const t = [camText || "Camera -", camBad ? "" : camSize].filter(Boolean).join("  ");
   $("sb-cam-text").textContent = t;
+  $("sb-cam").classList.toggle("sb-bad", camBad);
 }
 
 function sizeOf(cam) {
@@ -84,14 +97,17 @@ function sizeOf(cam) {
 }
 
 async function loadCamera() {
+  camLoadedAt = Date.now();
   try {
     const d = await api("GET", "/api/cameras", undefined, { quiet: true });
     const cams = (d && d.cameras) || [];
     const bound = cams.filter((c) => c.binding && c.binding.role);
     const cam = bound.find((c) => c.binding.role === "main") || bound[0] || null;
+    camBad = !cam || cam.reachable === false;
     if (!cam) { camText = cams.length ? "No camera bound" : "No camera"; renderCamera(); return; }
     const id = cam.identity || {};
-    camText = (id.model || id.serial || "Camera") + (bound.length > 1 ? " +" + (bound.length - 1) : "");
+    camText = (id.model || id.serial || "Camera") + (bound.length > 1 ? " +" + (bound.length - 1) : "") +
+      (cam.reachable === false ? " - NOT CONNECTED" : "");
     const s = sizeOf(cam);
     if (s) camSize = s;
     $("sb-cam").title = "Camera " + (cam.binding.role || "") + ": " + [id.vendor, id.model, id.serial].filter(Boolean).join(" ");
@@ -117,6 +133,7 @@ function connect() {
     const st = JSON.parse(e.data);
     window.clcvStatus = st;
     renderTopbar(st);
+    if (Date.now() - camLoadedAt > 10000) loadCamera();   // a binding or a mode change shows up within seconds
     window.dispatchEvent(new CustomEvent("clcv:status", { detail: st }));
   });
   es.addEventListener("result", (e) => window.dispatchEvent(new CustomEvent("clcv:result", { detail: JSON.parse(e.data) })));
@@ -128,6 +145,7 @@ window.addEventListener("clcv:result", (e) => { const r = e.detail || {}; if (r.
 window.addEventListener("clcv:cycle", (e) => { renderStatusbar.cycleSet = true; setCycle(e.detail); });
 // A page that got a fresh station status from its own request (Run: /api/run, trial, mode) refreshes the top bar too.
 window.addEventListener("clcv:station", (e) => { if (e.detail) { window.clcvStatus = e.detail; renderTopbar(e.detail); } });
+window.addEventListener("clcv:cameras", () => loadCamera());   // the Cameras page changed a binding
 window.addEventListener("clcv:image-size", (e) => { if (e.detail && !camSize) { camSize = e.detail; renderCamera(); } });
 
 // ------------------------------------------------------------------------------------------------ top bar controls
@@ -190,5 +208,6 @@ renderCamera();
 api("GET", "/api/station/status", undefined, { quiet: true }).then((st) => { window.clcvStatus = st; renderTopbar(st); })
   .catch(() => setLampState($("tb-state"), "NO STATUS", "s-fault"));
 loadCamera();
-setInterval(() => { if (document.visibilityState === "visible") loadCamera(); }, 120000);
+// night 2 QA: 15 s (was 2 min) so an unplugged camera turns the status bar red while the station idles
+setInterval(() => { if (document.visibilityState === "visible" && Date.now() - camLoadedAt > 14000) loadCamera(); }, 15000);
 connect();

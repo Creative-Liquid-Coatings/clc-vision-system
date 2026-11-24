@@ -5,7 +5,7 @@
 // Everything runs in Test mode: results are TEST and never release a part. Quality approval comes later.
 // Deep links (resume / screenshots): /setup?images=id1,id2&step=2|3, /setup?setup=<id>&step=4|5|6[&extra=id,id][&sel=id]
 import { el, api, toast, fmtNum } from "/static/js/common.js";
-import { can, needRole, card, cardHead, button, act, mount, errorBox, signIn, helpTip } from "/static/js/ui.js";
+import { can, needRole, card, cardHead, button, act, mount, errorBox, signIn, helpTip, confirmBox } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 const STEPS = [[1, "Camera"], [2, "Master images"], [3, "Part position"], [4, "Checks"], [5, "Test"], [6, "Save & run"]];
@@ -101,12 +101,13 @@ function cameraStep() {
   name.addEventListener("input", () => { S.name = name.value; S.nameTouched = true; });
   const part = el("input", { type: "text", maxlength: "40", placeholder: "optional", value: S.part });
   part.addEventListener("input", () => { S.part = part.value; });
-  const noCam = !S.bindings.length ? el("div", { class: "banner warn" }, "No camera is assigned to a station role yet. Open ",
-    el("a", { href: "/cameras" }, "Cameras"), ", pick the camera, Live view, then Use for this role.") : null;
+  const noCam = !S.bindings.length ? el("div", { class: "banner warn" }, "No camera is assigned to this station yet. Plug it in, open ",
+    el("a", { href: "/cameras" }, "Cameras"), " and press Use for this station on the new camera banner (or Live view, then Use for this role).") : null;
   return card(cardHead(el("h2", {}, "1  Camera"), el("span", { class: "small muted" }, "Fixed camera: put a good part in the holder and check the picture.")),
     noCam,
     el("div", { class: "qs-body" },
-      el("div", { class: "stack-s" }, el("img", { id: "qs-live", class: "qs-live", alt: "Live camera picture" }),
+      el("div", { class: "stack-s" }, el("img", { id: "qs-live", class: "qs-live", alt: "Live camera picture", hidden: true }),
+        el("div", { id: "qs-liveph", class: "qs-liveph" }, el("span", { class: "spinner" }), el("span", {}, "Connecting to the camera...")),
         el("div", { id: "qs-liveinfo", class: "small muted" }, "Connecting to the camera...")),
       el("div", { class: "stack" },
         el("label", { class: "f" }, "Camera", roleSel), el("label", { class: "f" }, "Part", paint),
@@ -124,22 +125,41 @@ async function tickLive() {
   const img = $id("qs-live"), info = $id("qs-liveinfo");
   if (S.live.stop || !img) { S.live.running = false; return; }
   const serial = serialFor(S.role);
-  if (!serial) { info.textContent = "No camera on role " + S.role + "."; setTimeout(tickLive, 1500); return; }
+  if (!serial) { info.textContent = ""; livePlaceholder("No camera on role " + S.role + "."); setTimeout(tickLive, 1500); return; }
   if (!can("technician")) { info.textContent = "The live picture needs the Technician role (Sign in, top right)."; S.live.running = false; return; }
   try {
     const res = await fetch("/api/cameras/live/" + encodeURIComponent(serial) + ".jpg?w=960&t=" + Date.now(), { cache: "no-store" });
     if (!res.ok) {
       const b = await res.json().catch(() => ({}));
-      info.textContent = (b.message || "No picture (HTTP " + res.status + ")") + (b.action ? "  -  " + b.action : "");
+      info.textContent = "";
+      livePlaceholder(b.message || ("No picture from camera " + serial + " (HTTP " + res.status + ")."));
       setTimeout(tickLive, 2000);
       return;
     }
     const url = URL.createObjectURL(await res.blob());
     img.onload = () => { if (S.live.url) URL.revokeObjectURL(S.live.url); S.live.url = url; };
     img.src = url;
+    img.hidden = false;
+    const ph = $id("qs-liveph");
+    if (ph) ph.hidden = true;
     info.textContent = "Live: " + serial + "  -  " + (res.headers.get("X-Frame-Size") || "");
-  } catch (err) { info.textContent = "Live picture error: " + err; }
+  } catch (err) { info.textContent = ""; livePlaceholder("No live picture: " + (err.message || err)); }
   setTimeout(tickLive, 300);
+}
+
+// No picture (camera missing, not bound, unplugged): a clean placeholder that says what to do, never a broken image.
+function livePlaceholder(why) {
+  const img = $id("qs-live"), ph = $id("qs-liveph");
+  if (img) img.hidden = true;
+  if (!ph) return;
+  ph.hidden = false;
+  const key = why;
+  if (ph.dataset.why === key) return;               // polled every 2 s: do not rebuild the same text
+  ph.dataset.why = key;
+  ph.replaceChildren(el("strong", {}, "No live picture"), el("span", {}, why),
+    el("ol", { class: "qs-liveph-do" }, el("li", {}, "Plug the camera into the USB port."),
+      el("li", {}, "Open ", el("a", { href: "/cameras" }, "Cameras"), " and press Use for this station."),
+      el("li", {}, "Come back here: the picture shows up by itself.")));
 }
 
 function startLive() { if (S.live.running || S.step !== 1) return; S.live.running = true; tickLive(); }
@@ -437,12 +457,28 @@ function saveStep() {
   const res = S.tests || [];
   const nOk = res.filter((r) => r.ok).length;
   const save = async (b, run) => {
+    // night 2 QA: a program that fails its own masters judges every good part NG - say so before it goes on trial
+    const badMasters = res.filter((r) => r.master && !r.ok);
+    if (badMasters.length && !(await confirmBox("Masters fail",
+      "The program fails on " + badMasters.length + " of " + res.filter((r) => r.master).length + " master pictures (" +
+      [...new Set(badMasters.map((r) => (r.first_fail && r.first_fail.name) || r.total))].join(", ") + "). " +
+      "Good parts will come out NG until that check is fixed in step 5 or switched off in step 4. Save anyway?", "Save anyway"))) return;
+    // A trial runs in Test mode only (the station refuses it in Production): offer the switch first, never silently.
+    const st = await api("GET", "/api/station/status", undefined, { quiet: true }).catch(() => null);
+    if (st && st.mode && st.mode !== "test") {
+      if (!(await confirmBox("Switch to Test mode", "The station is in Production. The new program runs on trial in Test mode only: " +
+        "results are TEST and never release a part. Switch the station to Test mode now?", "Switch to Test mode"))) return;
+      const m = await act(b, () => api("POST", "/api/station/mode", { mode: "test" }), "Station in Test mode");
+      if (!m) return;
+      window.dispatchEvent(new CustomEvent("clcv:station", { detail: m }));
+    }
     const r = await act(b, () => api("POST", "/api/quick-setup/" + S.setup.setup_id + "/save", { number: Number(num.value), name: name.value,
       part_numbers: S.part && S.part.trim() ? [S.part.trim()] : [], trial: true }),
       (x) => "Program " + x.saved.number + " r" + x.saved.revision + " saved" + (x.saved.trial.set ? " and on trial" : ""));
     if (!r) return;
     S.saved = r.saved;
-    if (run) location.href = r.run_url || "/run"; else render();
+    if (run && r.saved.trial && r.saved.trial.set) location.href = r.run_url || "/run";
+    else render();                                    // not on trial: stay and show why (the banner below)
   };
   return card(cardHead(el("h2", {}, "6  Save & run"), el("span", { class: "small muted" }, "Saved as a draft and put on trial on this station (Test mode). Quality approves later.")),
     el("div", { class: "qs-body" },
