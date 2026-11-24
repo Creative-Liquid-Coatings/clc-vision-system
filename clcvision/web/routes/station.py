@@ -111,3 +111,93 @@ def run_view(request: Request) -> dict[str, Any]:
         "challenge": challenge,
         "recent": [result_summary(r) for r in recent[:16]],
     }
+
+
+# ------------------------------------------------------------------ automatic trigger and test set (night 2)
+class AutoTriggerBody(BaseModel):
+    enabled: bool
+
+
+class TestSetEntry(BaseModel):
+    number: int
+    revision: int
+
+
+class TestSetBody(BaseModel):
+    enabled: bool | None = None
+    programs: list[TestSetEntry] | None = None
+    min_confidence: float | None = None
+
+
+NOT_AVAILABLE = {"available": False, "enabled": False, "state": "off",
+                 "message": "Not available on this station."}
+
+
+def _auto_trigger(request: Request) -> Any:
+    at = getattr(get_ctx(request).station, "auto_trigger", None)
+    if at is None:
+        raise ServiceError("auto-trigger-unavailable", "The automatic trigger is not available on this station.",
+                           "Update the station software.")
+    return at
+
+
+@router.get("/station/auto-trigger")
+def auto_trigger_status(request: Request) -> dict[str, Any]:
+    at = getattr(get_ctx(request).station, "auto_trigger", None)
+    return at.status() if at is not None else dict(NOT_AVAILABLE)
+
+
+@router.post("/station/auto-trigger")
+def auto_trigger_set(body: AutoTriggerBody, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "technician")
+    return _auto_trigger(request).enable(body.enabled, user["name"])
+
+
+@router.post("/station/auto-trigger/reference")
+def auto_trigger_reference(request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "technician")
+    return _auto_trigger(request).teach_reference(user["name"])
+
+
+def _test_set_view(request: Request) -> dict[str, Any]:
+    ctx = get_ctx(request)
+    sel = getattr(ctx.station, "auto_select", None)
+    if sel is None or not hasattr(sel, "test_set"):
+        return {"available": False, "enabled": False, "programs": [], "min_confidence": 0.6}
+    ts = sel.test_set()
+    rows = []
+    for e in ts["programs"]:
+        row = dict(e)
+        try:
+            p = ctx.programs.get(e["number"], e["revision"])
+            row.update(name=p.name, state=p.state)
+        except Exception:  # noqa: BLE001 - shown as missing
+            row.update(name=None, state="missing")
+        rows.append(row)
+    return {"available": True, "enabled": ts["enabled"], "programs": rows, "min_confidence": ts["min_confidence"],
+            "mode": ctx.station.mode}
+
+
+@router.get("/station/test-set")
+def test_set_get(request: Request) -> dict[str, Any]:
+    return _test_set_view(request)
+
+
+@router.put("/station/test-set")
+def test_set_put(body: TestSetBody, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    sel = getattr(ctx.station, "auto_select", None)
+    if sel is None or not hasattr(sel, "update_test_set"):
+        raise ServiceError("test-set-unavailable", "Telling parts apart is not available on this station.",
+                           "Update the station software.")
+    patch: dict[str, Any] = {}
+    if body.enabled is not None:
+        patch["enabled"] = body.enabled
+    if body.programs is not None:
+        patch["programs"] = [{"number": p.number, "revision": p.revision} for p in body.programs]
+    if body.min_confidence is not None:
+        patch["min_confidence"] = body.min_confidence
+    sel.update_test_set(patch, user["name"], mode=ctx.station.mode)
+    return _test_set_view(request)
+

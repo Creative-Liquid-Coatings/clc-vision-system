@@ -42,6 +42,7 @@ from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIV
                         Store, iso, utc_now)
 from .aim import AimShooter, aimed_roles, off_target, overview_program, target_ok, target_point
 from .autoselect import AutoSelect
+from .autotrigger import AutoTrigger
 from .evidence import EvidenceWriter, overlay_path
 from .services import ServiceError
 
@@ -208,6 +209,7 @@ class StationServiceImpl:
             log.info("station mode %r migrated to %r", stored, self._mode)
         if challenges is not None:
             self.attach_challenges(challenges)
+        self.auto_trigger = AutoTrigger(self, Path(settings.data_dir))   # hands-free trigger, Test mode, off at start
         self._initialized = True
 
     # ------------------------------------------------------------------ wiring
@@ -218,6 +220,22 @@ class StationServiceImpl:
     @property
     def mode(self) -> str:
         return self._mode
+
+    @property
+    def busy(self) -> bool:
+        with self._lock:
+            return self._busy
+
+    def watch_role(self) -> str:
+        """The camera role the automatic trigger watches: the selected program's first role without aimed shots."""
+        try:
+            program, _ = self._resolve_program()
+        except Exception:  # noqa: BLE001
+            program = None
+        for cam in (program.cameras if program is not None else []):
+            if cam.aim is None:
+                return cam.role
+        return "main"
 
     def attach_challenges(self, challenges: Any) -> None:
         """Challenge service hooks: due() for gating, evaluate()/commit() for challenge triggers."""
@@ -255,6 +273,8 @@ class StationServiceImpl:
         self._emit("status", self.status())
 
     def close(self) -> None:
+        if hasattr(self, "auto_trigger"):
+            self.auto_trigger.stop()
         with self._lock:
             pool, self._pool = self._pool, None
         if pool is not None:
@@ -294,6 +314,8 @@ class StationServiceImpl:
             "test_counters": _counters_view(self._store.kv_get(KV_TEST_COUNTERS)),
             "cycle_ms": _cycle_stats(cycle),
             "trial": self.trial(),
+            "auto_trigger": self.auto_trigger.status() if hasattr(self, "auto_trigger") else None,
+            "test_set": self.auto_select.test_set(),
             "last_result": last,
             "challenge": self._challenge_due() if self._challenges is not None else None,
             "ts": iso(self._clock()),
@@ -576,6 +598,8 @@ class StationServiceImpl:
                 self._audit.log("station.mode", user, {"from": old, "to": mode})
             if mode != "test":
                 self.clear_trial(user, f"station switched to {mode} mode")
+                if hasattr(self, "auto_trigger"):
+                    self.auto_trigger.pause(f"the station switched to {mode} mode")
         self._emit_status()
         return self.status()
 

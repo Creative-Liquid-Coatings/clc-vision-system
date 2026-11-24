@@ -35,6 +35,14 @@ IDENTIFY_TOOL_ID = "_identify"
 DEFAULTS: dict[str, Any] = {"enabled": False, "min_confidence": 0.6, "allow_in_production": False}
 USER = "auto-select"
 
+# Test set (night of 2026-11-23): in Test mode the station can tell apart a chosen set of programs on trial (drafts
+# allowed, e.g. the white and the black arch liner) and judge each part with the one that recognises it. Results stay
+# TEST results; every switch is an audited trial start by user "auto-identify". Production never uses the test set.
+KV_TEST_SET = "station.test_set"
+TEST_SET_USER = "auto-identify"
+TEST_SET_MAX = 8
+TEST_SET_DEFAULTS: dict[str, Any] = {"enabled": False, "programs": [], "min_confidence": 0.6}
+
 
 def normalise(raw: Any) -> dict[str, Any]:
     out = dict(DEFAULTS)
@@ -49,6 +57,29 @@ def normalise(raw: Any) -> dict[str, Any]:
     return out
 
 
+
+def normalise_test_set(raw: Any) -> dict[str, Any]:
+    """{"enabled": bool, "programs": [{"number", "revision"}, ...] (distinct numbers), "min_confidence": float}."""
+    out: dict[str, Any] = {"enabled": False, "programs": [], "min_confidence": TEST_SET_DEFAULTS["min_confidence"]}
+    if not isinstance(raw, dict):
+        return out
+    out["enabled"] = bool(raw.get("enabled", False))
+    try:
+        out["min_confidence"] = float(raw.get("min_confidence", out["min_confidence"]))
+    except (TypeError, ValueError):
+        pass
+    seen: set[int] = set()
+    for e in raw.get("programs") or []:
+        try:
+            number, revision = int(e["number"]), int(e["revision"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if number not in seen:
+            seen.add(number)
+            out["programs"].append({"number": number, "revision": revision})
+    return out
+
+
 @dataclass
 class Decision:
     action: str                                   # confirmed | switched | kept | refused
@@ -58,6 +89,8 @@ class Decision:
     identification: dict[str, Any] = field(default_factory=dict)
     min_confidence: float = 0.0
     time_ms: float = 0.0
+    kind: str = "auto_select"                     # auto_select (approved programs) | test_set (Test mode)
+    revision: int | None = None                   # test_set: the revision to put on trial
 
     def tool_result(self) -> ToolResult:
         ident = self.identification or {}
@@ -67,7 +100,8 @@ class Decision:
                   "program": self.program.number if self.program is not None else self.from_number,
                   "best_program": best.get("number"), "confidence": ident.get("confidence"),
                   "margin": ident.get("margin"), "min_confidence": self.min_confidence,
-                  "decided_by": ident.get("decided_by"), "candidates": cands, "time_ms": self.time_ms}
+                  "decided_by": ident.get("decided_by"), "candidates": cands, "time_ms": self.time_ms,
+                  "kind": self.kind}
         return ToolResult(tool_id=IDENTIFY_TOOL_ID, status=ToolStatus.REPORT_ONLY, gating=False,
                           values=values, message=self.text, time_ms=self.time_ms)
 
@@ -122,9 +156,89 @@ class AutoSelect:
                 out.append(active)
         return out
 
+    # ------------------------------------------------------------ test set (Test mode)
+    def test_set(self) -> dict[str, Any]:
+        return normalise_test_set(self._store.kv_get(KV_TEST_SET))
+
+    def update_test_set(self, patch: dict[str, Any], user: str, *, mode: str) -> dict[str, Any]:
+        """Change the test set. Roles are checked by the web layer; this checks the programs and the mode."""
+        unknown = sorted(set(patch) - set(TEST_SET_DEFAULTS))
+        if unknown:
+            raise ServiceError("test-set-invalid", f"Unknown setting(s): {', '.join(unknown)}.",
+                               "Use enabled, programs and min_confidence.")
+        new = normalise_test_set({**self.test_set(), **patch})
+        if not 0.0 < new["min_confidence"] <= 1.0:
+            raise ServiceError("test-set-invalid", "min_confidence must be above 0 and at most 1.",
+                               "0.6 is a sensible start; raise it if the parts look alike.")
+        if len(new["programs"]) > TEST_SET_MAX:
+            raise ServiceError("test-set-invalid", f"At most {TEST_SET_MAX} programs in the test set.",
+                               "Keep only the parts that run on this station today.")
+        for e in new["programs"]:
+            try:
+                prog = self._programs.get(e["number"], e["revision"])
+            except ServiceError as exc:
+                raise ServiceError("test-set-invalid", f"Program {e['number']} rev {e['revision']} does not exist.",
+                                   "Pick the programs from the list.") from exc
+            if not any(t.enabled and t.gating for t in prog.tools):
+                raise ServiceError("test-set-invalid", f"Program {prog.number} rev {prog.revision} has no enabled "
+                                   "gating checks.", "Finish the program in the Studio first.")
+        if new["enabled"]:
+            if mode == "production":
+                raise ServiceError("test-set-production", "Telling parts apart among test programs works in Test "
+                                   "mode only.", "Switch to Test mode; in Production the PLC selects the program.")
+            if len(new["programs"]) < 2:
+                raise ServiceError("test-set-invalid", "Pick at least two programs to tell apart.",
+                                   "For example the white and the black arch liner.")
+        old = self.test_set()
+        if new != old:
+            with self._store.transaction():
+                self._store.kv_set(KV_TEST_SET, new)
+                self._audit.log("station.test_set", user, {"from": old, "to": new})
+        return new
+
+    def _decide_test_set(self, program: Program, images: dict[str, np.ndarray], ts: dict[str, Any]) -> Decision:
+        started = time.perf_counter()
+        cands: list[Program] = []
+        revisions: dict[int, int] = {}
+        for e in ts["programs"]:
+            try:
+                prog = self._programs.get(e["number"], e["revision"])
+            except ServiceError:
+                continue
+            cands.append(prog)
+            revisions[prog.number] = prog.revision
+        d = Decision("kept", "", program.number, program, {}, ts["min_confidence"], kind="test_set")
+        if len(cands) < 2:
+            d.action = "refused"
+            d.text = f"Test set: fewer than two of its programs exist; program {program.number} judged the part."
+        else:
+            ident = self.identifier.identify(images, cands, prefer=program.number)
+            d.identification = ident
+            best = ident.get("best")
+            conf = float(ident.get("confidence") or 0.0)
+            if best is None:
+                d.text = f"Test set: {ident.get('text')} Program {program.number} judged the part."
+            elif int(best["number"]) == program.number and revisions.get(program.number) == program.revision:
+                d.action = "confirmed"
+                d.text = f"Test set: program {program.number} recognised the part (confidence {conf:.2f})."
+            elif conf < ts["min_confidence"]:
+                d.text = (f"Test set: best match program {best['number']} with confidence {conf:.2f}, below the "
+                          f"minimum {ts['min_confidence']:.2f}: program {program.number} judged the part.")
+            else:
+                d.action = "switched"
+                d.program = None
+                d.revision = revisions[int(best["number"])]
+                d.text = (f"Test set: switched from program {program.number} to program {best['number']} "
+                          f"({best.get('name')}), confidence {conf:.2f}.")
+        d.time_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        return d
+
     # ------------------------------------------------------------ trigger
     def decide(self, station: Any, program: Program, images: dict[str, np.ndarray], mode: str) -> Decision | None:
         """None when disabled. Otherwise the decision for this trigger (the switch itself is done by apply)."""
+        ts = self.test_set()
+        if ts["enabled"] and len(ts["programs"]) >= 2 and mode != "production":
+            return self._decide_test_set(program, images, ts)
         s = self.settings()
         if not s["enabled"]:
             return None
@@ -160,6 +274,21 @@ class AutoSelect:
         if decision.action != "switched":
             return None
         number = int((decision.identification.get("best") or {})["number"])
+        if decision.kind == "test_set":
+            try:
+                station.set_trial(number, int(decision.revision), TEST_SET_USER)
+                new, prog_reasons = station._resolve_program()
+                blocking = station._reasons(new, prog_reasons, purpose) if new is not None else ["not found"]
+            except ServiceError as exc:
+                blocking, new = [exc.message], None
+            if new is None or blocking or new.number != number:
+                why = "; ".join(getattr(b, "text", str(b)) for b in blocking) or "not loaded"
+                decision.action = "kept"
+                decision.text = (f"Test set: program {number} matched but cannot judge the part ({why}): program "
+                                 f"{decision.from_number} judged it.")
+                return None
+            decision.program = new
+            return new
         try:
             new = station.load_program(number, user=USER)
             blocking = station._reasons(new, [], purpose)
