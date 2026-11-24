@@ -1,20 +1,37 @@
-// Live view and camera settings for one camera (USB, network or GenICam), and "Add network camera".
-// The image is polled (GET /api/cameras/live/<serial>.jpg) a few times per second: no long-lived connection, nothing
-// stored. Settings are written immediately and read back; "Save to program" copies them into a draft revision.
+// Live view, setup helpers and camera settings for one camera (USB, network or GenICam), and "Add network camera".
+// The image is polled (GET /api/cameras/live/<serial>.jpg?w=<shown width>) at up to 10 fps: the server sends a preview
+// downscaled to the width shown, so a 4K camera stays smooth. Setup helpers for mounting and focusing the camera:
+// focus meter with peak hold (measured on the server on full-resolution pixels of the focus box), exposure histogram
+// with clipped highs / lows, framing grid and a "part fills x %" guide. Settings are written immediately and read back;
+// the video mode is remembered per camera; "Save to program" copies the settings into a draft revision.
 import { el, api, fmtNum, toast } from "/static/js/common.js";
-import { can, needRole, kv, button, act, dialog } from "/static/js/ui.js";
+import { can, needRole, kv, button, act, dialog, helpTip } from "/static/js/ui.js";
 
 const ORDER = ["ExposureTime", "Gain", "Brightness", "Contrast", "Gamma", "Saturation", "Sharpness",
   "WhiteBalanceTemperature", "BacklightCompensation", "Hue", "Focus", "Zoom", "Pan", "Tilt", "Iris", "Roll"];
+const PTZ = ["Pan", "Tilt", "Zoom", "Roll", "Iris"];
 const LABEL = { ExposureTime: "Exposure", WhiteBalanceTemperature: "White balance", BacklightCompensation: "Backlight comp." };
 const AUTO = { ExposureTime: "ExposureAuto", WhiteBalanceTemperature: "BalanceWhiteAuto", Focus: "FocusAuto", Gain: "GainAuto" };
+const BOX0 = { x: 0.35, y: 0.35, w: 0.3, h: 0.3 };
+const VIEW_FPS = 10;                       // live view cap: enough to aim and focus, light on CPU and network
+const PREFS = "clcv.live.helpers";
 
 function exposureText(v) {
   const s = Math.pow(2, v);
   return s >= 1 ? fmtNum(s, 1) + " s" : "1/" + Math.round(1 / s) + " s (" + fmtNum(s * 1000, 1) + " ms)";
 }
-
+function exposureShort(v) {
+  const s = Math.pow(2, v);
+  return s >= 1 ? fmtNum(s, 1) + " s" : fmtNum(s * 1000, s < 0.01 ? 1 : 0) + " ms";
+}
 function valueText(name, v) { return name === "ExposureTime" ? exposureText(v) : String(v); }
+function rangeText(name, c) { return name === "ExposureTime" ? exposureShort(c.min) + " .. " + exposureShort(c.max) : c.min + " .. " + c.max; }
+export function modeText(m) { return m && m.width ? m.width + "x" + m.height + " " + (m.pixel_format || "") + (m.fps ? " @ " + fmtNum(m.fps, 0) + " fps" : "") : "-"; }
+const sameMode = (a, b) => !!a && !!b && a.width === b.width && a.height === b.height && a.pixel_format === b.pixel_format;
+const cssVar = (name, dflt) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || dflt;
+
+function loadPrefs() { try { return JSON.parse(localStorage.getItem(PREFS) || "{}") || {}; } catch (e) { return {}; } }
+function savePrefs(p) { try { localStorage.setItem(PREFS, JSON.stringify(p)); } catch (e) { /* private mode: not remembered */ } }
 
 export function addNetworkCamera(onDone) {
   const url = el("input", { type: "url", placeholder: "http://192.168.1.50/snapshot.jpg", style: { width: "100%" } });
@@ -40,39 +57,186 @@ export function addNetworkCamera(onDone) {
 
 export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
   const serial = cam.identity.serial;
+  const enc = encodeURIComponent(serial);
   const title = (cam.identity.model || serial) + "  -  " + serial;
+  const prefs = loadPrefs();
+  const H = { grid: prefs.grid !== false, fill: !!prefs.fill, fillPct: Number(prefs.fillPct) || 60,
+    box: (prefs.boxes && prefs.boxes[serial]) || { ...BOX0 }, peak: 0, drag: null };
+  const q = new URLSearchParams(location.search);              // deep link: /cameras?live=<serial>&fill=60
+  if (q.get("fill")) { H.fill = true; H.fillPct = Number(q.get("fill")) || H.fillPct; }
+  const remember = () => { const p = loadPrefs(); p.grid = H.grid; p.fill = H.fill; p.fillPct = H.fillPct; p.boxes = { ...(p.boxes || {}), [serial]: H.box }; savePrefs(p); };
+
   const img = el("img", { class: "live-img", alt: "Live image from " + title });
-  const info = el("div", { class: "small muted" }, "Connecting to the camera...");
+  const ovl = el("canvas", { class: "live-ovl", "aria-label": "Drag on the image to draw the focus box" });
+  const stage = el("div", { class: "live-stage" }, img, ovl);
+  const info = el("div", { class: "live-stats" }, "Connecting to the camera...");
+  const camStats = el("div", { class: "live-stats" });
   const problem = el("div");
   const panel = el("div", { class: "stack" }, el("div", { class: "muted" }, "Reading camera settings..."));
-  let stop = false, paused = false, shown = 0, t0 = performance.now(), lastUrl = null;
+  let stop = false, paused = false, shown = 0, t0 = performance.now(), lastUrl = null, frameSize = null;
 
+  // ------------------------------------------------------------------ overlay: grid, focus box, fill guide
+  function draw() {
+    const w = img.clientWidth, h = img.clientHeight;
+    if (!w || !h) return;
+    const dpr = window.devicePixelRatio || 1;
+    if (ovl.width !== Math.round(w * dpr) || ovl.height !== Math.round(h * dpr)) { ovl.width = Math.round(w * dpr); ovl.height = Math.round(h * dpr); }
+    const g = ovl.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    g.lineWidth = 1;
+    if (H.grid) {
+      g.strokeStyle = cssVar("--text", "#e7eaee");
+      g.globalAlpha = 0.45;
+      g.beginPath();
+      for (const f of [1 / 3, 2 / 3]) { g.moveTo(w * f, 0); g.lineTo(w * f, h); g.moveTo(0, h * f); g.lineTo(w, h * f); }
+      g.stroke();
+      g.globalAlpha = 0.8;
+      g.beginPath(); g.moveTo(w / 2 - 14, h / 2); g.lineTo(w / 2 + 14, h / 2); g.moveTo(w / 2, h / 2 - 14); g.lineTo(w / 2, h / 2 + 14); g.stroke();
+      g.globalAlpha = 1;
+    }
+    if (H.fill) {
+      const f = Math.max(5, Math.min(100, H.fillPct)) / 100;
+      g.strokeStyle = cssVar("--accent", "#2d8cf0");
+      g.lineWidth = 2;
+      g.setLineDash([8, 6]);
+      g.strokeRect(w * (1 - f) / 2, h * (1 - f) / 2, w * f, h * f);
+      g.setLineDash([]);
+      label(g, "part fills " + Math.round(f * 100) + " %", w * (1 - f) / 2 + 4, h * (1 - f) / 2 + 4, cssVar("--accent", "#2d8cf0"));
+    }
+    const b = H.drag && H.drag.box ? H.drag.box : H.box;
+    g.strokeStyle = cssVar("--warn", "#f59e0b");
+    g.lineWidth = 2;
+    g.strokeRect(b.x * w, b.y * h, b.w * w, b.h * h);
+    label(g, "focus", b.x * w + 4, b.y * h + 4, cssVar("--warn", "#f59e0b"));
+  }
+  function label(g, text, x, y, color) {
+    g.font = "600 12px " + cssVar("--font", "sans-serif");
+    const tw = g.measureText(text).width;
+    g.fillStyle = cssVar("--bg", "#14171b");
+    g.globalAlpha = 0.7; g.fillRect(x - 2, y - 1, tw + 8, 17); g.globalAlpha = 1;
+    g.fillStyle = color; g.textBaseline = "top"; g.fillText(text, x + 2, y + 2);
+  }
+  const at = (e) => { const r = ovl.getBoundingClientRect(); return { x: Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)), y: Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)) }; };
+  ovl.addEventListener("pointerdown", (e) => { if (!can("technician")) return; H.drag = { from: at(e), box: null }; ovl.setPointerCapture(e.pointerId); });
+  ovl.addEventListener("pointermove", (e) => {
+    if (!H.drag) return;
+    const p = at(e), a = H.drag.from;
+    H.drag.box = { x: Math.min(a.x, p.x), y: Math.min(a.y, p.y), w: Math.abs(p.x - a.x), h: Math.abs(p.y - a.y) };
+    draw();
+  });
+  ovl.addEventListener("pointerup", () => {
+    const b = H.drag && H.drag.box;
+    H.drag = null;
+    if (b && b.w > 0.02 && b.h > 0.02) { H.box = b; H.peak = 0; remember(); measure(); }
+    draw();
+  });
+  img.addEventListener("load", draw);
+  window.addEventListener("resize", draw);
+
+  // ------------------------------------------------------------------ live image (downscaled on the server, fps cap)
+  function wantWidth() {
+    const shownW = (stage.clientWidth || 960) * (window.devicePixelRatio || 1);
+    return Math.max(320, Math.min(1600, Math.ceil(shownW / 160) * 160));
+  }
   async function tick() {
     if (stop) return;
     if (paused) { setTimeout(tick, 300); return; }
+    const started = performance.now();
     try {
-      const res = await fetch("/api/cameras/live/" + encodeURIComponent(serial) + ".jpg?w=1280&t=" + Date.now(), { cache: "no-store" });
+      const res = await fetch("/api/cameras/live/" + enc + ".jpg?w=" + wantWidth() + "&q=72&t=" + Date.now(), { cache: "no-store" });
       if (!res.ok) {
         const b = await res.json().catch(() => ({}));
-        problem.replaceChildren(el("div", { class: "banner ng" }, el("strong", {}, b.message || ("No image (HTTP " + res.status + ")")),
-          b.action ? el("div", {}, b.action) : null));
+        problem.replaceChildren(el("div", { class: "banner ng" }, el("div", {}, el("strong", {}, b.message || ("No image (HTTP " + res.status + ")")),
+          b.action ? el("div", {}, b.action) : null)));
         info.textContent = "No image - retrying every 2 s";
         setTimeout(tick, 2000);
         return;
       }
       const url = URL.createObjectURL(await res.blob());
-      img.onload = () => { if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = url; };
+      img.onload = () => { if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = url; draw(); };
       img.src = url;
       problem.replaceChildren();
       shown++;
+      frameSize = res.headers.get("X-Frame-Size") || frameSize;
       const dt = (performance.now() - t0) / 1000;
-      info.textContent = (res.headers.get("X-Frame-Size") || "") + "  -  frame " + res.headers.get("X-Frame-Id") +
+      info.textContent = (frameSize || "") + "  -  frame " + res.headers.get("X-Frame-Id") +
         "  -  image age " + res.headers.get("X-Frame-Age-Ms") + " ms  -  view " + fmtNum(shown / Math.max(dt, 0.001), 1) + " fps";
       if (dt > 5) { t0 = performance.now(); shown = 0; }
     } catch (err) { info.textContent = "Live view error: " + err; }
-    setTimeout(tick, 120);
+    setTimeout(tick, Math.max(15, 1000 / VIEW_FPS - (performance.now() - started)));
   }
 
+  // ------------------------------------------------------------------ setup helpers (focus meter, exposure)
+  const focusNum = el("div", { class: "focus-num" }, "-");
+  const fill = el("div", { class: "fill" });
+  const peakMark = el("div", { class: "peak" });
+  const peakText = el("span", { class: "small muted" }, "Peak -");
+  const hist = el("canvas", { class: "hist", width: "256", height: "72", "aria-label": "Brightness histogram" });
+  const clips = el("div", { class: "clip-row" });
+  const hint = el("div", { class: "helper-hint" });
+  const resetPeak = button("Reset peak", () => { H.peak = 0; measure(); });
+  const focusCard = el("div", { class: "helper" },
+    el("div", { class: "helper-head" }, el("strong", {}, "Focus"), el("div", { class: "row gap-s" }, peakText, resetPeak,
+      helpTip("", "Sharpness of the orange focus box, measured on the full camera image. Turn the lens ring slowly: the number rises, peaks, then falls. ",
+        "Stop where the bar turns green (within 5 % of the peak). Drag on the image to move the box onto the label or edge that must be sharp."))),
+    focusNum, el("div", { class: "meter-bar" }, fill, peakMark));
+  const exposureCard = el("div", { class: "helper" },
+    el("div", { class: "helper-head" }, el("strong", {}, "Exposure"), helpTip("", "Brightness histogram of the whole image: dark on the left, bright on the right. ",
+      "Clipped highs (pure white) hide white paint and labels; clipped lows (pure black) hide black parts. Keep both near 0 %.")),
+    hist, clips, hint);
+
+  function drawHist(bins) {
+    const g = hist.getContext("2d");
+    const w = hist.width, h = hist.height, n = bins.length, bw = w / n;
+    g.clearRect(0, 0, w, h);
+    bins.forEach((v, i) => {
+      g.fillStyle = (i <= 1 || i >= n - 2) ? cssVar("--ng", "#ef4444") : cssVar("--muted", "#9aa5b1");
+      const bh = Math.max(v > 0 ? 1 : 0, Math.round(v * (h - 2)));
+      g.fillRect(i * bw, h - bh, Math.max(1, bw - 1), bh);
+    });
+  }
+  let measuring = false;
+  async function measure() {
+    if (measuring || stop) return;
+    measuring = true;
+    try {
+      const b = H.box;
+      const r = await api("GET", "/api/cameras/" + enc + "/assist?x=" + b.x.toFixed(4) + "&y=" + b.y.toFixed(4) + "&w=" + b.w.toFixed(4) + "&h=" + b.h.toFixed(4), undefined, { quiet: true });
+      H.peak = Math.max(H.peak, r.focus);
+      const scale = Math.max(H.peak * 1.1, r.focus, 1e-9);
+      const good = H.peak > 0 && r.focus >= 0.95 * H.peak;
+      focusNum.textContent = fmtNum(r.focus, r.focus >= 100 ? 0 : 1);
+      focusNum.classList.toggle("good", good);
+      fill.style.width = (100 * r.focus / scale).toFixed(1) + "%";
+      fill.classList.toggle("good", good);
+      peakMark.style.left = (100 * H.peak / scale).toFixed(1) + "%";
+      peakText.textContent = "Peak " + fmtNum(H.peak, H.peak >= 100 ? 0 : 1);
+      drawHist(r.histogram || []);
+      clips.replaceChildren(
+        el("span", { class: r.clipped_high_pct > 2 ? "bad" : "" }, "Highs clipped " + fmtNum(r.clipped_high_pct, 1) + " %"),
+        el("span", { class: r.clipped_low_pct > 10 ? "bad" : "" }, "Lows clipped " + fmtNum(r.clipped_low_pct, 1) + " %"),
+        el("span", { class: "muted" }, "Mean " + fmtNum(r.mean, 0)));
+      hint.textContent = r.hint || "";
+    } catch (err) { hint.textContent = "Helpers paused: " + (err.message || err); }
+    finally { measuring = false; }
+  }
+  const helperTimer = setInterval(() => { if (!paused) measure(); }, 350);
+
+  // ------------------------------------------------------------------ toolbar
+  const gridBox = el("input", { type: "checkbox" }); gridBox.checked = H.grid;
+  gridBox.addEventListener("change", () => { H.grid = gridBox.checked; remember(); draw(); });
+  const fillBox = el("input", { type: "checkbox" }); fillBox.checked = H.fill;
+  const fillPct = el("input", { type: "number", min: "5", max: "100", step: "5", value: String(H.fillPct), "aria-label": "Part fills percent" });
+  fillBox.addEventListener("change", () => { H.fill = fillBox.checked; remember(); draw(); });
+  fillPct.addEventListener("input", () => { H.fillPct = Number(fillPct.value) || 60; H.fill = true; fillBox.checked = true; remember(); draw(); });
+  const centre = button("Centre box", () => { H.box = { ...BOX0 }; H.peak = 0; remember(); draw(); measure(); });
+  const pause = button("Pause", (e, b) => { paused = !paused; b.textContent = paused ? "Resume" : "Pause"; });
+  const tools = el("div", { class: "live-tools" }, el("label", {}, gridBox, "Grid"),
+    el("label", {}, fillBox, "Part fills"), el("span", { class: "row gap-s" }, fillPct, "%"), centre, pause,
+    el("span", { class: "small muted" }, "Drag on the image to draw the focus box"));
+
+  // ------------------------------------------------------------------ settings panel
   let pending = {}, timer = null;
   function queue(features) {
     Object.assign(pending, features);
@@ -80,7 +244,9 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     timer = setTimeout(async () => {
       const send = pending; pending = {};
       try {
-        const r = await api("POST", "/api/cameras/" + encodeURIComponent(serial) + "/controls", { features: send }, { quiet: true });
+        const r = await api("POST", "/api/cameras/" + enc + "/controls", { features: send }, { quiet: true });
+        const unsupported = (r.read_back && r.read_back._unsupported) || [];
+        if (unsupported.length) toast("Not supported by this camera: " + unsupported.join(", "), "info");
         if (!r.ok) toast(r.mismatches.map((m) => m.feature + ": asked " + m.requested + ", camera reports " + m.read_back).join("; "), "warn");
         renderPanel(r.controls);
       } catch (err) { toast("Setting not written: " + (err.message || err), "error", err.action || ""); }
@@ -101,34 +267,74 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
       auto.disabled = !tech;
       auto.addEventListener("change", () => { slider.disabled = auto.checked; queue({ [AUTO[name]]: auto.checked ? "Continuous" : "Off" }); });
     }
-    return el("div", { class: "ctl-row", title: "range " + c.min + " .. " + c.max + ", default " + valueText(name, c.default) },
-      el("span", {}, LABEL[name] || name), slider, out, auto ? el("label", { class: "small" }, auto, " auto") : el("span"));
+    return el("div", { class: "ctl-row", title: "range " + rangeText(name, c) + ", default " + valueText(name, c.default) },
+      el("span", { class: "ctl-name" }, LABEL[name] || name, el("small", {}, rangeText(name, c))), slider, out,
+      auto ? el("label", { class: "small" }, auto, " auto") : el("span"));
+  }
+
+  function modeRow(info) {
+    const modes = info.modes || [];
+    const fmt = info.format || {};
+    if (info.mode_selectable && modes.length) {
+      const best = info.best_mode;
+      const sel = el("select", { "aria-label": "Video mode" },
+        el("option", { value: "auto" }, "Auto - best: " + modeText(best)),
+        modes.map((m, i) => el("option", { value: String(i) }, modeText(m))));
+      const pref = info.preferred_mode;
+      sel.value = pref ? String(Math.max(0, modes.findIndex((m) => sameMode(m, pref)))) : "auto";
+      sel.disabled = !can("technician");
+      sel.addEventListener("change", async () => {
+        const m = sel.value === "auto" ? null : modes[Number(sel.value)];
+        sel.disabled = true;
+        toast("Switching the camera to " + (m ? modeText(m) : "its best mode") + " (a few seconds)...", "info");
+        try {
+          const r = await api("POST", "/api/cameras/" + enc + "/mode", m ? { width: m.width, height: m.height, pixel_format: m.pixel_format } : { auto: true });
+          toast("Video mode: " + r.target_text + (r.auto ? " (auto)" : " (remembered for this camera)"), "ok");
+        } catch (err) { /* api() showed it */ }
+        loadPanel();
+      });
+      return [["Video mode", sel], ["Active", el("span", { class: "cam-mode" }, modeText(info.active_mode || fmt))]];
+    }
+    if (modes.length) {                        // other drivers: write the mode as settings (not remembered)
+      const sel = el("select", { "aria-label": "Video mode" }, modes.map((m, i) => {
+        const o = el("option", { value: String(i) }, modeText(m));
+        if (m.width === fmt.width && m.height === fmt.height && m.pixel_format === fmt.pixel_format) o.selected = true;
+        return o;
+      }));
+      sel.disabled = !can("technician");
+      sel.addEventListener("change", () => { const m = modes[Number(sel.value)]; queue({ AcquisitionFrameRate: m.fps, Width: m.width, Height: m.height, PixelFormat: m.pixel_format }); });
+      return [["Video mode", sel]];
+    }
+    return [["Video mode", fmt.width ? fmt.width + " x " + fmt.height : "-"]];
+  }
+
+  function statsText(info) {
+    const t = info.timing || {};
+    const parts = [];
+    if (t.fps) parts.push("camera " + fmtNum(t.fps, 1) + " fps");
+    if (t.grabs) parts.push("trigger to fresh frame " + fmtNum(t.avg_ms, 0) + " ms avg, " + fmtNum(t.max_ms, 0) + " ms max (" + t.grabs + " grabs)");
+    if (info.reconnects) parts.push(info.reconnects + " reconnect(s)");
+    camStats.textContent = parts.join("  -  ");
   }
 
   function renderPanel(info) {
+    const caps = info.capabilities || null;
     const ctl = info.controls || {};
-    const names = ORDER.filter((n) => ctl[n]).concat(Object.keys(ctl).filter((n) => !ORDER.includes(n)));
-    const fmt = info.format || {};
-    const modes = info.modes || [];
-    const modeSel = el("select", { "aria-label": "Video mode" }, modes.map((m, i) => {
-      const o = el("option", { value: String(i) }, m.pixel_format + "  " + m.width + " x " + m.height + "  @ " + m.fps + " fps");
-      if (m.width === fmt.width && m.height === fmt.height && m.pixel_format === fmt.pixel_format) o.selected = true;
-      return o;
-    }));
-    modeSel.disabled = !can("technician") || !modes.length;
-    modeSel.addEventListener("change", () => {
-      const m = modes[Number(modeSel.value)];
-      queue({ AcquisitionFrameRate: m.fps, Width: m.width, Height: m.height, PixelFormat: m.pixel_format });
-    });
+    let names = ORDER.filter((n) => ctl[n]).concat(Object.keys(ctl).filter((n) => !ORDER.includes(n)));
+    if (caps && !caps.ptz) names = names.filter((n) => !PTZ.includes(n));         // fixed camera: no pan / tilt / zoom
+    const notes = [];
+    if (caps && !caps.ptz) notes.push("Fixed camera: no pan, tilt or zoom.");
+    if (caps && !caps.focus) notes.push("Focus is set on the lens (no focus motor).");
     const defaults = button("Defaults", () => {
       const f = {};
       for (const n of names) { f[n] = n === "ExposureTime" ? Math.pow(2, ctl[n].default) * 1e6 : ctl[n].default; if (AUTO[n] && ctl[n].auto_capable) f[AUTO[n]] = "Continuous"; }
       queue(f);
     }, { disabled: !can("technician") || !names.length, why: needRole("technician") });
+    statsText(info);
     panel.replaceChildren(...[
-      kv([["Camera", (info.model || "") + (info.driver_id ? "  (" + info.driver_id + ")" : "")],
-        ["Video mode", modes.length ? modeSel : (fmt.width ? fmt.width + " x " + fmt.height : "-")],
+      kv([["Camera", (info.model || "") + (info.driver_id ? "  (" + info.driver_id + ")" : "")], ...modeRow(info),
         ["Frames received", String(info.frames ?? "-")]]),
+      notes.length ? el("div", { class: "cap-note" }, notes.join(" ")) : null,
       names.length ? el("div", { class: "stack-s" }, names.map((n) => controlRow(n, ctl[n])))
         : el("div", { class: "muted" }, info.note || "This camera has no adjustable settings here."),
       names.length ? el("div", { class: "row gap-s" }, defaults) : null,
@@ -136,45 +342,51 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
   }
 
   async function loadPanel() {
-    try { renderPanel(await api("GET", "/api/cameras/" + encodeURIComponent(serial) + "/controls", undefined, { quiet: true })); }
-    catch (err) { panel.replaceChildren(el("div", { class: "banner ng" }, el("strong", {}, err.message || String(err)), err.action ? el("div", {}, err.action) : null)); }
+    try { renderPanel(await api("GET", "/api/cameras/" + enc + "/controls", undefined, { quiet: true })); }
+    catch (err) { panel.replaceChildren(el("div", { class: "banner ng" }, el("div", {}, el("strong", {}, err.message || String(err)), err.action ? el("div", {}, err.action) : null))); }
   }
+  const statsTimer = setInterval(async () => {
+    if (paused || stop) return;
+    try { statsText(await api("GET", "/api/cameras/" + enc + "/controls", undefined, { quiet: true })); } catch (err) { /* shown by the image loop */ }
+  }, 5000);
 
   const roleIn = el("input", { type: "text", value: "main", size: "8", "aria-label": "Station role" });
   const useBtn = button("Use for this role", async (e, b) => {
     const role = roleIn.value.trim() || "main";
     const current = bindings.find((x) => x.role === role);
     if (current && current.serial === serial) { toast("Already bound to role " + role, "info"); return; }
-    const path = current ? "/api/cameras/accept-replacement" : "/api/cameras/bind";
-    const r = await act(b, () => api("POST", path, { role, serial }), "Role " + role + " now uses " + (cam.identity.model || serial));
+    const r = await act(b, () => api("POST", "/api/cameras/use-for-station", { role, serial }), "Role " + role + " now uses " + (cam.identity.model || serial) + " (PENDING, Test mode)");
     if (r) onChange();
-  }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
+  }, { kind: "primary", disabled: !can("engineer"), why: needRole("engineer") });
   const progIn = el("input", { type: "number", min: "0", max: "999", placeholder: "program", style: { width: "6em" }, "aria-label": "Program number" });
   const saveBtn = button("Save settings to program", async (e, b) => {
     const n = Number(progIn.value);
     if (!progIn.value || !Number.isInteger(n)) { toast("Enter the program number first", "warn"); return; }
-    const r = await act(b, () => api("POST", "/api/cameras/" + encodeURIComponent(serial) + "/save-to-program", { program_number: n, role: roleIn.value.trim() || "main" }));
+    const r = await act(b, () => api("POST", "/api/cameras/" + enc + "/save-to-program", { program_number: n, role: roleIn.value.trim() || "main" }));
     if (r) toast("Saved to P" + r.program.number + " r" + r.program.revision + " (" + r.program.state + "): " + Object.keys(r.features).length + " settings", "ok");
   }, { disabled: !can("engineer"), why: needRole("engineer") });
-  const pause = button("Pause", (e, b) => { paused = !paused; b.textContent = paused ? "Resume" : "Pause"; });
 
   const body = el("div", { class: "live-grid" },
-    el("div", { class: "stack-s" }, problem, img, info),
-    el("div", { class: "stack" }, panel,
+    el("div", { class: "stack-s" }, problem, tools, stage, info, camStats),
+    el("div", { class: "stack" }, focusCard, exposureCard, panel,
       el("div", { class: "stack-s" }, el("strong", {}, "Station role"),
         el("div", { class: "row gap-s wrap" }, roleIn, useBtn),
-        el("div", { class: "small muted" }, "A new or swapped camera starts PENDING. Test mode runs on it right away; Production needs an industrial camera that is calibrated, challenged and verified.")),
+        el("div", { class: "small muted" }, "The camera starts PENDING: Test mode runs on it right away; Production needs a qualified industrial camera.")),
       el("div", { class: "stack-s" }, el("strong", {}, "Program camera settings"),
         el("div", { class: "row gap-s wrap" }, progIn, saveBtn),
         el("div", { class: "small muted" }, "Copies the settings shown here into the program's camera role as a draft revision."))));
-  const dlg = dialog("Live view - " + title, body, [pause]);
+  const dlg = dialog("Live view - " + title, body, []);
   dlg.classList.add("wide");
   dlg.addEventListener("close", () => {
     stop = true;
+    clearInterval(helperTimer);
+    clearInterval(statsTimer);
+    window.removeEventListener("resize", draw);
     if (lastUrl) URL.revokeObjectURL(lastUrl);
-    if (!bindings.some((x) => x.serial === serial)) api("POST", "/api/cameras/" + encodeURIComponent(serial) + "/release", undefined, { quiet: true }).catch(() => {});
+    if (!bindings.some((x) => x.serial === serial)) api("POST", "/api/cameras/" + enc + "/release", undefined, { quiet: true }).catch(() => {});
   });
   tick();
   loadPanel();
+  measure();
   return dlg;
 }

@@ -6,9 +6,17 @@ the SHA-1 of the device path, so it stays the same when indices move and changes
 USB port. It is still WEAK (many webcams have no serial number), so a UVC camera can never pass production:
 identity WEAK, production_allowed False, frames NON_PRODUCTION (lane 14 section 2.8). Test mode accepts them.
 
-Streaming: an opened camera runs a reader thread that keeps the newest frame. grab() returns the second frame that
-arrives after the call, so the image was exposed after the trigger, never a stale buffer; the live view reads the
-newest frame without waiting. Opening fails with CameraUnavailableError when another program holds the camera
+Streaming: an opened camera runs a reader thread that keeps the newest frame (and drains the driver, so nothing
+queues up; CAP_PROP_BUFFERSIZE 1 is requested too). grab() returns the second frame that arrives after the call, so
+the image was exposed after the trigger, never a stale buffer; each grab records its trigger-to-frame time
+(frame.meta trigger_to_frame_ms, fresh, frames_waited; timing() for the Cameras page). The live view reads the
+newest frame without waiting.
+
+Video mode (night 2): a camera opens in its best useful mode, choose_mode(): the highest resolution offered as MJPG
+at >= 5 fps, else the highest-resolution YUY2 mode; a mode chosen on the Cameras page (set_preferred_mode) wins.
+A fixed camera: features it does not have (Pan/Tilt/Zoom/Iris on a fixed lens, Focus without a motor, a video mode
+it does not offer, names DirectShow does not know) are not written and are reported in read_back["_unsupported"]
+instead of as mismatches, so a program made for another camera still runs its cycle. Opening fails with CameraUnavailableError when another program holds the camera
 (DirectShow allows one streaming client per camera).
 
 Fallback (no comtypes, or a capture factory injected by tests): probing indices with the old identity, hash of
@@ -222,6 +230,92 @@ def serial_for_path(path: str) -> str:
     return "UVC-" + hashlib.sha1(path.lower().encode("utf-8")).hexdigest()[:10]
 
 
+MIN_USEFUL_FPS = 5.0
+"""The best useful mode must stream at least this fast: slower modes make the live view and triggers sluggish."""
+PTZ_FEATURES = ("Pan", "Tilt", "Roll", "Zoom", "Iris")
+BUILTIN_NAME = ("integrated", "built-in", "builtin", "internal", " ir camera", "front camera", "rear camera")
+
+
+def mode_text(mode: Mapping[str, Any] | None) -> str:
+    if not mode:
+        return "-"
+    fps = mode.get("fps") or 0
+    return f"{mode.get('width')}x{mode.get('height')} {mode.get('pixel_format')} @ {float(fps):g} fps"
+
+
+def _same_mode(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    return (int(a.get("width") or 0) == int(b.get("width") or 0) and int(a.get("height") or 0) == int(b.get("height") or 0)
+            and _FOURCC_ALIASES.get(str(a.get("pixel_format")), str(a.get("pixel_format")))
+            == _FOURCC_ALIASES.get(str(b.get("pixel_format")), str(b.get("pixel_format"))))
+
+
+def choose_mode(modes: Iterable[Mapping[str, Any]], preferred: Mapping[str, Any] | None = None,
+                min_fps: float = MIN_USEFUL_FPS) -> dict[str, Any] | None:
+    """The video mode a USB camera is opened with.
+
+    preferred (the per-camera choice made on the Cameras page) wins when the camera offers it: the exact mode, else
+    the same size in the best pixel format. Otherwise the best useful mode: the highest resolution offered as MJPG at
+    min_fps or more (MJPG is compressed, so high resolutions still stream fast over USB 2); when there is none, the
+    highest-resolution YUY2 mode (uncompressed: the best image, but slow at high resolution); else the largest mode.
+    Ties go to the higher frame rate.
+    """
+    items = [dict(m) for m in modes if m and int(m.get("width") or 0) > 0 and int(m.get("height") or 0) > 0]
+    if not items:
+        return None
+
+    def rank(m: Mapping[str, Any]) -> tuple[int, float]:
+        return int(m["width"]) * int(m["height"]), float(m.get("fps") or 0.0)
+
+    if preferred:
+        exact = [m for m in items if _same_mode(m, preferred)]
+        if exact:
+            return max(exact, key=rank)
+        same_size = [m for m in items if int(m["width"]) == int(preferred.get("width") or 0)
+                     and int(m["height"]) == int(preferred.get("height") or 0)]
+        if same_size:
+            mjpg = [m for m in same_size if m.get("pixel_format") == "MJPG"]
+            return max(mjpg or same_size, key=lambda m: float(m.get("fps") or 0.0))
+    fast_mjpg = [m for m in items if m.get("pixel_format") == "MJPG" and float(m.get("fps") or 0.0) >= min_fps]
+    if fast_mjpg:
+        return max(fast_mjpg, key=rank)
+    yuy2 = [m for m in items if _FOURCC_ALIASES.get(str(m.get("pixel_format")), str(m.get("pixel_format"))) == "YUY2"]
+    if yuy2:
+        return max(yuy2, key=rank)
+    return max(items, key=rank)
+
+
+def mode_features(mode: Mapping[str, Any]) -> dict[str, Any]:
+    """A video mode as profile features (the order apply_uvc_profile writes them in is fixed by PROPS)."""
+    out: dict[str, Any] = {}
+    if mode.get("fps"):
+        out["AcquisitionFrameRate"] = float(mode["fps"])
+    out.update(Width=int(mode["width"]), Height=int(mode["height"]))
+    if mode.get("pixel_format") in ("MJPG", "YUY2", "NV12"):
+        out["PixelFormat"] = mode["pixel_format"]
+    return out
+
+
+def looks_builtin(name: str | None) -> bool:
+    """A laptop's own camera (never the camera someone just plugged in for the station)."""
+    low = f" {(name or '').lower()} "
+    return any(word in low for word in BUILTIN_NAME)
+
+
+def capabilities(controls: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    """What a camera can adjust, from its DirectShow control list. A control whose range is a single value is
+    reported as fixed (cheap UVC chips list Zoom 0..0 or Pan 0..0)."""
+    def adjustable(name: str) -> bool:
+        c = controls.get(name) or {}
+        return bool(c) and int(c.get("max", 0)) > int(c.get("min", 0))
+
+    ptz = [n for n in PTZ_FEATURES if adjustable(n)]
+    return {"ptz": bool([n for n in ("Pan", "Tilt", "Zoom") if adjustable(n)]), "ptz_controls": ptz,
+            "focus": adjustable("Focus"), "autofocus": bool((controls.get("Focus") or {}).get("auto_capable")),
+            "exposure": adjustable("ExposureTime"), "gain": adjustable("Gain"),
+            "white_balance": adjustable("WhiteBalanceTemperature"),
+            "fixed": sorted(n for n, c in controls.items() if not adjustable(n))}
+
+
 class UVCStreamHandle:
     """An opened USB camera with a reader thread (newest frame always available, fresh frames on grab)."""
 
@@ -259,6 +353,9 @@ class UVCStreamHandle:
         self._applied: AppliedSettings | None = None
         self._run = False
         self._thread: threading.Thread | None = None
+        self._arrivals: list[float] = []             # monotonic arrival times of the last frames (measured fps)
+        self._grab_ms: list[float] = []              # trigger-to-frame times of the last grabs
+        self._ctl_cache: dict[str, dict[str, Any]] | None = None
         self._start_reader()
 
     @property
@@ -289,6 +386,8 @@ class UVCStreamHandle:
             if ok and image is not None and getattr(image, "size", 0):
                 with self._cond:
                     self._img, self._img_ns, self._seq = image, time.time_ns(), self._seq + 1
+                    self._arrivals.append(time.monotonic())
+                    del self._arrivals[:-30]
                     self._fails = 0
                     self._error = ""
                     self._last_ok = time.monotonic()
@@ -337,6 +436,7 @@ class UVCStreamHandle:
             except Exception as exc:  # noqa: BLE001 - frames in the default mode are better than none
                 log.warning("USB camera %s: video mode not restored after reconnect: %s", self._name, exc)
         self._cap, self._index = cap, index
+        self._ctl_cache = None
         self._backoff, self._next_try = self.FIRST_BACKOFF_S, 0.0
         self._last_ok = time.monotonic() + self.START_GRACE_S
         self._reconnects += 1
@@ -370,16 +470,26 @@ class UVCStreamHandle:
     def grab(self, timeout_ms: int = 1000) -> Frame:
         if self._closed:
             raise RuntimeError(f"camera handle {self.identity.serial} is closed")
-        deadline = time.monotonic() + max(0.1, timeout_ms / 1000.0)
+        t0 = time.monotonic()
+        t0_ns = time.time_ns()
+        deadline = t0 + max(0.1, timeout_ms / 1000.0)
         with self._cond:
-            target = self._seq + self.FRESH_FRAMES
+            start = self._seq
+            target = start + self.FRESH_FRAMES
             while self._seq < target:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     break
                 self._cond.wait(left)
             if self._seq >= target and self._img is not None:
-                return self._frame(self._img, self._seq, self._img_ns)
+                took = (time.monotonic() - t0) * 1000.0
+                self._grab_ms.append(took)
+                del self._grab_ms[:-50]
+                frame = self._frame(self._img, self._seq, self._img_ns)
+                # proof of freshness: the frame arrived after the trigger and FRESH_FRAMES frames were skipped
+                frame.meta.update(trigger_to_frame_ms=round(took, 1), fresh=self._img_ns > t0_ns,
+                                  frames_waited=self._seq - start)
+                return frame
             error = self._error or f"no new frame within {timeout_ms} ms"
         settings_hash = self._applied.settings_sha256 if self._applied else None
         return failed_frame(self.identity.serial, FrameStatus.TIMEOUT, f"{self._name}: {error}", frame_id=self._seq,
@@ -399,32 +509,121 @@ class UVCStreamHandle:
     # ------------------------------------------------------------------ settings
     def current_format(self) -> dict[str, Any]:
         with self._lock:
-            fourcc = _decode("PixelFormat", self._cap.get(cv2.CAP_PROP_FOURCC))
-            return {"pixel_format": fourcc, "width": int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
-                    "height": int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), "fps": float(self._cap.get(cv2.CAP_PROP_FPS))}
+            return self._format_now()
+
+    def _format_now(self) -> dict[str, Any]:
+        """The capture's current mode; the caller holds self._lock."""
+        fourcc = _decode("PixelFormat", self._cap.get(cv2.CAP_PROP_FOURCC))
+        return {"pixel_format": fourcc, "width": int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                "height": int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), "fps": float(self._cap.get(cv2.CAP_PROP_FPS))}
+
+    def measured_fps(self) -> float | None:
+        with self._cond:
+            arr = list(self._arrivals)
+        if len(arr) < 3 or time.monotonic() - arr[-1] > 2.0:
+            return None
+        span = arr[-1] - arr[0]
+        return round((len(arr) - 1) / span, 1) if span > 0 else None
+
+    def timing(self) -> dict[str, Any]:
+        """Trigger-to-frame statistics of the last grabs (milliseconds) and the measured stream rate."""
+        with self._cond:
+            g = list(self._grab_ms)
+        return {"grabs": len(g), "last_ms": round(g[-1], 1) if g else None,
+                "avg_ms": round(sum(g) / len(g), 1) if g else None, "max_ms": round(max(g), 1) if g else None,
+                "fps": self.measured_fps(), "fresh_frames": self.FRESH_FRAMES}
+
+    def _device_controls(self, refresh: bool = False) -> dict[str, dict[str, Any]] | None:
+        """The camera's control list (cached; None when it cannot be read, so nothing is called unsupported)."""
+        if self._ctl_cache is None or refresh:
+            try:
+                ctl = dshow.get_controls(self._path)
+            except Exception:  # noqa: BLE001
+                return None
+            self._ctl_cache = dict(ctl) if ctl else None
+        return self._ctl_cache
 
     def controls(self) -> dict[str, Any]:
         try:
             ctl = dshow.get_controls(self._path)
             err = ""
+            if ctl:
+                self._ctl_cache = dict(ctl)
         except Exception as exc:  # noqa: BLE001
             ctl, err = {}, f"{type(exc).__name__}: {exc}"
         with self._cond:
             age = (time.time_ns() - self._img_ns) / 1e6 if self._img is not None else None
             frames = self._seq
-        return {"device": self._name, "path": self._path, "modes": self._modes, "format": self.current_format(),
-                "controls": ctl, "error": err or self._error, "frames": frames,
+        fmt = self.current_format()
+        active = next((m for m in self._modes if _same_mode(m, fmt)), None)
+        caps = capabilities(ctl)
+        # a fixed camera: pan / tilt / zoom are not offered at all (and single-value ranges are not adjustable)
+        shown = {k: v for k, v in ctl.items() if k not in caps["fixed"]}
+        return {"device": self._name, "path": self._path, "modes": self._modes, "format": fmt,
+                "active_mode": active or {"pixel_format": fmt.get("pixel_format"), "width": fmt.get("width"),
+                                          "height": fmt.get("height"), "fps": fmt.get("fps")},
+                "best_mode": choose_mode(self._modes), "controls": shown, "capabilities": caps,
+                "error": err or self._error, "frames": frames, "timing": self.timing(),
                 "last_frame_age_ms": round(age, 1) if age is not None else None, "reconnects": self._reconnects}
+
+    def _split_unsupported(self, fmt: dict[str, Any], ctl: dict[str, Any],
+                           other: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+        """Features this camera does not have (a fixed camera asked for Pan/Tilt/Zoom, a fixed-focus lens asked for
+        Focus, a video mode it does not offer) are not written and not counted as mismatches: they are reported as
+        not supported, so a program made for another camera still runs its cycle. Only decided when the camera's
+        control list (and mode list) is known; otherwise everything is written and read back as before."""
+        unsupported = sorted(other)
+        if fmt and self._modes:
+            cur = self._format_now()
+            want = {"width": fmt.get("Width", cur.get("width")), "height": fmt.get("Height", cur.get("height")),
+                    "pixel_format": fmt.get("PixelFormat", cur.get("pixel_format"))}
+            mode = next((m for m in self._modes if _same_mode(m, want)), None)
+            if mode is None:
+                unsupported += sorted(fmt)
+                fmt = {}
+            elif "AcquisitionFrameRate" in fmt and float(fmt["AcquisitionFrameRate"] or 0) > float(mode.get("fps") or 0) + 0.5:
+                unsupported.append("AcquisitionFrameRate")
+                fmt = {k: v for k, v in fmt.items() if k != "AcquisitionFrameRate"}
+        known = self._device_controls() if ctl else None
+        if ctl and known:
+            caps = capabilities(known)
+            autos = {v: k for k, v in dshow.AUTO_FEATURE.items()}
+            keep: dict[str, Any] = {}
+            for k, v in ctl.items():
+                base = autos.get(k, k)
+                c = known.get(base)
+                if not c or base in caps["fixed"]:
+                    unsupported.append(k)
+                elif k in autos and str(v) == "Continuous" and not c.get("auto_capable"):
+                    unsupported.append(k)
+                else:
+                    keep[k] = v
+            ctl = keep
+        return fmt, ctl, sorted(set(unsupported))
 
     def apply_profile(self, profile: CameraProfile) -> AppliedSettings:
         requested = dict(profile.features)
         fmt = {k: v for k, v in requested.items() if k in FORMAT_FEATURES}
         ctl = {k: v for k, v in requested.items() if k in CONTROL_FEATURES}
+        other = {k: v for k, v in requested.items() if k not in fmt and k not in ctl}
         read_back: dict[str, Any] = {}
         mismatches: dict[str, tuple[Any, Any]] = {}
         with self._lock:
             if self._closed:
                 raise RuntimeError(f"camera handle {self.identity.serial} is closed")
+            fmt, ctl, unsupported = self._split_unsupported(fmt, ctl, other)
+            if fmt and self._modes:
+                cur = self._format_now()
+                if (_same_mode(cur, {"width": fmt.get("Width", cur["width"]), "height": fmt.get("Height", cur["height"]),
+                                     "pixel_format": fmt.get("PixelFormat", cur["pixel_format"])})
+                        and ("AcquisitionFrameRate" not in fmt
+                             or abs(float(fmt["AcquisitionFrameRate"]) - float(cur.get("fps") or 0)) <= 0.5)):
+                    # already streaming in this mode: no re-open (a mode write restarts the stream, ~1-2 s)
+                    for k in fmt:
+                        read_back[k] = {"Width": cur["width"], "Height": cur["height"], "PixelFormat": cur["pixel_format"],
+                                        "AcquisitionFrameRate": cur.get("fps")}[k]
+                    self._format_features.update(fmt)
+                    fmt = {}
             if fmt:
                 self._stop_reader()
                 try:
@@ -451,8 +650,12 @@ class UVCStreamHandle:
                     read_back.setdefault(k, actual)
                     if not _control_matches(k, v, actual, controls):
                         mismatches[k] = (v, actual)
+        for k in unsupported:
+            read_back[k] = "not supported"
+        if unsupported:
+            read_back["_unsupported"] = list(unsupported)
         for k, v in requested.items():
-            if k not in fmt and k not in ctl:
+            if k not in read_back and k not in fmt and k not in ctl:
                 read_back[k] = None
                 mismatches[k] = (v, None)
         self._applied = AppliedSettings(requested=copy.deepcopy(requested), read_back=read_back,
@@ -503,6 +706,34 @@ class UVCDriver:
         self._lock = threading.Lock()
         self._index_of: dict[str, int] = {}
         self._devices: dict[str, dict[str, Any]] = {}
+        self._preferred: dict[str, dict[str, Any]] = {}      # serial -> video mode chosen on the Cameras page
+        self._quick = TimedCall("uvc-quick")
+
+    def set_preferred_mode(self, serial: str, mode: Mapping[str, Any] | None) -> None:
+        """Remember the video mode to open this camera with (None: back to the best useful mode)."""
+        with self._lock:
+            if mode:
+                self._preferred[serial] = {k: mode[k] for k in ("pixel_format", "width", "height", "fps") if k in mode}
+            else:
+                self._preferred.pop(serial, None)
+
+    def preferred_mode(self, serial: str) -> dict[str, Any] | None:
+        with self._lock:
+            pref = self._preferred.get(serial)
+            return dict(pref) if pref else None
+
+    def signature(self) -> tuple[str, ...] | None:
+        """Device paths of the USB cameras connected right now: names only, no modes, no stream (~5-50 ms). Used
+        to notice a camera being plugged in or out; None when it cannot be told (then the caller runs discovery)."""
+        if not uvc_enabled():
+            return ()
+        if not self._dshow:
+            return None
+        try:
+            devices = self._quick.run(lambda: dshow.list_devices(modes=False, controls=False), self._budget)
+        except Exception:  # noqa: BLE001 - timeout or COM trouble: let the caller run a full discovery
+            return None
+        return tuple(sorted(str(d.get("path", "")).lower() for d in devices))
 
     def info(self) -> DriverInfo:
         how = ("DirectShow device enumerator: names, device paths, modes and control ranges"
@@ -556,12 +787,16 @@ class UVCDriver:
                 self._index_of[serial] = int(dev["index"])
                 modes = dev.get("modes") or []
                 best = modes[0] if modes else {}
+                useful = choose_mode(modes)
+                chosen = choose_mode(modes, self._preferred.get(serial))
                 ident = CameraIdentity(serial=serial, vendor=dev["vendor"], model=dev["name"], driver_id="uvc",
                                        interface=dev["path"], strength=IdentityStrength.WEAK, production_allowed=False)
                 out.append(CameraInfo(identity=ident, reachable=True, status="weak-identity", details={
                     "name": dev["name"], "index": dev["index"], "path": dev["path"], "vid": dev.get("vid"),
                     "pid": dev.get("pid"), "modes": [f"{m['pixel_format']} {m['width']}x{m['height']} @ {m['fps']:g} fps"
                                                      for m in modes],
+                    "mode_list": [dict(m) for m in modes], "best_mode": useful, "open_mode": chosen,
+                    "best_mode_text": mode_text(useful), "builtin": looks_builtin(dev["name"]),
                     "max_resolution": f"{best.get('width')}x{best.get('height')}" if best else None,
                     "megapixels": round(best["width"] * best["height"] / 1e6, 2) if best else None}))
         return out
@@ -607,7 +842,13 @@ class UVCDriver:
                 "one program stream from a USB camera at a time). Close that program, for example the old vision "
                 "app or its live view, then retry.")
         modes = dev.get("modes") or []
-        best = next((m for m in modes if m["pixel_format"] == "MJPG"), modes[0] if modes else None)
+        with self._lock:
+            preferred = self._preferred.get(serial)
+        best = choose_mode(modes, preferred)
+        try:
+            capture.set(cv2.CAP_PROP_BUFFERSIZE, 1.0)   # keep at most one frame queued (ignored by some drivers)
+        except Exception:  # noqa: BLE001
+            pass
         if best:                             # order matters for OpenCV DirectShow: see PROPS
             if best.get("fps"):
                 capture.set(cv2.CAP_PROP_FPS, float(best["fps"]))

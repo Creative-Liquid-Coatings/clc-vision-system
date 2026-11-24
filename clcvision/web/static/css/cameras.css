@@ -1,0 +1,39 @@
+/* Cameras page (night 2, lane CAMERA): new-camera banner, missing camera, video mode, live view setup helpers.
+   Built only with the shared CSS variables, so the page follows the station theme. */
+.cam-plug { display: flex; flex-direction: column; gap: 10px; }
+.cam-new, .cam-missing { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 14px 16px;
+  border-radius: var(--radius); border: 2px solid var(--accent); background: var(--info-bg); }
+.cam-missing { border-color: var(--ng); background: var(--ng-bg); }
+.cam-new .grow, .cam-missing .grow { flex: 1 1 280px; min-width: 0; }
+.cam-title { font-size: 18px; font-weight: 700; line-height: 1.25; }
+.cam-sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.cam-dot { width: 12px; height: 12px; border-radius: 50%; background: var(--ok); flex: 0 0 auto; }
+.cam-dot.pulse { animation: cam-pulse 1.4s ease-in-out infinite; }
+.cam-missing .cam-dot { background: var(--ng); }
+@keyframes cam-pulse { 50% { opacity: .3; } }
+.cam-mode { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* live view */
+.live-stage { position: relative; line-height: 0; background: var(--bg); border-radius: var(--radius); overflow: hidden; }
+.live-stage .live-img { border-radius: 0; }
+.live-stage canvas.live-ovl { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; touch-action: none; }
+.live-tools { display: flex; flex-wrap: wrap; gap: 10px 14px; align-items: center; }
+.live-tools label { display: inline-flex; gap: 6px; align-items: center; cursor: pointer; }
+.live-tools input[type=number] { width: 4.6em; }
+.live-stats { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 13px; }
+.helper { border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2); padding: 10px 12px; }
+.helper-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.helper-head strong { font-size: 14px; }
+.focus-num { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 34px; font-weight: 700; line-height: 1.1; }
+.focus-num.good { color: var(--ok); }
+.meter-bar { position: relative; height: 16px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; margin: 6px 0 4px; }
+.meter-bar > .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); transition: width .12s linear; }
+.meter-bar > .fill.good { background: var(--ok); }
+.meter-bar > .peak { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: var(--warn); }
+.hist { width: 100%; height: 72px; display: block; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+.clip-row { display: flex; flex-wrap: wrap; gap: 6px 14px; font-variant-numeric: tabular-nums; font-size: 13px; margin-top: 6px; }
+.clip-row .bad { color: var(--ng); font-weight: 700; }
+.helper-hint { margin-top: 4px; font-size: 13px; font-weight: 600; color: var(--warn); min-height: 1.2em; }
+.cap-note { color: var(--muted); font-size: 13px; }
+.ctl-name small { display: block; color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
+@media (max-width: 1100px) { .live-grid { grid-template-columns: 1fr; } }
