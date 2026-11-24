@@ -420,7 +420,20 @@ body[data-page="run"] .main { height: calc(100vh - var(--top-h)); padding: 10px 
 .run-bar .btn.trigger { flex: 1 1 auto; min-height: 64px; font-weight: 800; letter-spacing: 1.5px; text-transform: uppercase; gap: 14px; }
 .run-bar .btn.trigger kbd { color: inherit; background: rgba(255, 255, 255, .14); border-color: rgba(255, 255, 255, .45); font-size: 13px; letter-spacing: 0; }
 .run-bar .btn.trigger.is-busy:disabled { opacity: 1; background: var(--info-bg); color: var(--info); border-color: var(--info-line); }
-.rb-extras { display: flex; gap: 6px; align-items: stretch; flex-wrap: wrap; }
+/* night 2 QA: the top margin of .main collapsed through <body>, so every page was 56 px taller than the window: the
+   Run screen scrolled as a whole (wheel over the filmstrip slid everything under the top bar) and short pages
+   (Programs, Insights) showed a scroll bar for nothing. flow-root keeps the margin inside the body. */
+body { display: flow-root; }
+/* night 2 QA: banner buttons ("End trial") stay on one line at 1366 */
+#run-banners .banner .btn { white-space: nowrap; }
+/* night 2 QA: keyboard focus and scrollIntoView never park a control under the top bar or the status bar */
+html { scroll-padding-top: calc(var(--top-h) + 8px); scroll-padding-bottom: calc(var(--status-h) + 8px); }
+/* night 2 QA: status bar camera in red when the main camera is not bound or not connected */
+.statusbar .sb-bad, .statusbar .sb-bad svg { color: var(--ng); font-weight: 700; }
+/* night 2 QA: the Trigger keeps its own full-width row; the station extras (Auto, Teach empty, Identify) go under it */
+.rb-trig { flex-wrap: wrap; }
+.run-bar .rb-trig .btn.trigger { flex: 1 1 100%; }
+.rb-extras { display: flex; gap: 6px; align-items: stretch; flex-wrap: wrap; flex: 1 1 100%; min-width: 0; }
 .rb-extras:empty { display: none; }
 .run-bar .rb-status { min-height: 26px; flex: 1 1 auto; min-width: 0; }
 .rb-mid { justify-content: space-between; }

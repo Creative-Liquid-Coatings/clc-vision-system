@@ -103,6 +103,7 @@ async function useForStation(c, btn) {
   const r = await act(btn, () => api("POST", "/api/cameras/use-for-station", { serial: c.serial, role: "main" }),
     (x) => "Role main now uses " + c.label + " (" + x.state + (x.station_mode === "test" ? ", Test mode" : "") + ")");
   if (!r) return;
+  window.dispatchEvent(new CustomEvent("clcv:cameras"));               // the status bar shows the new camera now
   await load();
   const cam = camOf(c.serial);
   if (cam) openLive(cam, { bindings: ov.bindings, onChange: load });     // next step: mount, frame and focus it
@@ -162,8 +163,9 @@ function bindingsCard() {
           (b.transitions || []).map((s) => button("Mark " + s, (e, btn) => transition(b, s, btn), { disabled: !TECH(), why: needRole("technician"),
             title: "Change role " + b.role + " from " + b.state + " to " + s + " (asks for a reason; recorded in the audit trail)" })),
           button("Replace...", () => replaceWizard(b), { disabled: !TECH(), why: needRole("technician") }),
-          button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !camOf(b.serial),
-            why: !TECH() ? needRole("technician") : "Camera " + b.serial + " is not in the camera list: press Discover.", explain: true }),
+          button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !camOf(b.serial) || camOf(b.serial).reachable === false,
+            why: !TECH() ? needRole("technician") : !camOf(b.serial) ? "Camera " + b.serial + " is not in the camera list: press Discover." :
+              "Camera " + b.serial + " is not connected: plug it in (the banner above offers a new camera), or Replace...", explain: true }),
           button("Snapshot", (e, btn) => snapshot(b.serial, btn), { disabled: !TECH(), why: needRole("technician") }),
           // Night UI2: a tap on a greyed "Apply profile" says why (touch screens cannot show the tooltip).
           button("Apply profile", (e, btn) => applyProfile(b, btn), { disabled: !TECH() || !req.has(b.role),

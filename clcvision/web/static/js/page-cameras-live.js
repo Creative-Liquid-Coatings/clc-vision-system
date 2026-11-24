@@ -162,6 +162,8 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
       const dt = (performance.now() - t0) / 1000;
       info.textContent = (frameSize || "") + "  -  frame " + res.headers.get("X-Frame-Id") +
         "  -  image age " + res.headers.get("X-Frame-Age-Ms") + " ms  -  view " + fmtNum(shown / Math.max(dt, 0.001), 1) + " fps";
+      const fr = document.querySelector(".lv-frames");                        // the panel shows the count at open: keep it live
+      if (fr && res.headers.get("X-Frame-Id")) fr.textContent = res.headers.get("X-Frame-Id");
       if (dt > 5) { t0 = performance.now(); shown = 0; }
     } catch (err) { info.textContent = "Live view error: " + err; }
     setTimeout(tick, Math.max(15, 1000 / VIEW_FPS - (performance.now() - started)));
@@ -333,7 +335,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     statsText(info);
     panel.replaceChildren(...[
       kv([["Camera", (info.model || "") + (info.driver_id ? "  (" + info.driver_id + ")" : "")], ...modeRow(info),
-        ["Frames received", String(info.frames ?? "-")]]),
+        ["Frames received", el("span", { class: "lv-frames tnum" }, String(info.frames ?? "-"))]]),
       notes.length ? el("div", { class: "cap-note" }, notes.join(" ")) : null,
       names.length ? el("div", { class: "stack-s" }, names.map((n) => controlRow(n, ctl[n])))
         : el("div", { class: "muted" }, info.note || "This camera has no adjustable settings here."),
