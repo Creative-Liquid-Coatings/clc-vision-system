@@ -70,7 +70,8 @@ def test_status_bar_shows_a_missing_camera_and_follows_binding_changes() -> None
 
 def test_live_view_of_a_disconnected_bound_camera_is_disabled_with_the_reason() -> None:
     cams = src("js/page-cameras.js")
-    assert "!camOf(b.serial) || camOf(b.serial).reachable === false" in cams
+    assert "const liveOk = (serial) => !!camOf(serial) && camOf(serial).reachable !== false;" in cams
+    assert "disabled: !TECH() || !liveOk(b.serial)," in cams and 'needRole("technician") : liveWhy(b.serial), explain: true' in cams
     assert "is not connected: plug it in" in cams
 
 

@@ -27,6 +27,10 @@ function cams() {
   return [...bySerial.values()];
 }
 const camOf = (serial) => cams().find((c) => c.identity.serial === serial);
+// night 2 QA: the bound camera's Live view needs the camera in the list AND connected; the reason says which
+const liveOk = (serial) => !!camOf(serial) && camOf(serial).reachable !== false;
+const liveWhy = (serial) => !camOf(serial) ? "Camera " + serial + " is not in the camera list: press Discover." :
+  "Camera " + serial + " is not connected: plug it in (the banner above offers a new camera), or Replace...";
 
 async function transition(b, state, btn) {
   const reason = prompt("Reason for " + b.role + ": " + b.state + " -> " + state + " (recorded in the audit trail)", "");
@@ -163,9 +167,8 @@ function bindingsCard() {
           (b.transitions || []).map((s) => button("Mark " + s, (e, btn) => transition(b, s, btn), { disabled: !TECH(), why: needRole("technician"),
             title: "Change role " + b.role + " from " + b.state + " to " + s + " (asks for a reason; recorded in the audit trail)" })),
           button("Replace...", () => replaceWizard(b), { disabled: !TECH(), why: needRole("technician") }),
-          button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !camOf(b.serial) || camOf(b.serial).reachable === false,
-            why: !TECH() ? needRole("technician") : !camOf(b.serial) ? "Camera " + b.serial + " is not in the camera list: press Discover." :
-              "Camera " + b.serial + " is not connected: plug it in (the banner above offers a new camera), or Replace...", explain: true }),
+          button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !liveOk(b.serial),
+            why: !TECH() ? needRole("technician") : liveWhy(b.serial), explain: true }),
           button("Snapshot", (e, btn) => snapshot(b.serial, btn), { disabled: !TECH(), why: needRole("technician") }),
           // Night UI2: a tap on a greyed "Apply profile" says why (touch screens cannot show the tooltip).
           button("Apply profile", (e, btn) => applyProfile(b, btn), { disabled: !TECH() || !req.has(b.role),
