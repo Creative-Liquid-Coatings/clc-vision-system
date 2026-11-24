@@ -777,7 +777,9 @@ class FleetServiceImpl:
                                 "Close other programs using the camera (pylon Viewer, the old app) and retry.")
         with self._lock:
             bound = {b.serial for b in self._state.bindings.values()}
-        others = [c for c in found if c.identity.serial not in bound]
+        # the laptop's own webcam is never offered as the replacement (night 2: the Run and setup pages told the team to
+        # "accept" the Integrated Webcam while the station camera was unplugged)
+        others = [c for c in found if c.identity.serial not in bound and not _is_builtin_camera(c)]
         if others:
             other = others[0].identity
             return ServiceError("camera-missing", f"{target}: bound camera {serial} was not found; {other.serial} "
@@ -785,7 +787,8 @@ class FleetServiceImpl:
                                 f"Use Replace camera to accept {other.serial}; it starts at PENDING and must be "
                                 "re-qualified before production.")
         return ServiceError("camera-missing", f"{target}: bound camera {serial} was not found "
-                            f"({type(exc).__name__}: {exc}).", "Check cable, power and network, then retry.")
+                            f"({type(exc).__name__}: {exc}).", "Plug the camera in (same USB port) and retry. A new "
+                            "camera shows on the Cameras page within a few seconds: Use for this station.")
 
     def _sample(self, b: Binding, now: float) -> HealthSample:
         warnings: list[str] = []
@@ -955,3 +958,16 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_jsonable(v) for v in value]
     return str(value)
+
+
+def _is_builtin_camera(cam: Any) -> bool:
+    """A laptop's own camera (Integrated Webcam, IR camera): never the station camera."""
+    details = getattr(cam, "details", None) or {}
+    if details.get("builtin"):
+        return True
+    ident = getattr(cam, "identity", None)
+    name = " ".join(str(x) for x in (getattr(ident, "vendor", ""), getattr(ident, "model", ""), details.get("name", ""))
+                    if x)
+    from ..acquisition.uvc import looks_builtin
+    return looks_builtin(name)
+

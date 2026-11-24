@@ -28,16 +28,20 @@ const STATE_KIND = { empty: "ok", settling: "warn", inspecting: "info", waiting_
 function injectStyle() {
   if (document.getElementById("rx-style")) return;
   const css = [
-    ".rx { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }",
+    // own row under the Trigger: next to it the controls squeezed the Trigger to a sliver at 1366 px (night 2)
+    ".run-bar .rb-trig { flex-wrap: wrap; } .run-bar #rb-extras { flex: 1 1 100%; }",
+    ".rx { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; }",
     ".rx-auto { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: var(--radius);",
     "  padding: 4px 6px 4px 4px; background: var(--panel-2); }",
-    ".rx-switch { min-width: 74px; font-weight: 700; }",
+    ".rx-switch { min-width: 74px; font-weight: 700; white-space: nowrap; }",
+    ".rx-auto .btn.small { white-space: nowrap; }",
     ".rx-switch[aria-pressed='true'] { background: var(--accent); color: #fff; border-color: var(--accent); }",
     ".rx-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--idle); flex: none; }",
     ".rx-dot.ok { background: var(--ok); } .rx-dot.warn { background: var(--warn); }",
     ".rx-dot.info { background: var(--info); animation: rx-pulse 1s infinite; } .rx-dot.ng { background: var(--ng); }",
     "@keyframes rx-pulse { 50% { opacity: .35; } }",
-    ".rx-state { font-size: 13px; color: var(--muted); white-space: nowrap; }",
+    ".rx-state { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex: 1 1 auto; }",
+    ".rx-auto { flex: 1 1 auto; min-width: 0; }",
     ".rx-ident { border: 1px solid var(--line); border-radius: var(--radius); padding: 6px 10px; background: var(--panel-2);",
     "  color: var(--text); cursor: pointer; font-size: 13px; white-space: nowrap; }",
     ".rx-ident.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }",
