@@ -90,12 +90,19 @@ class FleetServiceImpl:
         self._present: set[str] = set()
         self._discovered = False
         self._health_saved_at = 0.0
+        self._watch_lock = threading.Lock()
+        self._watch_at = 0.0
+        self._watch_sig: dict[str, Any] = {}
+        self._watched: set[str] = set()              # drivers whose presence the plug-in watch keeps up to date
+        self._arrived: dict[str, float] = {}         # serial -> time it was plugged in while this station ran
         if self._state.recovered_from:
             log.error("fleet state was corrupt; moved to %s and started empty", self._state.recovered_from)
             self._audit("fleet.state_recovered", "system", {"moved_to": self._state.recovered_from}, required=False)
             self._save()
         elif not self._state.bindings:
             self._seed()
+        for serial, mode in list(self._state.modes.items()):      # video modes chosen by hand on the Cameras page
+            self._push_mode(serial, mode)
 
     # ------------------------------------------------------------------ inventory
 
@@ -127,7 +134,7 @@ class FleetServiceImpl:
                     "model": identity.model if identity else None,
                     "strength": identity.strength.value if identity else None,
                     "production_allowed": self._production_allowed(identity),
-                    "present": (serial in self._present) if self._discovered else None,
+                    "present": self._presence(serial, identity),
                     "open": serial in self._handles,
                     "first_seen": record.first_seen if record else None,
                     "last_seen": record.last_seen if record else None,
@@ -350,8 +357,14 @@ class FleetServiceImpl:
         handle = self._open_serial(serial, serial)
         fn = getattr(handle, "controls", None)
         info = dict(fn()) if callable(fn) else {"controls": {}, "note": "This driver has no adjustable controls."}
+        with self._lock:
+            preferred = self._state.modes.get(serial)
         info.update(serial=serial, model=record.identity.model if record.identity else None,
-                    driver_id=record.identity.driver_id if record.identity else None)
+                    driver_id=record.identity.driver_id if record.identity else None,
+                    preferred_mode=dict(preferred) if preferred else None,
+                    mode_choice="manual" if preferred else "auto",
+                    mode_selectable=callable(getattr(self._registry.driver(record.identity.driver_id), "set_preferred_mode",
+                                                     None)) if record.identity else False)
         return info
 
     def set_controls(self, serial: str, features: dict[str, Any], user: str) -> AppliedSettings:
@@ -423,7 +436,8 @@ class FleetServiceImpl:
         summary = {"at": utc_now(), "key": binding.key, "role": profile.role, "imaging_class": profile.imaging_class,
                    "profile_sha256": profile.settings_sha256(), "settings_sha256": applied.settings_sha256,
                    "ok": applied.ok,
-                   "mismatches": {k: [_jsonable(a), _jsonable(b)] for k, (a, b) in applied.mismatches.items()}}
+                   "mismatches": {k: [_jsonable(a), _jsonable(b)] for k, (a, b) in applied.mismatches.items()},
+                   "unsupported": list((applied.read_back or {}).get("_unsupported") or [])}
         with self._lock:
             record = self._state.cameras.get(binding.serial)
             if record is not None:
@@ -439,6 +453,190 @@ class FleetServiceImpl:
         for serial, handle in handles:
             with self._serial_lock(serial):
                 _close_quietly(handle)
+
+    # ------------------------------------------------------------------ plug and play
+    WATCH_DRIVERS: tuple[str, ...] = ("uvc",)
+    WATCH_INTERVAL_S = 2.0
+
+    def watch(self, station: str, *, force: bool = False) -> dict[str, Any]:
+        """Plug-in check for the Cameras page (polled every few seconds): a cheap device list (names and USB paths
+        only, no stream); a full discovery of that driver runs only when the list changed. Returns plug_status()."""
+        self._watch_once(force=force)
+        return self.plug_status(station)
+
+    def _watch_once(self, *, force: bool = False) -> bool:
+        if not self._watch_lock.acquire(blocking=False):
+            return False                         # another page is checking right now: its answer is good enough
+        try:
+            now = time.monotonic()
+            if not force and now - self._watch_at < self.WATCH_INTERVAL_S:
+                return False
+            self._watch_at = now
+            for driver_id in self.WATCH_DRIVERS:
+                driver = self._registry.driver(driver_id)
+                if driver is None:
+                    continue
+                sig_fn = getattr(driver, "signature", None)
+                try:
+                    sig = sig_fn() if callable(sig_fn) else None
+                except Exception:  # noqa: BLE001 - unknown: run the discovery
+                    sig = None
+                if sig is not None and driver_id in self._watched and self._watch_sig.get(driver_id) == sig:
+                    continue
+                found = self._registry.discover_driver(driver_id)
+                report = next((r for r in self._registry.reports() if r.driver_id == driver_id), None)
+                if report is not None and not report.ok:
+                    continue                     # a failed look must not mark every camera missing
+                if not found and sig:
+                    continue                     # devices listed but not described (probe busy): look again later
+                self._seen_driver(driver_id, found)
+                if sig is not None:
+                    self._watch_sig[driver_id] = sig
+            return True
+        finally:
+            self._watch_lock.release()
+
+    def _seen_driver(self, driver_id: str, infos: list[CameraInfo]) -> None:
+        """Presence of one driver's cameras from its latest discovery (unplugged ones become missing)."""
+        found = {i.identity.serial for i in infos}
+        with self._lock:
+            before = {s for s in self._present
+                      if (r := self._state.cameras.get(s)) is not None and r.identity.driver_id == driver_id}
+            first = driver_id not in self._watched
+            self._watched.add(driver_id)
+            self._present -= before - found
+        self._seen(infos, full=False)
+        with self._lock:
+            if not first:                        # appeared after the first look: plugged in while the station ran
+                for serial in found - before:
+                    self._arrived[serial] = time.time()
+            for serial in before - found:
+                self._arrived.pop(serial, None)
+        for serial in before - found:
+            log.warning("camera %s is no longer connected", serial)
+        for serial in (found - before) if not first else ():
+            log.warning("camera %s was plugged in", serial)
+
+    def _presence(self, serial: str, identity: CameraIdentity | None) -> bool | None:
+        """True / False when a discovery or the plug-in watch has looked for this camera's driver, else None."""
+        if self._discovered or (identity is not None and identity.driver_id in self._watched):
+            return serial in self._present
+        return None
+
+    def plug_status(self, station: str) -> dict[str, Any]:
+        """New cameras to offer for this station and the presence of every camera bound to it."""
+        with self._lock:
+            bound = {b.serial for b in self._state.bindings.values()}
+            ignored = set(self._state.ignored)
+            new: list[dict[str, Any]] = []
+            for serial in sorted(self._present):
+                record = self._state.cameras.get(serial)
+                if record is None or serial in bound or serial in ignored:
+                    continue
+                ident = record.identity
+                if ident.driver_id in VIRTUAL_DRIVERS:
+                    continue
+                arrived = self._arrived.get(serial)
+                if record.details.get("builtin") and not arrived:
+                    continue                     # the laptop's own webcam is not "a new camera"
+                new.append(_new_camera_view(record, arrived))
+            new.sort(key=lambda c: (c["arrived_at"] is None, -(c["arrived_at"] or 0.0), c["serial"]))
+            roles = []
+            for _, b in sorted(self._state.bindings.items()):
+                if b.station != station:
+                    continue
+                record = self._state.cameras.get(b.serial)
+                ident = record.identity if record else None
+                present = self._presence(b.serial, ident)
+                roles.append({"role": b.role, "serial": b.serial, "state": b.state.value,
+                              "model": ident.model if ident else None, "vendor": ident.vendor if ident else None,
+                              "driver_id": ident.driver_id if ident else None, "present": present,
+                              "missing": present is False, "open": b.serial in self._handles,
+                              **(_missing_help(ident, b.role, bool(new)) if present is False else {})})
+        return {"station": station, "new_cameras": new, "roles": roles, "watching": sorted(self._watched),
+                "checked_at": utc_now()}
+
+    def use_for_station(self, station: str, role: str, serial: str, user: str) -> Binding:
+        """"Use for this station": bind the role to this camera, or move the role to it through the audited
+        replacement path when the role is bound already. Either way the binding starts PENDING (production refused
+        until it is qualified again)."""
+        current = self.binding(station, role)
+        if current is not None and current.serial == serial:
+            return current
+        new = (self.accept_replacement(station, role, serial, user) if current is not None
+               else self.bind(station, role, serial, user))
+        with self._lock:
+            self._arrived.pop(serial, None)
+        return new
+
+    def ignore_camera(self, serial: str, user: str) -> bool:
+        """"Not this camera": never offer it as a new camera again (it stays in the camera list)."""
+        with self._lock:
+            self._require_record(serial)
+            if serial in self._state.ignored:
+                return False
+            self._state.ignored.append(serial)
+            self._arrived.pop(serial, None)
+            self._save()
+        self._audit("fleet.ignore_camera", user, {"serial": serial}, required=False)
+        return True
+
+    def set_mode(self, serial: str, mode: dict[str, Any] | None, user: str) -> dict[str, Any]:
+        """Choose the video mode a camera is opened with (None: back to the best useful mode); remembered in
+        fleet.json and switched on the open stream right away. A program's own Width/Height/PixelFormat still win
+        while that program runs (its tool positions are in pixels of that size)."""
+        from ..acquisition.uvc import choose_mode, mode_features, mode_text
+        with self._lock:
+            record = self._require_record(serial)
+            modes = list(record.details.get("mode_list") or [])
+        driver = self._registry.driver(record.identity.driver_id)
+        if not callable(getattr(driver, "set_preferred_mode", None)):
+            raise ServiceError("mode-not-selectable", f"Camera {serial}: the video mode cannot be chosen here.",
+                               "Only USB cameras offer a mode list.")
+        chosen: dict[str, Any] | None = None
+        if mode:
+            want = {"width": int(mode.get("width") or 0), "height": int(mode.get("height") or 0),
+                    "pixel_format": str(mode.get("pixel_format") or "")}
+            chosen = next((dict(m) for m in modes if int(m.get("width") or 0) == want["width"]
+                           and int(m.get("height") or 0) == want["height"]
+                           and (not want["pixel_format"] or m.get("pixel_format") == want["pixel_format"])), None)
+            if chosen is None:
+                raise ServiceError("mode-unknown", f"Camera {serial} does not offer {want['width']}x{want['height']} "
+                                   f"{want['pixel_format']}.", "Pick a mode from the list (press Discover first).")
+        with self._lock:
+            if chosen:
+                self._state.modes[serial] = chosen
+            else:
+                self._state.modes.pop(serial, None)
+            self._save()
+        self._push_mode(serial, chosen)
+        target = chosen or choose_mode(modes)
+        self._audit("fleet.set_mode", user, {"serial": serial, "mode": chosen, "auto": chosen is None},
+                    required=False)
+        applied = None
+        with self._lock:
+            handle = self._handles.get(serial)
+        if handle is not None and target:
+            with self._serial_lock(serial):
+                try:
+                    applied = handle.apply_profile(CameraProfile(role="mode", imaging_class="manual",
+                                                                 features=mode_features(target)))
+                except Exception as exc:  # noqa: BLE001 - reopened in the remembered mode on the next use
+                    self._drop_handle(serial, handle)
+                    log.warning("camera %s: mode switch failed, camera reopened on next use: %s", serial, exc)
+        return {"serial": serial, "mode": chosen, "auto": chosen is None, "target": target,
+                "target_text": mode_text(target), "switched": bool(applied is not None and applied.ok)}
+
+    def _push_mode(self, serial: str, mode: dict[str, Any] | None) -> None:
+        record = self._state.cameras.get(serial)
+        driver_id = record.identity.driver_id if record else ("uvc" if serial.startswith("UVC-") else None)
+        driver = self._registry.driver(driver_id) if driver_id else None
+        fn = getattr(driver, "set_preferred_mode", None)
+        if callable(fn):
+            try:
+                fn(serial, mode)
+            except Exception as exc:  # noqa: BLE001 - the camera opens in its best mode instead
+                log.warning("camera %s: preferred mode not passed to the driver: %s", serial, exc)
 
     # ------------------------------------------------------------------ health
 
@@ -713,6 +911,31 @@ class FleetServiceImpl:
         if handle is not None:
             with self._serial_lock(serial):
                 _close_quietly(handle)
+
+
+def _new_camera_view(record: CameraRecord, arrived: float | None) -> dict[str, Any]:
+    ident, d = record.identity, record.details or {}
+    best = d.get("best_mode") or {}
+    name = d.get("name") or ident.model or ident.serial
+    vendor = ident.vendor or ""
+    label = name if not vendor or vendor.lower() in name.lower() or vendor == "USB camera" else f"{vendor} {name}"
+    up_to = (f"up to {best.get('width')}x{best.get('height')} @ {float(best.get('fps') or 0):g} fps" if best
+             else (f"up to {d['max_resolution']}" if d.get("max_resolution") else ""))
+    return {"serial": ident.serial, "driver_id": ident.driver_id, "vendor": vendor, "model": ident.model,
+            "label": label, "up_to": up_to, "best_mode": best or None, "vid": d.get("vid"), "pid": d.get("pid"),
+            "arrived_at": arrived, "just_plugged": arrived is not None,
+            "title": f"New camera found: {label}" + (f", {up_to}" if up_to else "")}
+
+
+def _missing_help(identity: CameraIdentity | None, role: str, new_available: bool) -> dict[str, Any]:
+    name = (identity.model if identity else None) or "the camera"
+    if identity is not None and identity.driver_id == "uvc":
+        action = ("Plug it back into the same USB port (a USB camera is known by its port). "
+                  + ("Replacing it? Use the new camera shown above." if new_available else
+                     "Replacing it? Plug in the new camera: it shows up here within a few seconds."))
+    else:
+        action = "Check its cable, power and network, then press Discover. Replacing it? Use Replace."
+    return {"message": f"Camera missing: {name} (role {role}) is not connected.", "action": action}
 
 
 def _close_quietly(handle: CameraHandle) -> None:

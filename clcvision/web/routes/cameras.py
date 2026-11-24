@@ -60,6 +60,18 @@ class SaveSettingsBody(BaseModel):
     role: str = "main"
 
 
+class UseBody(BaseModel):
+    serial: str
+    role: str = "main"
+
+
+class ModeBody(BaseModel):
+    width: int = 0
+    height: int = 0
+    pixel_format: str = ""
+    auto: bool = False
+
+
 def binding_view(b: Binding) -> dict[str, Any]:
     d = jsonable(b)
     d["key"] = b.key
@@ -95,12 +107,93 @@ def _camera_rows(ctx: AppContext) -> list[dict[str, Any]]:
     return rows
 
 
+def _plug(ctx: AppContext) -> dict[str, Any]:
+    """New cameras and missing bound cameras (plug-in watch); a fleet without the watch reports nothing new."""
+    watch = getattr(ctx.fleet, "watch", None)
+    if not callable(watch):
+        return {"station": station_id(ctx), "new_cameras": [], "roles": [], "watching": []}
+    return jsonable(watch(station_id(ctx)))
+
+
 @router.get("")
 def overview(request: Request) -> dict[str, Any]:
     ctx = get_ctx(request)
+    plug = _plug(ctx)
     return {"station": station_id(ctx), "drivers": jsonable(ctx.fleet.drivers()), "cameras": _camera_rows(ctx),
             "bindings": [binding_view(b) for b in ctx.fleet.bindings()], "required_roles": _required_roles(ctx),
-            "states": [s.value for s in BindingState]}
+            "states": [s.value for s in BindingState], "plug": plug}
+
+
+@router.get("/watch")
+def watch(request: Request) -> dict[str, Any]:
+    """Plug and play: polled by the Cameras page every few seconds (a cheap USB device list; a full look at the
+    USB cameras only when it changed). Lists new cameras and the presence of each bound camera."""
+    return _plug(get_ctx(request))
+
+
+@router.post("/use-for-station")
+def use_for_station(body: UseBody, request: Request) -> dict[str, Any]:
+    """"Use for this station": bind the role (default main) to this camera, through the audited replacement path
+    when the role already has a camera. The binding starts PENDING, so production stays refused until the camera
+    is qualified; the station is put in Test mode so parts can be tried at once."""
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    role = clean_text(body.role or "main", "role", max_len=40, required=True)
+    serial = clean_text(body.serial, "serial", max_len=80, required=True)
+    use = getattr(ctx.fleet, "use_for_station", None)
+    if callable(use):
+        b = use(station_id(ctx), role, serial, user["name"])
+    else:
+        current = ctx.fleet.binding(station_id(ctx), role)
+        b = (ctx.fleet.accept_replacement(station_id(ctx), role, serial, user["name"]) if current is not None
+             else ctx.fleet.bind(station_id(ctx), role, serial, user["name"]))
+    _forget_station_settings(ctx)
+    mode = None
+    station = getattr(ctx, "station", None)
+    try:
+        mode = (station.status() or {}).get("mode") if station is not None else None
+        if mode == "production":
+            mode = (station.set_mode("test", user["name"]) or {}).get("mode", "test")
+    except Exception:  # noqa: BLE001 - the binding is made; the mode is shown on the Run page
+        pass
+    return {**binding_view(b), "station_mode": mode}
+
+
+@router.post("/{serial}/ignore")
+def ignore_camera(serial: str, request: Request) -> dict[str, Any]:
+    """"Not this camera": stop offering it as a new camera (it stays in the camera list)."""
+    user = require_at_least(request, "technician")
+    fn = getattr(get_ctx(request).fleet, "ignore_camera", None)
+    return {"ignored": bool(fn(serial, user["name"])) if callable(fn) else False}
+
+
+@router.post("/{serial}/mode")
+def set_mode(serial: str, body: ModeBody, request: Request) -> dict[str, Any]:
+    """Choose the video mode this camera opens with (auto: the best useful mode); remembered per camera."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    fn = getattr(ctx.fleet, "set_mode", None)
+    if not callable(fn):
+        raise ServiceError("mode-not-selectable", "The video mode cannot be chosen on this station.")
+    mode = None if body.auto else {"width": body.width, "height": body.height, "pixel_format": body.pixel_format}
+    out = fn(serial, mode, user["name"])
+    _forget_station_settings(ctx)
+    _LIVE_CACHE.pop(serial, None)
+    return jsonable(out)
+
+
+@router.get("/{serial}/assist")
+def assist(serial: str, request: Request, x: float = 0.35, y: float = 0.35, w: float = 0.30,
+           h: float = 0.30) -> dict[str, Any]:
+    """Setup helpers for the live view: focus score of the focus box (full-resolution pixels), histogram and
+    clipped highlights / shadows of the newest frame. Nothing is stored."""
+    require_at_least(request, "technician")
+    from ...acquisition.assist import assist as measure
+    frame = get_ctx(request).fleet.preview(serial)
+    out = measure(frame.image, (x, y, w, h))
+    out.update(frame_id=frame.frame_id, size=f"{frame.image.shape[1]}x{frame.image.shape[0]}",
+               age_ms=round(max(0.0, (time.time_ns() - int(frame.timestamp_ns)) / 1e6), 1))
+    return out
 
 
 @router.get("/drivers")
@@ -198,19 +291,34 @@ def _forget_station_settings(ctx: Any) -> None:
 
 
 # ---------------------------------------------------------------------- live view and manual settings
+_LIVE_CACHE: dict[str, tuple[tuple[int, int, int], bytes, str]] = {}
+"""serial -> ((frame time, width, quality), JPEG, frame size): a second viewer, or a poll faster than the camera,
+gets the same encoded preview instead of another resize + encode of a 4K frame."""
+
+
 @router.get("/live/{serial}.jpg")
 def live_jpeg(serial: str, request: Request, w: int = 1280, q: int = 75) -> Response:
-    """Newest frame for the live view (the page polls this a few times per second; nothing is stored)."""
+    """Newest frame for the live view (the page polls this a few times per second; nothing is stored). The preview
+    is downscaled on the server to the width the page shows (default 1280 px), so a 4K camera stays smooth."""
     require_at_least(request, "technician")
     frame = get_ctx(request).fleet.preview(serial)
-    img = frame.image
     width = max(160, min(int(w), 3840))
-    if img.shape[1] > width:
-        img = cv2.resize(img, (width, int(round(img.shape[0] * width / img.shape[1]))), interpolation=cv2.INTER_AREA)
+    quality = max(30, min(int(q), 95))
+    key = (int(frame.timestamp_ns), width, quality)
+    cached = _LIVE_CACHE.get(serial)
+    if cached is not None and cached[0] == key:
+        data, size = cached[1], cached[2]
+    else:
+        img = frame.image
+        size = f"{img.shape[1]}x{img.shape[0]}"
+        if img.shape[1] > width:
+            img = cv2.resize(img, (width, int(round(img.shape[0] * width / img.shape[1]))), interpolation=cv2.INTER_AREA)
+        data = encode_jpeg(img, quality=quality)
+        _LIVE_CACHE[serial] = (key, data, size)
     age_ms = max(0.0, (time.time_ns() - int(frame.timestamp_ns)) / 1e6)
     headers = {"Cache-Control": "no-store", "X-Frame-Id": str(frame.frame_id), "X-Frame-Age-Ms": f"{age_ms:.0f}",
-               "X-Frame-Size": f"{frame.image.shape[1]}x{frame.image.shape[0]}", "X-Frame-Status": frame.status.name}
-    return Response(encode_jpeg(img, quality=max(30, min(int(q), 95))), media_type="image/jpeg", headers=headers)
+               "X-Frame-Size": size, "X-Frame-Status": frame.status.name}
+    return Response(data, media_type="image/jpeg", headers=headers)
 
 
 @router.get("/{serial}/controls")

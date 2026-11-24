@@ -1,10 +1,15 @@
-// Cameras: drivers, network discovery, station bindings with life-cycle transitions, replacement wizard,
-// snapshot preview, profile apply with read-back, and imaging health against the commissioning baseline.
+// Cameras: plug and play (new camera found / camera missing, polled every few seconds), drivers, network discovery,
+// station bindings with life-cycle transitions, replacement wizard, snapshot preview, profile apply with read-back,
+// and imaging health against the commissioning baseline.
 import { el, api, badge, fmtNum, statusClass, toast } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, stateBadge, button, act, dialog, fmtAge, loading } from "/static/js/ui.js";
-import { openLive, addNetworkCamera } from "/static/js/page-cameras-live.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, stateBadge, button, act, dialog, fmtAge, loading, confirmBox } from "/static/js/ui.js";
+import { openLive, addNetworkCamera, modeText } from "/static/js/page-cameras-live.js";
 
 const root = document.getElementById("root");
+const plugRoot = document.getElementById("plug");
+const WATCH_MS = 3000;
+let plug = null;
+let plugKey = "";
 let ov = null;
 let discovered = null;
 let health = [];
@@ -84,6 +89,65 @@ function replaceWizard(b) {
   dialog("Replace camera - " + b.role, body, [accept]);
 }
 
+// ---------------------------------------------------------------------- plug and play
+function plugSig(p) {
+  return JSON.stringify([(p.new_cameras || []).map((c) => c.serial), (p.roles || []).map((r) => [r.role, r.serial, r.present])]);
+}
+
+async function useForStation(c, btn) {
+  const current = (ov && ov.bindings || []).find((b) => b.role === "main");
+  const text = "Use " + c.label + " for this station (role main)?" +
+    (current && current.serial !== c.serial ? " It replaces camera " + current.serial + "." : "") +
+    " The station runs in Test mode until the new camera is qualified; production stays refused.";
+  if (!(await confirmBox("Use this camera", text, "Use for this station"))) return;
+  const r = await act(btn, () => api("POST", "/api/cameras/use-for-station", { serial: c.serial, role: "main" }),
+    (x) => "Role main now uses " + c.label + " (" + x.state + (x.station_mode === "test" ? ", Test mode" : "") + ")");
+  if (!r) return;
+  await load();
+  const cam = camOf(c.serial);
+  if (cam) openLive(cam, { bindings: ov.bindings, onChange: load });     // next step: mount, frame and focus it
+}
+
+async function notThis(c, btn) {
+  if (await act(btn, () => api("POST", "/api/cameras/" + encodeURIComponent(c.serial) + "/ignore"), "It will not be offered again")) watchNow(true);
+}
+
+function renderPlug() {
+  if (!plugRoot) return;
+  const p = plug || {};
+  const rows = [];
+  for (const c of p.new_cameras || []) {
+    rows.push(el("div", { class: "cam-new", role: "status" },
+      el("span", { class: "cam-dot" + (c.just_plugged ? " pulse" : ""), "aria-hidden": "true" }),
+      el("div", { class: "grow" }, el("div", { class: "cam-title" }, c.title),
+        el("div", { class: "cam-sub" }, (c.just_plugged ? "Plugged in just now" : "Connected, not used yet") + "  -  " + c.serial +
+          (c.vid ? "  -  USB " + c.vid + ":" + c.pid : ""))),
+      button("Use for this station", (e, b) => useForStation(c, b), { kind: "primary big", disabled: !can("engineer"), why: needRole("engineer") }),
+      button("Live view", () => { const cam = camOf(c.serial); if (cam) openLive(cam, { bindings: ov.bindings, onChange: load }); }, { disabled: !TECH() || !camOf(c.serial), why: !TECH() ? needRole("technician") : "Press Discover first.", explain: true }),
+      button("Not this camera", (e, b) => notThis(c, b), { disabled: !TECH(), why: needRole("technician") })));
+  }
+  for (const r of (p.roles || []).filter((x) => x.missing)) {
+    rows.push(el("div", { class: "cam-missing", role: "alert" },
+      el("span", { class: "cam-dot", "aria-hidden": "true" }),
+      el("div", { class: "grow" }, el("div", { class: "cam-title" }, r.message || ("Camera missing: role " + r.role)),
+        el("div", { class: "cam-sub" }, r.action || "Check the cable."), el("div", { class: "cam-sub mono" }, r.serial + "  -  " + r.state))));
+  }
+  mount(plugRoot, rows);
+}
+
+async function watchNow(force) {
+  try {
+    const p = await api("GET", "/api/cameras/watch", undefined, { quiet: true });
+    const sig = plugSig(p);
+    const changed = sig !== plugKey;
+    plug = p; plugKey = sig;
+    renderPlug();
+    if (changed && !force) load();                 // a camera came or went: refresh the lists too
+    else if (force) load();
+  } catch (err) { /* the next poll retries; the page keeps its last state */ }
+}
+setInterval(() => { if (!document.hidden) watchNow(false); }, WATCH_MS);
+
 function bindingsCard() {
   const req = new Set(ov.required_roles || []);
   return card(cardHead("Station bindings - " + ov.station, el("span", { class: "small muted" }, "Only VERIFIED bindings may pass production parts")),
@@ -133,7 +197,8 @@ function camerasCard() {
     { label: "Identity", render: (c) => el("span", { class: "badge " + (c.identity.strength === "strong" ? "s-ok" : "s-warn"), title: c.identity.strength === "strong" ? "GenICam serial (+ MAC)" : "No serial number: setup and trials only, never production" }, c.identity.strength) },
     { label: "Camera", cls: "wrap", render: (c) => el("div", {}, el("strong", {}, c.identity.model || "?"), el("div", { class: "small muted" }, c.identity.vendor + (c.identity.firmware ? " (" + c.identity.firmware + ")" : "")),
         el("div", { class: "small mono muted" }, c.identity.serial)) },
-    { label: "Resolution", render: (c) => { const d = c.details || {}; return d.max_resolution ? el("div", {}, d.max_resolution, el("div", { class: "small muted" }, (d.megapixels ?? "?") + " MP")) : "-"; } },
+    { label: "Resolution", render: (c) => { const d = c.details || {}; const m = d.open_mode || d.best_mode; return d.max_resolution ? el("div", {}, d.max_resolution, el("div", { class: "small muted" }, (d.megapixels ?? "?") + " MP"),
+        m ? el("div", { class: "small muted cam-mode", title: "Video mode the camera opens with" }, "opens " + modeText(m)) : null) : "-"; } },
     { label: "Connection", cls: "wrap", render: (c) => el("span", { class: "small mono" }, connection(c)) },
     { label: "Driver", render: (c) => c.identity.driver_id },
     { label: "Status", render: (c) => camStatus(c.status) },
@@ -179,6 +244,7 @@ async function load() {
   try {
     const [o, h] = await Promise.all([api("GET", "/api/cameras", undefined, { quiet: true }), api("GET", "/api/cameras/health", undefined, { quiet: true })]);
     ov = o; health = h.items || [];
+    if (o.plug) { plug = o.plug; plugKey = plugSig(o.plug); renderPlug(); }
     render();
     const want = new URLSearchParams(location.search).get("live");      // deep link: /cameras?live=<serial>
     if (want && !load.opened) {

@@ -99,6 +99,8 @@ class FleetState:
     baselines: dict[str, HealthBaseline] = field(default_factory=dict)
     history: list[dict[str, Any]] = field(default_factory=list)
     recovered_from: str | None = None     # path of a corrupt file that was moved aside on load
+    modes: dict[str, dict[str, Any]] = field(default_factory=dict)    # serial -> video mode chosen by hand
+    ignored: list[str] = field(default_factory=list)                  # cameras never offered as "new camera found"
 
 
 class FleetStore:
@@ -126,7 +128,9 @@ class FleetStore:
                 cameras={s: CameraRecord.from_dict(d) for s, d in (raw.get("cameras") or {}).items()},
                 bindings={b.key: b for b in (binding_from_dict(d) for d in raw.get("bindings") or [])},
                 baselines={k: baseline_from_dict(d) for k, d in (raw.get("baselines") or {}).items()},
-                history=list(raw.get("history") or [])[-self.HISTORY_LIMIT:])
+                history=list(raw.get("history") or [])[-self.HISTORY_LIMIT:],
+                modes={str(s): dict(m) for s, m in (raw.get("modes") or {}).items() if isinstance(m, dict)},
+                ignored=[str(s) for s in raw.get("ignored") or []])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             stamp = time.strftime("%Y%m%d-%H%M%S")
             aside = self._path.with_name(f"{self._path.name}.corrupt-{stamp}")
@@ -144,6 +148,8 @@ class FleetStore:
             "bindings": [binding_to_dict(b) for _, b in sorted(state.bindings.items())],
             "baselines": {k: baseline_to_dict(b) for k, b in sorted(state.baselines.items())},
             "history": state.history[-self.HISTORY_LIMIT:],
+            "modes": {s: dict(m) for s, m in sorted(state.modes.items())},
+            "ignored": sorted(set(state.ignored)),
         }
         text = json.dumps(data, indent=2, sort_keys=False, default=str)
         with self._write_lock:
