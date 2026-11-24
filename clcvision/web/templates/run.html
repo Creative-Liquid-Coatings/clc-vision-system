@@ -2,6 +2,35 @@
 {% block title %}Run{% endblock %}
 {% block content %}
 <h1 class="sr-only">Run</h1>
-<div id="root" class="page-run" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+<!-- Keyence-style run screen (night 2): the image is the hero on the left with the filmstrip under it; the right column
+     keeps the Trigger (F5), the station extras slot and the program picker on top, then the judgement, checks and
+     counters. The layout is static; page-run.js fills the slots and updates only what changed. -->
+<div id="root" class="page-run">
+  <section class="run-view" aria-label="Inspection image">
+    <div class="rv-bar" id="rv-bar">
+      <div class="rv-info" id="rv-info"></div>
+      <div class="rv-tools" id="rv-tools"></div>
+    </div>
+    <div class="rv-stage" id="rv-stage">
+      <div class="rv-busy" aria-hidden="true"><span class="spinner"></span>Inspecting...</div>
+    </div>
+    <div class="filmstrip" id="filmstrip" role="list" aria-label="Last results (click one to see it)"></div>
+  </section>
+  <aside class="run-side" id="run-side" aria-label="Judgement, checks and counters">
+    <div class="run-bar" id="run-bar">
+      <div class="rb-row rb-trig">
+        <button class="btn primary big trigger" id="btn-trigger" type="button" disabled><span class="tg-l">Trigger</span><kbd>F5</kbd></button>
+        <div id="rb-extras" class="rb-extras"></div>
+      </div>
+      <div class="rb-row rb-mid"><div class="rb-status" id="rb-status"></div><div id="rb-modeslot"></div></div>
+      <div class="rb-row rb-ctl"><div class="rb-pickslot" id="rb-pickslot"></div></div>
+    </div>
+    <div class="run-banners" id="run-banners"></div>
+    <div class="run-judge" id="run-judge" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+    <div id="run-firstfail"></div>
+    <section class="card run-card" id="run-checks" aria-label="Checks"></section>
+    <section class="card run-card" id="run-counters" aria-label="Counters and cycle time"></section>
+  </aside>
+</div>
 {% endblock %}
 {% block scripts %}<script type="module" src="/static/js/page-run.js"></script>{% endblock %}

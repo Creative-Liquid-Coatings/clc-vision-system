@@ -67,3 +67,138 @@ export function evidenceViewer(image, tools, opts = {}) {
     "Evidence image for camera '" + image.role + "' is missing or unreadable. The judgement record is still valid; check the evidence store (Diagnostics > disk).")));
   return box;
 }
+
+// Night 2 (2026-11-23): zoomable image for the Run screen (Keyence style). Mouse wheel zooms around the cursor, drag
+// pans, double-click (or "0") fits, "+"/"-" zoom. The image is sized in CSS pixels (not CSS-scaled), so the SVG overlay
+// strokes stay crisp at any zoom. A new image is decoded off-screen and then swapped in: no blank frame between
+// back-to-back results, and the zoom is kept while the image size stays the same (inspect one area part after part).
+export function zoomViewer({ onZoom = null, onSize = null } = {}) {
+  let img = el("img", { alt: "", draggable: "false" });
+  const svg = svgEl("svg", { class: "ovl", "aria-hidden": "true" });
+  const canvas = el("div", { class: "zv-canvas", hidden: true }, img, svg);
+  const msg = el("div", { class: "zv-msg", hidden: true });
+  const node = el("div", { class: "zv", tabindex: "0", role: "img",
+    "aria-label": "Inspection image. Mouse wheel zooms, drag moves, double-click fits." }, canvas, msg);
+  let nat = null, s = 1, tx = 0, ty = 0, fitMode = true, seq = 0;
+
+  const fitScale = () => (nat && node.clientWidth && node.clientHeight ? Math.min(node.clientWidth / nat.w, node.clientHeight / nat.h) : 1);
+  function apply() {
+    if (!nat) return;
+    canvas.style.width = nat.w * s + "px";
+    canvas.style.height = nat.h * s + "px";
+    canvas.style.transform = "translate(" + Math.round(tx) + "px, " + Math.round(ty) + "px)";
+    if (onZoom) onZoom(s, fitMode);
+  }
+  function fit() {
+    if (!nat) return;
+    s = fitScale();
+    tx = (node.clientWidth - nat.w * s) / 2;
+    ty = (node.clientHeight - nat.h * s) / 2;
+    fitMode = true;
+    apply();
+  }
+  function zoomAt(f, cx, cy) {
+    if (!nat) return;
+    const fs = fitScale();
+    const s2 = Math.min(Math.max(16, fs * 2), Math.max(fs * 0.5, s * f));
+    tx = cx - (cx - tx) * (s2 / s);
+    ty = cy - (cy - ty) * (s2 / s);
+    s = s2;
+    fitMode = false;
+    apply();
+  }
+  node.addEventListener("wheel", (e) => {
+    if (!nat) return;
+    e.preventDefault();
+    const r = node.getBoundingClientRect();
+    zoomAt(Math.exp(-e.deltaY * 0.0015), e.clientX - r.left, e.clientY - r.top);
+  }, { passive: false });
+  let drag = null;
+  node.addEventListener("pointerdown", (e) => {
+    if (!nat || e.button !== 0) return;
+    drag = { x: e.clientX, y: e.clientY, tx, ty, moved: false };
+    node.setPointerCapture(e.pointerId);
+  });
+  node.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 4) return;
+    drag.moved = true;
+    tx = drag.tx + dx; ty = drag.ty + dy; fitMode = false;
+    node.classList.add("panning");
+    apply();
+  });
+  const end = () => { drag = null; node.classList.remove("panning"); };
+  node.addEventListener("pointerup", end);
+  node.addEventListener("pointercancel", end);
+  node.addEventListener("dblclick", (e) => { e.preventDefault(); fit(); });
+  node.addEventListener("keydown", (e) => {
+    const cx = node.clientWidth / 2, cy = node.clientHeight / 2;
+    if (e.key === "+" || e.key === "=") zoomAt(1.25, cx, cy);
+    else if (e.key === "-") zoomAt(0.8, cx, cy);
+    else if (e.key === "0") fit();
+    else return;
+    e.preventDefault();
+  });
+  if ("ResizeObserver" in window) new ResizeObserver(() => { if (fitMode) fit(); else apply(); }).observe(node);
+
+  async function decode(url) {
+    const my = ++seq;
+    const pre = new Image();
+    pre.decoding = "async";
+    pre.draggable = false;
+    pre.alt = "";
+    pre.src = url;
+    try { await pre.decode(); } catch (err) { return my === seq ? "error" : null; }
+    return my === seq ? pre : null;
+  }
+  function swap(pre) {
+    const w = pre.naturalWidth, h = pre.naturalHeight;
+    const same = nat && nat.w === w && nat.h === h;
+    nat = { w, h };
+    canvas.replaceChild(pre, img);           // the decoded element itself: nothing to decode again, no flash
+    img = pre;
+    msg.hidden = true;
+    canvas.hidden = false;
+    if (!same || fitMode) fit(); else apply();
+    if (onSize) onSize(w, h);
+  }
+  const api = {
+    node,
+    // Evidence image with its overlays. Resolves false when a newer image was asked for meanwhile.
+    async show(url, tools, role) {
+      const pre = await decode(url);
+      if (pre === null) return false;
+      if (pre === "error") {
+        api.message("Evidence image for camera '" + role + "' is missing or unreadable. The judgement record is still valid; check the evidence store (Diagnostics > disk).");
+        return false;
+      }
+      swap(pre);
+      drawOverlays(svg, tools, role, nat.w, nat.h);
+      svg.hidden = false;
+      return true;
+    },
+    // Live camera frame (no overlays).
+    async showLive(url) {
+      const pre = await decode(url);
+      if (!pre || pre === "error") return false;
+      swap(pre);
+      svg.replaceChildren();
+      svg.hidden = true;
+      return true;
+    },
+    message(...content) {
+      seq++;
+      msg.replaceChildren(...content);
+      msg.hidden = false;
+      canvas.hidden = true;
+      nat = null;
+      if (onZoom) onZoom(null, true);
+    },
+    highlight(toolId) { highlight(node, toolId); },
+    fit,
+    zoomBy(f) { zoomAt(f, node.clientWidth / 2, node.clientHeight / 2); },
+    size: () => nat,
+  };
+  return api;
+}
