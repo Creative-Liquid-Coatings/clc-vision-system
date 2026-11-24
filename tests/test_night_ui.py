@@ -43,7 +43,8 @@ def test_run_bar_has_a_program_picker_that_starts_a_trial_with_the_existing_api(
     run = js("page-run.js")
     assert 'api("GET", "/api/programs"' in run                                   # the list the picker shows
     assert 'api("POST", "/api/station/trial", { number, revision })' in run       # the existing trial API, unchanged
-    assert 'el("div", { class: "rb-status" }, line, programPicker(st, busy))' in run
+    assert "const pick = programPicker(st, busy);" in run and 'slot.replaceChildren(pick)' in run   # night 2: own slot
+    assert 'id="rb-pickslot"' in (WEB / "templates" / "run.html").read_text(encoding="utf-8")
     assert 'id: "rb-program"' in run and '"aria-label": "Program on the station"' in run
     assert 'p.state === "retired" || !(p.tools > 0)' in run                       # nothing that cannot run is offered
 
@@ -61,12 +62,13 @@ def test_picker_is_read_only_below_engineer_and_explains_why() -> None:
 
 def test_trigger_f5_and_sticky_bar_still_work() -> None:
     run = js("page-run.js")
-    assert "mount(root, runBar(st, r, busy)," in run
-    assert 'trig.id = "btn-trigger";' in run
+    html = (WEB / "templates" / "run.html").read_text(encoding="utf-8")
+    assert html.index('id="run-bar"') < html.index('id="run-judge"')          # night 2: top of the right column
+    assert '<button class="btn primary big trigger" id="btn-trigger"' in html
     assert 'if (e.key !== "F5") return;' in run and 'document.getElementById("btn-trigger")' in run
     css = CSS.read_text(encoding="utf-8")
     bar = css[css.index(".run-bar {"):][:220]
-    assert "position: sticky" in bar and "top: var(--top-h)" in bar
+    assert "position: sticky" in bar and "top: 0" in bar                       # sticks in the scrolling right column
     assert ".run-bar select.rb-pick" in css
 
 

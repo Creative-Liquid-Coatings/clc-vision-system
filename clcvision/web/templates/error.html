@@ -1,9 +1,14 @@
 {% extends "shell.html" %}
 {% block title %}Not found{% endblock %}
 {% block content %}
-<div class="page-head"><div><h1>Page not found</h1></div></div>
-<div class="empty">
-  <strong>{{ message or "This page does not exist." }}</strong>
-  <div class="small">Use the menu on the left, or go to the <a href="/run">Run screen</a>.</div>
+<div class="err-page">
+  <img src="/static/img/clc-mark.png" srcset="/static/img/clc-mark.png 1x, /static/img/clc-mark@2x.png 2x" alt="" width="99" height="64">
+  <div class="err-code">404</div>
+  <h1>Page not found</h1>
+  <div class="empty">
+    <strong>{{ message or "This page does not exist." }}</strong>
+    <div class="small">Use the menu on the left, or go to the Run screen.</div>
+    <a class="btn primary" href="/run">Run screen</a>
+  </div>
 </div>
 {% endblock %}
