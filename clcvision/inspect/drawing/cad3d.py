@@ -402,26 +402,34 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         if n_c:
             prog(0.4, f"Registering {cand.part_number} {cand.hand} (the other hand)".strip())
         hint, how = starts.get(cand.part_number, (None, None))
+        if n_c and model.part_number not in start_used:
+            hint = None                 # the drawing itself was searched from scratch: so is its twin (as before)
         quick = fast and hint is not None
         if hint is None and n_c and fast and model.part_number in start_used \
                 and not isinstance(tried[0][2], Exception):
             # the twin from the drawing's pose turned over, as Identify does: a rougher start than a pose found on
             # this picture, so it gets the full-quality fit (Identify's own twin fit)
             hint, how = _mirrored(tried[0][2].pose, model, cand), "the drawing's pose turned over"
-        try:
-            reg = register(img, cand, box, focal=focal, mask=mask, hint=hint, fast=quick)
-            tried.append((reg.iou, cand, reg))
-            if hint is not None:
+        reg = None
+        if hint is not None:
+            try:
+                reg = register(img, cand, box, focal=focal, mask=mask, hint=hint, fast=quick)
+            except RegistrationError:
+                reg = None
+            if reg is not None and n_c == 0 and reg.iou < START_MIN_IOU:
+                # a start pose found on another outline (Identify's own segmentation) can settle in a poorer local
+                # fit when this picture's outline is unclear: only a clean fit is kept, else the full search runs
+                # (on the stored pictures the full search then gives exactly the result of before)
+                reg = None
+            if reg is not None:
                 start_used[cand.part_number] = str(how)
-        except RegistrationError as exc:
-            if hint is None:
+        if reg is None:
+            try:
+                reg = register(img, cand, box, focal=focal, mask=mask, fast=fast)
+            except RegistrationError as exc:
                 tried.append((0.0, cand, exc))
                 continue
-            try:                     # a start pose that does not fit (another part, moved): search from scratch
-                reg = register(img, cand, box, focal=focal, mask=mask, fast=fast)
-                tried.append((reg.iou, cand, reg))
-            except RegistrationError as exc2:
-                tried.append((0.0, cand, exc2))
+        tried.append((reg.iou, cand, reg))
     timings["register_ms"] = round((time.perf_counter() - t1) * 1000.0, 1)
     tried.sort(key=lambda x: -x[0])
     best_iou, best_model, reg = tried[0]
@@ -690,6 +698,9 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                     "max_dev": round(float(np.abs(devs).max()), 3), "mean_dev": round(float(np.abs(devs).mean()), 3)},
         "warnings": warnings, "timings_ms": timings, "image_size": [int(w), int(h)],
     }
+
+
+START_MIN_IOU = 0.9      # SPEED3: a refined start pose is kept when the drawing's outline overlap is at least this
 
 
 def _pose_of(v: Any) -> CameraPose | None:

@@ -258,3 +258,16 @@ def test_compare_starts_from_the_pose_identify_found(tmp_path):
     # a start pose for another picture size is not used: the compare of before
     rep3 = compare_cad(img, lh, twin=rh, tolerance_mm=2.0, focal=700.0, partmap=dict(pm, image_size=[1920, 1080]))
     assert rep3["transform"]["start"] is None and rep3["transform"]["pose"] == base["transform"]["pose"]
+
+
+def test_a_start_pose_that_fits_poorly_falls_back_to_the_search_of_before(tmp_path):
+    lh = _model(tmp_path, "BRK-1", "LH", False)
+    rh = _model(tmp_path, "BRK-2", "RH", True)
+    img = _shaded_picture(lh)
+    base = compare_cad(img, lh, twin=rh, tolerance_mm=2.0, focal=700.0)
+    wrong = CameraPose((2.9, 0.3, 0.1), (60.0, 40.0, 700.0), 700.0)      # another view, elsewhere in the picture
+    rep = compare_cad(img, lh, twin=rh, tolerance_mm=2.0, focal=700.0,
+                      start_poses={"BRK-1": wrong.to_dict(), "BRK-2": wrong.to_dict()})
+    assert rep["transform"]["start"] is None
+    assert rep["transform"]["pose"] == base["transform"]["pose"] and rep["verdict"] == base["verdict"]
+    assert rep["outline"] == base["outline"] and rep["hand"]["found"] == base["hand"]["found"]
