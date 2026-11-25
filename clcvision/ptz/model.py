@@ -26,10 +26,11 @@ import math
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import cv2
 import numpy as np
@@ -44,7 +45,7 @@ MIN_RESPONSE = 0.05
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def safe_name(serial: str) -> str:
@@ -137,7 +138,7 @@ class PtzModel:
                 hi = mid
         return hi
 
-    def scaled_to(self, width: int, height: int) -> "PtzModel":
+    def scaled_to(self, width: int, height: int) -> PtzModel:
         """The same camera streaming another resolution (focal length scales with the width)."""
         if width == self.width and height == self.height:
             return self
@@ -202,7 +203,7 @@ class PtzModel:
         return d
 
     @staticmethod
-    def from_dict(d: dict[str, Any]) -> "PtzModel":
+    def from_dict(d: dict[str, Any]) -> PtzModel:
         d = dict(d)
         d.pop("version", None)
         d["points"] = [ZoomPoint(**p) for p in d.get("points") or []]
@@ -218,7 +219,7 @@ class PtzModel:
         return path
 
     @staticmethod
-    def load(folder: Path, serial: str) -> "PtzModel | None":
+    def load(folder: Path, serial: str) -> PtzModel | None:
         path = folder / f"{safe_name(serial)}.json"
         if not path.is_file():
             return None
@@ -331,10 +332,10 @@ def _fit_f(meas: float, f0: float, axis: str, pose: tuple[float, float], step: f
         a = View(w, h, f, p0 * model.pan_deg_per_unit, t0 * model.tilt_deg_per_unit)
         if axis == "pan":
             b = View(w, h, f, (p0 + step) * model.pan_deg_per_unit, t0 * model.tilt_deg_per_unit)
-            pred = _predicted_shift(a, b, PATCH if crop > PATCH else crop)[0]
+            pred = _predicted_shift(a, b, min(crop, PATCH))[0]
         else:
             b = View(w, h, f, p0 * model.pan_deg_per_unit, (t0 + step) * model.tilt_deg_per_unit)
-            pred = _predicted_shift(a, b, PATCH if crop > PATCH else crop)[1]
+            pred = _predicted_shift(a, b, min(crop, PATCH))[1]
         if abs(pred) < 1e-9:
             break
         f *= abs(meas) / abs(pred)

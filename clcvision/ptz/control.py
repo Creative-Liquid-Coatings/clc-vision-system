@@ -48,7 +48,7 @@ NOISE_MARGIN = 1.7           # "still" = change below STILL_LEVEL or below this 
 
 def thumbnail(img: np.ndarray) -> np.ndarray:
     """Small, area-averaged, blurred grey picture: motion shows, sensor noise mostly does not."""
-    import cv2  # noqa: PLC0415
+    import cv2
     g = img if img.ndim == 2 else cv2.cvtColor(img[..., :3], cv2.COLOR_BGR2GRAY)
     if g.dtype != np.uint8:
         g = (g.astype(np.float32) / max(float(g.max()), 1.0) * 255.0).astype(np.uint8)
@@ -94,7 +94,7 @@ class HandleBackend:
         self._borrow = borrow
 
     @staticmethod
-    def of(handle: Any) -> "HandleBackend":
+    def of(handle: Any) -> HandleBackend:
         """A backend over a bare handle (tests, scripts): no fleet lock."""
         return HandleBackend(lambda: contextlib.nullcontext(handle))
 
@@ -333,7 +333,7 @@ def adapter_for(serial: str, handle: Any, borrow: Callable[[], Any], *, home: di
         return None
     try:
         info = handle.controls() or {}
-    except Exception:  # noqa: BLE001 - unreadable controls: treated as fixed, reported by the caller
+    except Exception:
         log.debug("controls of %s unreadable", serial, exc_info=True)
         return None
     caps = info.get("capabilities") or {}

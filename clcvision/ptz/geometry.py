@@ -91,7 +91,7 @@ class View:
         ys = np.concatenate([np.zeros(n), t * h, np.full(n, h), (1 - t) * h])
         return self.to_angles(xs, ys)
 
-    def shift_of_centre(self, other: "View") -> tuple[float, float]:
+    def shift_of_centre(self, other: View) -> tuple[float, float]:
         """Where this view's centre content appears in `other`, relative to other's centre (px)."""
         az, el = self.to_angles(self.cx, self.cy)
         x, y, _ = other.to_pixels(az, el)
@@ -116,7 +116,7 @@ class Grid:
                 (self.el0 - np.asarray(el, dtype=np.float64)) * self.ppd)
 
     @staticmethod
-    def around(az_min: float, az_max: float, el_min: float, el_max: float, ppd: float) -> "Grid":
+    def around(az_min: float, az_max: float, el_min: float, el_max: float, ppd: float) -> Grid:
         w = max(1, int(math.ceil((az_max - az_min) * ppd)) + 1)
         h = max(1, int(math.ceil((el_max - el_min) * ppd)) + 1)
         return Grid(float(az_min), float(el_max), float(ppd), w, h)
@@ -147,7 +147,7 @@ def smooth_maps(fn, x0: float, y0: float, w: int, h: int, step: int = 8):
         fx_fy = _UP[key] = (fx, fy)
         while len(_UP) > 16:
             _UP.pop(next(iter(_UP)))
-    import cv2  # noqa: PLC0415 - geometry stays importable without OpenCV for pure math
+    import cv2
     uu = cv2.remap(np.asarray(u, np.float32), fx_fy[0], fx_fy[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     vv = cv2.remap(np.asarray(v, np.float32), fx_fy[0], fx_fy[1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     return uu, vv

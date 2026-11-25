@@ -27,9 +27,22 @@ from ...acquisition.base import FrameStatus
 from ...inspect import CaptureNotFound, get_captures
 from ...ptz.control import PtzError
 from ...ptz.model import calibrate
-from ...ptz.panorama import (aim_units, build_panorama, capture_angles, capture_pixels, fov_outline, frame_pose,
-                             grid_from_map)
-from ...ptz.scour import choose_detail, estimate_seconds, fixed_scour, plan_scour, polygon_angles, run_scour
+from ...ptz.panorama import (
+    aim_units,
+    build_panorama,
+    capture_angles,
+    capture_pixels,
+    fov_outline,
+    grid_from_map,
+)
+from ...ptz.scour import (
+    choose_detail,
+    estimate_seconds,
+    fixed_scour,
+    plan_scour,
+    polygon_angles,
+    run_scour,
+)
 from ...ptz.service import get_ptz, service_error
 from ...runtime.services import ServiceError
 from ..deps import get_ctx
@@ -133,7 +146,7 @@ def ptz_model(serial: str, request: Request) -> dict[str, Any]:
     svc = _svc(request)
     try:
         m = svc.model(serial)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise _err(exc) from exc
     return {**m.to_dict(), "summary": m.summary(), "table": m.table(9)}
 
@@ -178,7 +191,7 @@ def ptz_move(serial: str, body: MoveBody, request: Request) -> dict[str, Any]:
         return res.to_dict()
     except ServiceError:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise _err(exc) from exc
 
 
@@ -196,7 +209,7 @@ def ptz_home(serial: str, request: Request, body: WaitBody | None = None) -> dic
         return ctl.home(wait=bool(body and body.wait)).to_dict()
     except ServiceError:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise _err(exc) from exc
 
 
@@ -243,7 +256,7 @@ def ptz_aim(serial: str, body: AimBody, request: Request) -> dict[str, Any]:
                 "reachable": all(reach.values())}
     except ServiceError:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise _err(exc) from exc
 
 
@@ -262,7 +275,7 @@ def ptz_capture(serial: str, body: CaptureBody, request: Request) -> dict[str, A
         pose = ctl.pose()
     except ServiceError:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise _err(exc) from exc
     status = FrameStatus(int(getattr(frame, "status", FrameStatus.OK)))
     pose_small = {k: pose.get(k) for k in ("pan", "tilt", "zoom", "focus")}

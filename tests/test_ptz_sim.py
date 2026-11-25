@@ -11,7 +11,13 @@ from clcvision.ptz.control import FeaturePtz, HandleBackend, PtzError, adapter_f
 from clcvision.ptz.geometry import Grid, View
 from clcvision.ptz.sim import PtzSimDriver, SimMotion, SimOptics
 from clcvision.ptz.stitch import phase_shift
-from clcvision.ptz.visca import FakeViscaPort, ViscaBackend, ViscaCamera, from_nibbles, nibbles
+from clcvision.ptz.visca import (
+    FakeViscaPort,
+    ViscaBackend,
+    ViscaCamera,
+    from_nibbles,
+    nibbles,
+)
 
 
 def _sim(**kw):

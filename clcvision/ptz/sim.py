@@ -37,7 +37,13 @@ import numpy as np
 from .. import __version__
 from ..acquisition.base import AppliedSettings, Frame, FrameStatus
 from ..acquisition.common import CameraNotFoundError, settings_digest
-from ..model.camera import CameraIdentity, CameraInfo, CameraProfile, DriverInfo, IdentityStrength
+from ..model.camera import (
+    CameraIdentity,
+    CameraInfo,
+    CameraProfile,
+    DriverInfo,
+    IdentityStrength,
+)
 from .geometry import Grid, View, focal_from_hfov, smooth_maps
 
 SIM_PREFIX = "PTZSIM-"

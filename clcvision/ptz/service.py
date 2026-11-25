@@ -20,23 +20,24 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from ..inspect import data_dir_of, get_captures, get_jobs
 from ..runtime.services import ServiceError
 from .control import FeaturePtz, PtzError, adapter_for, ptz_capable
-from .model import PtzModel, default_model, known_profile
+from .model import PtzModel, default_model
 
 log = logging.getLogger(__name__)
 
 CAPS_TTL_S = 60.0
 STATION_WAIT_S = 30.0
-_SERVICES: dict[str, "PtzService"] = {}
+_SERVICES: dict[str, PtzService] = {}
 _LOCK = threading.Lock()
 
 
-def get_ptz(ctx: Any) -> "PtzService":
+def get_ptz(ctx: Any) -> PtzService:
     key = str(data_dir_of(ctx).resolve())
     with _LOCK:
         svc = _SERVICES.get(key)
@@ -99,7 +100,7 @@ class PtzService:
                     ctl = adapter_for(serial, handle, lambda: self.borrow(serial))
             except ServiceError:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 raise ServiceError("camera-unavailable", f"Camera {serial} could not be opened: {exc}",
                                    "Check that it is connected and not used by another program.") from exc
         if ctl is None:
@@ -110,7 +111,7 @@ class PtzService:
         return ctl
 
     def _visca_control(self, serial: str, cfg: dict[str, Any]) -> FeaturePtz:
-        from .visca import ViscaBackend, ViscaCamera, WinSerial  # noqa: PLC0415
+        from .visca import ViscaBackend, ViscaCamera, WinSerial
         with self._lock:
             port = self._visca_ports.get(serial)
             if port is None:
@@ -163,7 +164,7 @@ class PtzService:
                 ptz = True
             elif driver == "uvc":
                 path = (rec.get("identity") or {}).get("interface") or ""
-                from ..acquisition import dshow  # noqa: PLC0415
+                from ..acquisition import dshow
                 if path and dshow.available():
                     controls = dshow.get_controls(path)
                     ptz = ptz_capable(controls)
@@ -174,7 +175,7 @@ class PtzService:
                                                ("zoom", controls.get("Zoom")), ("focus", controls.get("Focus")))}
             else:
                 ptz = False
-        except Exception:  # noqa: BLE001 - unknown, not an error for a listing
+        except Exception:
             log.debug("ptz capability of %s unreadable", serial, exc_info=True)
             ptz = None
         if ranges is None:
@@ -213,7 +214,7 @@ class PtzService:
             name = f"{(rec.get('details') or {}).get('name') or ''} {rec.get('model') or ''}"
             m = default_model(serial, ctl.ranges(), w, h, name=name)
             if serial in self.visca_config():
-                from .visca import PAN_DEG_PER_UNIT, TILT_DEG_PER_UNIT  # noqa: PLC0415
+                from .visca import PAN_DEG_PER_UNIT, TILT_DEG_PER_UNIT
                 m.pan_deg_per_unit, m.tilt_deg_per_unit = PAN_DEG_PER_UNIT, TILT_DEG_PER_UNIT
                 m.notes.append("VISCA units: 0.066 deg (pan) / 0.068 deg (tilt) per unit, from the original app.")
         with self._lock:

@@ -16,7 +16,13 @@ from clcvision.ptz.control import FeaturePtz, HandleBackend
 from clcvision.ptz.geometry import Grid, hfov_from_focal
 from clcvision.ptz.model import PtzModel, calibrate, default_model
 from clcvision.ptz.panorama import aim_units, build_panorama, capture_angles
-from clcvision.ptz.scour import choose_detail, fixed_scour, plan_scour, polygon_angles, run_scour
+from clcvision.ptz.scour import (
+    choose_detail,
+    fixed_scour,
+    plan_scour,
+    polygon_angles,
+    run_scour,
+)
 from clcvision.ptz.sim import PtzSimDriver, SimOptics
 from clcvision.ptz.stitch import phase_shift
 

@@ -29,7 +29,8 @@ import ctypes
 import sys
 import threading
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 from ..acquisition.base import Frame
 from .control import GRAB_TIMEOUT_MS, PtzError
@@ -231,7 +232,7 @@ class WinSerial:
     def __init__(self, port: str, baud: int = 9600, read_timeout_ms: int = 30, write_timeout_ms: int = 500) -> None:
         if sys.platform != "win32":
             raise PtzError("WinSerial works on Windows only")
-        from ctypes import wintypes  # noqa: PLC0415
+        from ctypes import wintypes
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         k.CreateFileW.restype = wintypes.HANDLE
         k.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
