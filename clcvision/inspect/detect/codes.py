@@ -21,6 +21,7 @@ FORMAT_NAMES = ("DataMatrix,QRCode,MicroQRCode,Aztec,PDF417,Code128,Code39,Code9
                 "DataBar,DataBarExp")
 FORMATS = zxingcpp.barcode_formats_from_str(FORMAT_NAMES)
 WHOLE_2X_MAX_PX = 1_200_000
+SEARCH_MAX_PX = 6_000_000      # bigger pictures (scour mosaics) are searched at this size; label crops at full size
 GS = "\x1d"
 
 # GS1 application identifiers this map names (fixed length or variable up to GS)
@@ -121,16 +122,22 @@ def _whole_passes(gray: np.ndarray) -> list[tuple[Any, np.ndarray]]:
 def detect_codes(scene: Scene) -> list[dict[str, Any]]:
     gray = scene.crop_gray
     x0, y0 = scene.box[0], scene.box[1]
+    # a big mosaic is searched at about SEARCH_MAX_PX (15 MP: 2.6 s -> ~1 s); codes on labels are read again from
+    # full-resolution label crops (read_on_labels), small loose codes need the full picture's detail anyway
+    k = min(1.0, (SEARCH_MAX_PX / float(gray.size)) ** 0.5)
+    view = gray if k >= 1.0 else cv2.resize(gray, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
     # the candidate search and the whole-area passes run side by side (zxing-cpp releases the GIL): the whole-area
     # result is used only when no candidate decodes, so the wall time is the slower of the two, not their sum
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix="codes") as pool:
-        f_whole = pool.submit(_whole_passes, gray)
-        decoded, how = C.search_codes(gray, FORMATS, max_candidates=16, allow_3x=True)
+        f_whole = pool.submit(_whole_passes, view)
+        decoded, how = C.search_codes(view, FORMATS, max_candidates=16, allow_3x=True)
         if not decoded:
             decoded = f_whole.result()
             how = "whole area" if decoded else ""
         else:
             f_whole.cancel()
+    if k < 1.0:
+        decoded = [(b, (corners + 0.5) / k - 0.5) for b, corners in decoded]
     rmask = scene.region_mask
     out: list[dict[str, Any]] = []
     for b, corners in decoded:
@@ -150,6 +157,38 @@ def detect_codes(scene: Scene) -> list[dict[str, Any]]:
                            confidence=0.99 if not module or module >= 3.0 else 0.85, details=details))
     out += _unread(scene, gray, decoded)
     return out
+
+
+def read_on_labels(scene: Scene) -> list[dict[str, Any]]:
+    """Codes on labels that the picture-wide search missed, read from full-resolution crops of each label (lane
+    PTZREAL: the label code of a 15 MP scour mosaic read from a crop, not from the whole mosaic)."""
+    gray = scene.crop_gray
+    x0, y0 = scene.box[0], scene.box[1]
+    H, W = gray.shape
+    out: list[dict[str, Any]] = []
+    for lab in scene.labels[:6]:
+        poly = np.asarray(lab["polygon"], np.float64)
+        if poly.shape[0] < 3 or any(c["content"] and _inside_poly(c["center"], poly) for c in scene.codes):
+            continue
+        lo, hi = poly.min(axis=0), poly.max(axis=0)
+        pad = 0.15 * (hi - lo)
+        bx0, by0 = (int(max(0, v)) for v in lo - pad - (x0, y0))
+        bx1, by1 = (int(min(m, v)) for v, m in zip(hi + pad - (x0, y0), (W, H), strict=True))
+        if bx1 - bx0 < 16 or by1 - by0 < 16:
+            continue
+        for b, corners in _whole_passes(gray[by0:by1, bx0:bx1]):
+            corners = corners + (bx0, by0)
+            fmt = C._format_name(b.format)
+            module = C.module_size(b, corners, gray)
+            out.append(feature(scene, "code", corners + np.array([x0, y0]), subtype=fmt, content=b.text,
+                               confidence=0.99 if not module or module >= 3.0 else 0.85,
+                               details={"format": fmt, "module_px": round(float(module), 2) if module else None,
+                                        "decode_pass": "label crop", "parsed": parse_code(b.text)}))
+    return out
+
+
+def _inside_poly(pt: Any, poly: np.ndarray) -> bool:
+    return cv2.pointPolygonTest(poly.astype(np.float32), (float(pt[0]), float(pt[1])), False) >= 0
 
 
 def _unread(scene: Scene, gray: np.ndarray, decoded: list[tuple[Any, np.ndarray]]) -> list[dict[str, Any]]:

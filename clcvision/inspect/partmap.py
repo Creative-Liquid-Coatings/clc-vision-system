@@ -123,6 +123,13 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
             label_clips = [f for f in found if f["type"] == "clip"]
         scene.codes = (f_codes.result() if f_codes else None) or []
     labels.label_codes(scene.labels, scene.codes)
+    if scene.labels and kinds & {"codes", "labels"}:
+        t = time.perf_counter()
+        extra = codes.read_on_labels(scene)       # label codes the picture-wide search missed (big mosaics)
+        if extra:
+            scene.codes[:] = [c for c in scene.codes if c["content"] or not any(_overlaps(c, e) for e in extra)] + extra
+            labels.label_codes(scene.labels, scene.codes)
+        timings["label_codes"] = round((time.perf_counter() - t) * 1000.0, 1)
     _progress(progress, 0.45, "Looking for clips, holes, colours, text and surface marks")
     jobs: dict[str, Callable[[], Any]] = {}
     if "text" in kinds and scene.labels:
@@ -204,7 +211,7 @@ def apply_sites(scene: Scene, results: dict[str, list[dict[str, Any]]], sites: A
         r = 1.5 * float(s.get("radius") or 40.0)
         sx, sy = float(s["center"][0]), float(s["center"][1])
 
-        def dist(f: dict[str, Any]) -> float:
+        def dist(f: dict[str, Any], sx: float = sx, sy: float = sy) -> float:
             return math.hypot(f["center"][0] - sx, f["center"][1] - sy)
 
         free = [c for c in clips_ if c["type"] in ("clip", "fastener") and not c["details"].get("site")

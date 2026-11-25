@@ -54,7 +54,7 @@ def _surface_tophat(gray: np.ndarray, k: int) -> np.ndarray:
 
 def _patch(gray: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:
     x, y, w, h = bbox
-    pad = int(round(0.2 * max(w, h))) + 1
+    pad = round(0.2 * max(w, h)) + 1
     H, W = gray.shape
     p = gray[max(0, y - pad):min(H, y + h + pad), max(0, x - pad):min(W, x + w + pad)].astype(np.float32)
     p = cv2.resize(p, (PATCH, PATCH), interpolation=cv2.INTER_AREA)
@@ -78,6 +78,8 @@ def candidates(scene: Scene) -> tuple[list[dict[str, Any]], dict[str, float]]:
     inner = cv2.erode(part, np.ones((3, 3), np.uint8)) & scene.work_mask
     noise = noise_sigma(gray, inner)
     thr = max(26.0 - 12.0 * s, (7.0 - 4.0 * s) * noise)
+    if inner.any():                      # a mottled surface (a PTZ mosaic at full detail) lifts the bar above its texture
+        thr = max(thr, (2.0 - 0.8 * s) * float(np.percentile(th[inner > 0], 90)))
     excl = _codes_mask(scene)
     cand = ((th >= thr) & (inner > 0) & (excl == 0)).astype(np.uint8) * 255
     cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -97,7 +99,7 @@ def candidates(scene: Scene) -> tuple[list[dict[str, Any]], dict[str, float]]:
         cont = max(contours, key=cv2.contourArea) + np.array([[[x, y]]])
         hull = float(cv2.contourArea(cv2.convexHull(cont)))
         solidity = area / max(1.0, hull)
-        (cx, cy), (rw, rh), ang = cv2.minAreaRect(cont)
+        (cx, cy), (rw, rh), _ang = cv2.minAreaRect(cont)
         long_, short_ = max(rw, rh), max(1.0, min(rw, rh))
         peri = float(cv2.arcLength(cont, True))
         circ = 4 * math.pi * area / max(1e-6, peri * peri)

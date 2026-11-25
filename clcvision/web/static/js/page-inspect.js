@@ -2,7 +2,7 @@
 // compare it with its drawing, make a draft program. Left: source. Centre: picture (wheel zoom, drag pan, polygon).
 // Right: Look for | Deep inspect | Results | Identify | Drawing | Make program. Long work runs as jobs (progress, Cancel).
 // Deep link: /inspect?capture=<id>&tab=results|identify|program|look|deep|drawing
-import { el, api, toast, fmtNum } from "/static/js/common.js";
+import { el, api, toast, fmtNum, progNo } from "/static/js/common.js";
 import { can, needRole, button, act, mount } from "/static/js/ui.js";
 
 const KINDS = [["codes", "Codes"], ["labels", "Labels"], ["text", "Text"], ["outline", "Outline, tabs"], ["holes", "Holes, slots"],
@@ -58,7 +58,7 @@ async function loadSources() {
 }
 
 function renderLeft() {
-  const camSel = el("select", { id: "cam" }, S.cameras.length ? S.cameras.map((c) => el("option", { value: c.serial }, c.name + " (" + c.serial + ")"))
+  const camSel = el("select", { id: "cam" }, S.cameras.length ? S.cameras.map((c) => el("option", { value: c.serial }, c.name + (c.name.includes(c.serial) ? "" : " (" + c.serial + ")")))
     : el("option", { value: "" }, "No camera connected"));
   const take = button("Take picture", (e) => act(e.currentTarget, async () => {
     const serial = $("cam").value;
@@ -84,7 +84,7 @@ function renderLeft() {
     el("span", { class: "ins-cap-t" }, c.title || c.id))) : el("div", { class: "ins-note" }, "No pictures yet."));
   const hist = S.history.slice(0, 8).map((r) => {
     const id = r.inspection_id || r.id;
-    return button("No." + (r.program_number || r.program || "?") + " - " + short(r.total || r.total_status || "", 10) + " #" + id, (e) => act(e.currentTarget, async () => {
+    return button((r.program_number || r.program ? progNo(r.program_number || r.program) : "No.?") + " - " + short(r.total || r.total_status || "", 10) + " #" + id, (e) => act(e.currentTarget, async () => {
       const m = await api("POST", "/api/inspect/captures/from-result", { inspection_id: id });
       await openCapture(m.id); loadSources();
     }), { kind: "sm", disabled: !can("technician") });
@@ -102,12 +102,14 @@ async function openCapture(id) {
   if (!id) return;
   const meta = await api("GET", "/api/inspect/captures/" + encodeURIComponent(id));
   S.cap = meta; S.pm = null; S.sel = null; S.ident = null; S.plan = null; S.made = null; S.compare = null; S.poly = []; S.closed = false;
+  S.deep.est = null; S.tiles = []; S.tilePlan = []; S.zoomAdvice = null;
   const w = Math.min(meta.width, 2600);
   const img = new Image();
   img.onload = () => { S.img = img; S.imgScale = meta.width / img.naturalWidth; fit(); draw(); if (S.tab === "results") renderTab(); };
   img.src = prevUrl(id, w);
   history.replaceState(null, "", "/inspect?capture=" + encodeURIComponent(id) + "&tab=" + S.tab);
-  try { S.pm = await api("GET", "/api/inspect/captures/" + encodeURIComponent(id) + "/partmap", undefined, { quiet: true });
+  try { if (!JSON.stringify(meta.artifacts || []).includes("partmap.json")) throw new Error("no part map yet");   // no 404 in the console
+    S.pm = await api("GET", "/api/inspect/captures/" + encodeURIComponent(id) + "/partmap", undefined, { quiet: true });
     S.ident = S.pm.identify || null;
     if (S.pm.region) { S.poly = S.pm.region.map((p) => [p[0], p[1]]); S.closed = true; }
   } catch { S.pm = null; }
@@ -272,6 +274,7 @@ async function analyse(btn) {
     watchJob(r.job_id, "Analyse", async () => {
       S.pm = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/partmap");
       S.ident = S.pm.identify || null; S.plan = null; S.sel = null; S.tab = "results"; renderTabs(); renderTab(); draw();
+      if (!S.pm.outline) toast("No clear part outline here: press Draw area, click round the part and analyse again.", "error");
     });
   });
 }
@@ -325,6 +328,7 @@ function deepTab() {
   let why = "";
   if (S.ptz === null) why = "Deep inspect is not available in this build.";
   else if (!S.cap) why = "Pick a picture of a PTZ camera first.";
+  else if (S.cap.kind === "mosaic") why = "This is already a deep-inspect picture (a stitched mosaic): press Analyse to map it.";
   else if (!(ptzFrame || (S.cap.kind === "panorama")) || !ptzCam) why = "This picture is from a fixed camera: Deep inspect needs a PTZ camera. Analyse uses the full-resolution picture.";
   else if (!(S.closed && S.poly.length >= 3)) why = "Draw the area to scour first.";
   const detail = el("select", { onchange: (e) => { S.deep.detail = e.target.value; } },
@@ -458,7 +462,7 @@ function identifyTab() {
   if (r) {
     out.push(el("div", { class: r.unknown ? "ins-warn" : "ins-summary" }, r.message));
     r.candidates.forEach((c, i) => out.push(el("div", { class: "ins-cand" + (i === 0 && !r.unknown ? " best" : "") },
-      el("div", {}, el("strong", {}, c.number != null ? "No." + c.number + " " : ""), c.name || "", c.hand && !(c.name || "").includes(c.hand) ? " (" + c.hand + ")" : "",
+      el("div", {}, el("strong", {}, c.number != null ? progNo(c.number) + " " : ""), c.name || "", c.hand && !(c.name || "").includes(c.hand) ? " (" + c.hand + ")" : "",
         el("span", { class: "muted small" }, " - score " + fmtNum(c.score, 2))),
       el("div", { class: "score" }, el("i", { style: { width: Math.round(c.score * 100) + "%" } })),
       el("ul", {}, c.evidence.map((x) => el("li", {}, x)), c.against.map((x) => el("li", { class: "against" }, x))),
@@ -548,8 +552,8 @@ function drawingTab() {
     const q = !S.pm && areaParam() ? "?area=" + encodeURIComponent(areaParam()) : "";
     out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Measured drawing of this part"),
       el("div", { class: "ins-note" }, S.pm ? "From the part map (outline, holes, slots)." : areaParam() ? "From the drawn area." : "Draw round the part or analyse it first for a clean outline."),
-      el("div", { class: "ins-row" }, el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.dxf" + q, class: "btn sm" }, "DXF"),
-        el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.svg" + q, class: "btn sm", target: "_blank" }, "SVG"))));
+      el("div", { class: "ins-row" }, el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.dxf" + q, class: "btn sm" }, "Download DXF"),
+        el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.svg" + q, class: "btn sm", target: "_blank" }, "Open SVG"))));
   }
   return out;
 }
@@ -565,17 +569,18 @@ function programTab() {
   if (!S.pm) return el("div", { class: "ins-note" }, "Analyse the picture first.");
   if (!S.plan) return el("div", { class: "ins-note" }, "Working out the tools...");
   const best = S.ident && !S.ident.unknown && S.ident.candidates[0];
-  const name = el("input", { type: "text", id: "pname", placeholder: "Program name", value: (S.pm.summary.part_numbers || [])[0] ? "Part " + S.pm.summary.part_numbers[0] : "" });
+  const name = el("input", { type: "text", id: "pname", placeholder: "Program name", value: (S.pm.summary.part_numbers || [])[0] ? "Part " + S.pm.summary.part_numbers[0]
+    : "Draft from " + short((S.cap && (S.cap.title || S.cap.id)) || "picture", 40) });
   const num = el("input", { type: "number", id: "pnum", min: 1, placeholder: "next free" });
   const rows = S.plan.map((r) => el("label", {}, el("input", { type: "checkbox", checked: r.fixed || (r.feature_id && S.planSel.has(r.feature_id)), disabled: r.fixed,
     onchange: (e) => { if (e.target.checked) S.planSel.add(r.feature_id); else S.planSel.delete(r.feature_id); } }),
     el("span", {}, r.title, " ", el("span", { class: "k" }, (r.feature_id && r.feature_id.startsWith("F") ? r.feature_id + " - " : "") + r.tool_type))));
   const out = [el("div", { class: "ins-sec" }, el("h3", {}, "Draft program from this part map"),
-    best ? el("div", { class: "ins-warn" }, "This looks like No." + best.number + " " + (best.name || "") + ": check it is not already programmed.") : null,
+    best ? el("div", { class: "ins-warn" }, "This looks like " + (best.number != null ? progNo(best.number) + " " : "") + (best.name || "") + ": check it is not already programmed.") : null,
     el("div", { class: "ins-row" }, name), el("div", { class: "ins-row" }, el("span", { class: "small" }, "Number"), num),
     el("div", { class: "ins-plan" }, rows),
     el("div", { class: "ins-row", style: { marginTop: "8px" } }, button("Make draft program", (e) => act(e.currentTarget, async () => {
-      const n = $("pname").value.trim(); if (!n) throw new Error("Give the program a name.");
+      const n = $("pname").value.trim(); if (!n) { toast("Type a program name first.", "error"); $("pname").focus(); return; }
       const body = { capture_id: S.cap.id, name: n, feature_ids: [...S.planSel] };
       if (S.plan.some((r) => r.feature_id === "outline")) { /* outline / surface ids travel with the features */ }
       const v = parseInt($("pnum").value, 10); if (v > 0) body.number = v;
@@ -584,9 +589,11 @@ function programTab() {
     el("div", { class: "ins-note" }, "Saved as a DRAFT: nothing runs in production until it is checked in Studio and approved."))];
   if (S.made) {
     const sr = S.made.report.source_run;
-    out.push(el("div", { class: "ins-made" }, "Draft No." + S.made.number + " rev " + S.made.revision + " saved. On its own picture: " + sr.total + ". ",
+    out.push(el("div", { class: "ins-made" }, "Draft " + progNo(S.made.number) + " rev " + S.made.revision + " saved. On its own picture (" + (S.cap ? S.cap.id : "") + "): " + sr.total + ". ",
       el("a", { href: S.made.url }, "Open in Studio"),
-      S.made.report.dropped.length ? el("ul", { class: "ins-hints" }, S.made.report.dropped.map((d) => el("li", {}, d.id + " left out: " + d.why))) : null));
+      el("div", { class: "ins-note" }, "Studio opens on the station camera's picture, not this one: take a picture of this part there before judging the tool positions."),
+      S.cap && !S.cap.px_per_mm ? el("div", { class: "ins-warn" }, "No scale on this picture: the draft measures in pixels, so its 'mm' values are pixels until the camera role's scale is set.") : null,
+      S.made.report.dropped.length ? el("ul", { class: "ins-hints" }, S.made.report.dropped.map((d) => el("li", {}, (d.name || d.id) + " left out: " + String(d.why || "").replace(/^(ERROR|NG|ERR)\s*/i, "").slice(0, 120)))) : null));
   }
   return out;
 }

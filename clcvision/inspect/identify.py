@@ -27,6 +27,7 @@ from ..tools.paint import default_catalogue
 from .detect.base import colour_word
 
 UNKNOWN_BELOW = 0.35
+HAND_MARGIN = 0.1          # a mirror pair closer than this in score: the hand is not told
 CAD_3D_MIN_FIT = 0.6       # coarse silhouette overlap a drawing needs before the 3D registration is run
 PART_REF_KEY = "part_ref"
 REF_KINDS = ["outline", "colors", "codes", "labels", "clips", "holes", "text"]
@@ -295,12 +296,21 @@ def score_entry(pm: dict[str, Any], entry: dict[str, Any]) -> tuple[float, list[
         if same:
             pos.append((0.6, f"The code {same[0]} is the one on {who}'s reference part."))
     # part numbers
-    hay = [_norm(x) for x in codes + texts + list(s.get("part_numbers") or [])]
+    hay_raw = [str(x) for x in codes + texts + list(s.get("part_numbers") or [])]
+    hay = [_norm(x) for x in hay_raw]
     for pn in entry.get("part_numbers") or []:
         key = _norm(pn)
         if len(key) >= 4 and any(key in h for h in hay):
             pos.append((0.6, f"Part number {pn} of {who} is on the part."))
             break
+    # the hand printed on the label ("RH MIDNIGHT ...")
+    if entry.get("hand"):
+        from .detect.cadfit import hand_word
+        said = hand_word(" ".join(hay_raw))
+        if said == str(entry["hand"]).upper():
+            pos.append((0.5, f"The label says {said}."))
+        elif said:
+            neg.append((0.6, f"The label says {said}; {who} is {entry['hand']}."))
     # label words
     for word in entry.get("text_words") or []:
         r = _fuzzy_in(word, texts)
@@ -410,6 +420,7 @@ def identify(pm: dict[str, Any], library: list[dict[str, Any]], top: int = 5, ca
                        "hand": entry.get("hand"), "state": entry.get("state"), "score": score, "evidence": why,
                        "against": against})
     ranked.sort(key=lambda c: (-c["score"], c["number"] if c["number"] is not None else 1 << 30))
+    unknown_hand = False
     best = ranked[0] if ranked else None
     unknown = best is None or best["score"] < UNKNOWN_BELOW or not best["evidence"]
     if best is None:
@@ -422,14 +433,25 @@ def identify(pm: dict[str, Any], library: list[dict[str, Any]], top: int = 5, ca
         sure = "clearly" if best["score"] - second >= 0.2 else "probably"
         what = f"program {best['number']} - {best['name']}" if best["number"] is not None else best["name"]
         message = f"This is {sure} {what} (score {best['score']:.2f})."
+        twin = next((c for c in ranked[1:4] if best.get("hand") and c.get("hand") and c["hand"] != best["hand"]
+                     and c.get("kind") == best.get("kind")), None)
+        close = twin is not None and best["score"] - twin["score"] < HAND_MARGIN
+        undecided_3d = twin is not None and reg is not None and reg.get("ok") and not reg.get("decided") \
+            and not any("The label" in e for e in best["evidence"])
+        if twin is not None and (close or undecided_3d) and not (reg or {}).get("decided"):
+            unknown_hand = True             # QA2: 0.42 against 0.41 was shown as "probably RH"
+            message = (f"{best['name']} or {twin['name']}: the hand cannot be told from this picture "
+                       f"(scores {best['score']:.2f} and {twin['score']:.2f}). Read the RH / LH or part number on "
+                       "the label (Zoom in and read), or show the clip side to the camera.")
     out = {"candidates": ranked[:top], "unknown": unknown, "threshold": UNKNOWN_BELOW, "message": message,
+           "hand_undecided": unknown_hand,
            "library_size": len(library), "cad_fits": fits, "cad_registration": None, "clip_sites": None}
     if reg:
         out["cad_registration"] = {k: v for k, v in reg.items() if k != "candidates"}
         out["cad_registration"]["candidates"] = reg.get("candidates") or {}
         if reg.get("best"):            # positions are the same for both hands (mirror pose); visibility is the best's
             out["clip_sites"] = reg["candidates"][reg["best"]]["sites"]
-        if reg.get("message"):
+        if reg.get("message") and not unknown_hand:
             out["message"] += " " + reg["message"]
     return out
 

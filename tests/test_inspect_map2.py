@@ -239,3 +239,61 @@ def test_zoom_read_on_the_ptz_simulator_aims_zooms_and_merges(ptz_env):
     assert z["capture_id"] == res["closeup_id"] and "reading" in z
     assert pm["summary"]["zoom_reads"] and "Zoomed in on F001" in pm["summary"]["text"]
     assert json.dumps(pm)                                # still plain JSON
+
+
+# ------------------------------------------------------------------------------------------------ QA2 / PTZREAL findings
+def test_hand_words_and_dark_warm_black():
+    from clcvision.inspect.detect.base import colour_word
+    from clcvision.inspect.detect.cadfit import hand_word
+    assert hand_word("RH MIDNIGHT 1AW Item # PT01216409-B-002") == "RH"
+    assert hand_word("LEFT HAND fascia") == "LH" and hand_word("RH / LH kit") is None and hand_word("ARCH") is None
+    assert colour_word((24.3, 10.0, 0.0)) == "black"           # black plastic under warm light (was 'red')
+    assert colour_word((40.0, 50.0, 10.0)) == "red"
+
+
+def test_mirror_pair_close_scores_say_the_hand_is_not_told(tmp_path):
+    from clcvision.cad.model import CadLibrary
+    from clcvision.inspect.identify import cad_entries, identify
+    from tests.test_inspect_map import _plate_model
+    _plate_model(tmp_path, "PT01356769", "RH", synth.PART)
+    _plate_model(tmp_path, "PT01356768", "LH", synth.PART * np.array([-1, 1]))
+    lib = CadLibrary(tmp_path)
+    img = synth.make_part(6, code="")
+    pm = analyze(img, region=synth.region(), options={"read_text": False})
+    res = identify(pm, cad_entries(lib), cad=lib)
+    a, b = res["candidates"][0], res["candidates"][1]
+    if abs(a["score"] - b["score"]) < 0.1:
+        assert res["hand_undecided"] and "the hand cannot be told" in res["message"]
+        assert "probably" not in res["message"]
+    pm["summary"]["texts"] = ["RH 1AW MIDNIGHT"]                  # the label names the hand
+    res = identify(pm, cad_entries(lib), cad=lib)
+    assert res["candidates"][0]["hand"] == "RH" and any("The label says RH" in e for e in res["candidates"][0]["evidence"])
+    assert not res["hand_undecided"]
+
+
+def test_label_code_is_read_from_a_full_resolution_crop_on_a_big_picture():
+    """A 4-module-px Data Matrix on a label in a 9 MP picture: the picture-wide search runs at 6 MP (too coarse for
+    it), the label crop reads it at full resolution."""
+    rng = np.random.default_rng(3)
+    h, w = 2600, 3600
+    img = (40 + rng.normal(0, 3, (h, w, 3))).clip(0, 255).astype(np.uint8)
+    cv2.rectangle(img, (1500, 1100), (2100, 1500), (235, 236, 236), -1)
+    code = synth.code_image("26241A63034581AW000039", "DataMatrix", scale=3)
+    ch, cw = code.shape
+    img[1200:1200 + ch, 1900 - cw:1900] = np.where(code[..., None] < 128, 20, 235).astype(np.uint8)
+    area = [[1000, 700], [2600, 700], [2600, 1900], [1000, 1900]]
+    pm = analyze(img, region=area, options={"read_text": False, "kinds": ["codes", "labels"]})
+    codes = [f for f in pm["features"] if f["type"] == "code" and f["content"]]
+    assert [c["content"] for c in codes] == ["26241A63034581AW000039"]
+
+
+def test_loose_rectangle_round_the_fascia_still_gives_an_outline():
+    path = (__import__("pathlib").Path(r"C:\Users\W4-E9\.openclaw\workspace\research\machine-vision\keyence-2026-11-25")
+            / "drawings" / "neo-quarter-fascia" / "reference_view" / "reference.jpg")
+    if not path.exists():
+        pytest.skip("the fascia reference photo is not on this machine")
+    img = cv2.imread(str(path))
+    pm = analyze(img, region=[[400, 150], [1350, 150], [1350, 960], [400, 960]], options={"read_text": False})
+    assert pm["outline"] is not None                               # QA2: was "97 % of the region" -> no outline
+    xs = [p[0] for p in pm["outline"]]
+    assert min(xs) < 560 and max(xs) > 1150

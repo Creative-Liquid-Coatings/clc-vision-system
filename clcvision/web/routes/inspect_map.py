@@ -26,8 +26,8 @@ from pydantic import BaseModel, Field
 
 from ...inspect import CaptureError, CaptureNotFound, get_captures, get_jobs
 from ...inspect.autoprogram import AutoProgramError, make_program, plan
-from ...inspect.identify import build_library, cad_library, identify
 from ...inspect.detect import zoomread
+from ...inspect.identify import build_library, cad_library, identify
 from ...inspect.partmap import KINDS, PartMapError, analyze, render_overlay, summarize
 from ...ptz.panorama import aim_units, capture_angles
 from ...ptz.service import get_ptz
@@ -260,7 +260,7 @@ def zoom_read(body: ZoomReadBody, request: Request) -> dict[str, Any]:
     w, h = int(meta.get("width") or pm["image_size"][0]), int(meta.get("height") or pm["image_size"][1])
     try:
         model = svc.model(serial).scaled_to(w, h)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise ServiceError("ptz-no-model", f"Camera {serial} has no extents model yet: {exc}",
                            "Calibrate the camera on the PTZ page first.") from exc
     feature_px = float(max(f.get("size_px") or [40.0]))

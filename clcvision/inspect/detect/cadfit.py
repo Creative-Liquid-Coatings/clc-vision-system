@@ -112,6 +112,15 @@ def project_holes(model: Any, pose: Any, size: tuple[int, int]) -> list[dict[str
             for hole, p, zz in zip(model.holes, uv, z, strict=True) if np.isfinite(p).all()]
 
 
+def hand_word(text: str) -> str | None:
+    """'RH' / 'LH' when the label text names one hand (RH, LH, RIGHT HAND, LEFT HAND), else None."""
+    import re
+    t = text.upper()
+    rh = bool(re.search(r"\bRH\b|RIGHT[ -]?HAND", t))
+    lh = bool(re.search(r"\bLH\b|LEFT[ -]?HAND", t))
+    return "RH" if rh and not lh else ("LH" if lh and not rh else None)
+
+
 def _near(features: list[dict[str, Any]], types: tuple[str, ...], xy: list[float], r: float) -> dict[str, Any] | None:
     best, bd = None, None
     for f in features:
@@ -142,7 +151,7 @@ def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[
     for pn in parts:
         try:
             models[pn] = lib.get(pn)
-        except Exception:  # noqa: BLE001 - a broken drawing is skipped
+        except Exception:  # noqa: BLE001, S112 - a broken drawing is skipped
             continue
     if not models:
         return None
@@ -213,6 +222,14 @@ def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[
         if label:
             score += 3.0
             ev.insert(0, f"The label reads part number {pn}.")
+        said = hand_word(texts)
+        if said and m.hand:                       # a label printed "RH MIDNIGHT ..." (lane PTZREAL)
+            if said == m.hand.upper():
+                score += 2.0
+                ev.insert(0, f"The label says {said}.")
+            else:
+                score -= 2.0
+                ag.insert(0, f"The label says {said}, not {m.hand}.")
         cands[pn] = {"part_number": pn, "hand": m.hand, "iou": round(float(r.iou), 4),
                      "edge_fit_px": None if not math.isfinite(r.edge_fit_px) else round(float(r.edge_fit_px), 2),
                      "pose": r.pose.to_dict(), "sites": sites, "holes": holes, "holes_seen": seen_holes,

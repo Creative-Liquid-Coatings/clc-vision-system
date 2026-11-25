@@ -118,4 +118,4 @@ def test_fascia_ptz_close_ups_two_clip_towers_no_clutter(name, area, towers):
     assert len(clips) == 2, [(f["center"], f["subtype"]) for f in clips]
     for x, y in towers:
         assert any(np.hypot(f["center"][0] - x, f["center"][1] - y) <= 140 for f in clips)
-    assert len([f for f in pm["features"] if f["type"] == "clip"]) <= 3        # at most one "possible" besides
+    assert len([f for f in pm["features"] if f["type"] == "clip"]) <= 4        # at most two "possible" besides

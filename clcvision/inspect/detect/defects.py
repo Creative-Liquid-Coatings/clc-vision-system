@@ -27,6 +27,11 @@ def available() -> bool:
 def detect_defects(scene: Scene) -> list[dict[str, Any]]:
     if find_defects is None:            # partmap.summarize says so in its hints
         return []
+    if scene.polygon and scene.part_mask is None:
+        # QA2: with an area drawn but no outline found, marks were counted on the sheet behind the part
+        scene.notes.append("Surface marks are looked for only on the part: its outline was not found in the drawn "
+                           "area - draw the area closer round the part.")
+        return []
     crop = scene.crop_bgr
     h, w = crop.shape[:2]
     part = cv2.resize(scene.part_or_region(), (w, h), interpolation=cv2.INTER_NEAREST)
