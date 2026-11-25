@@ -196,7 +196,7 @@ async function loadCompare() {
     if ((cmp.cmeta.artifacts || []).indexOf("drawing-compare.json") >= 0) {
       try {
         const rep = await api("GET", "/api/inspect/captures/" + enc(cmp.capture) + "/artifact/drawing-compare.json", undefined, { quiet: true });
-        if (!cmp.drawing || rep.drawing === cmp.drawing) cmp.report = rep;
+        if (cmp.drawing && rep.drawing === cmp.drawing) cmp.report = rep;     // the last comparison with THIS drawing
       } catch (err) { cmp.report = null; }
     }
     if (cmp.report && cmp.report.region && !qs.get("area")) cmp.polygon = cmp.report.region;
