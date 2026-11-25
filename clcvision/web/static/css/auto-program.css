@@ -44,6 +44,9 @@
 .ap-bar > span { display: block; height: 100%; width: 0; background: var(--accent, #3b82f6); transition: width .3s; }
 .ap-review { width: 100%; border-collapse: collapse; font-size: .82rem; table-layout: fixed; }
 .ap-review col.c-img { width: 84px; } .ap-review col.c-st { width: 34px; }
+/* lane CADFIX (LIVE2 P5): at 1366 px the nowrap value ran over the tolerance column - wrap it inside its own cell */
+.ap-review col.c-val { width: 24%; } .ap-review col.c-tol { width: 34%; }
+.ap-review td.ap-num { white-space: normal; overflow-wrap: anywhere; }
 .ap-review td { overflow-wrap: anywhere; }
 .ap-review td, .ap-review th { padding: 4px; border-bottom: 1px solid var(--line, #2a2a2a); text-align: left; vertical-align: top; }
 .ap-review img { width: 78px; height: 44px; object-fit: cover; border-radius: 4px; display: block; background: #000; }

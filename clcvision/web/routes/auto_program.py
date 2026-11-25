@@ -7,8 +7,10 @@ GET  /api/auto/parts                       drawings of the CAD library [{part_nu
 POST /api/auto/overview  {serial}          technician+: an overview picture that records the camera pose
 POST /api/auto/identify  {capture_id, part_number?, polygon?}  technician+ -> job: part number, hand, side,
                                            pose, outline (capture artifact auto-identify)
-POST /api/auto/plan      {capture_id, serial?, detail?, off?, label?}  technician+: sites, shots, route and
-                                           time estimate (artifact auto-plan); nothing moves
+POST /api/auto/plan      {capture_id, serial?, detail?, off?, label?, moves?}  technician+: sites, shots, route
+                                           and time estimate (artifact auto-plan); nothing moves. label = a found
+                                           label or a click {x, y} (grown into the label: autoroute.label_at);
+                                           moves = {site id: [x, y]} sites placed by hand (lane CADFIX)
 POST /api/auto/build     {capture_id, serial?, name?}  technician+ -> job: moves through the shots (close-ups
                                            arrive as partial results), teaches the checks, builds the DRAFT program
                                            (artifacts auto-build + auto-program); start pose restored; Cancel works
@@ -54,7 +56,11 @@ class PlanBody(BaseModel):
     serial: str | None = None
     detail: str = "normal"
     off: list[str] = Field(default_factory=list)
-    label: dict[str, float] | None = None
+    # the label: a found label (as Identify returns it) or a click {x, y} on the overview, grown into the label's
+    # rectangle (lane CADFIX: "Click the label" in step 3)
+    label: dict[str, Any] | None = None
+    # sites moved by hand: site id -> [x, y] overview px (lane CADFIX: click to move any site)
+    moves: dict[str, list[float]] = Field(default_factory=dict)
     merge: bool = True
 
 
@@ -302,7 +308,24 @@ def _plan(request: Request, body: PlanBody) -> dict[str, Any]:
     if body.detail not in ("quick", "normal", "fine"):
         raise ServiceError("bad-detail", "Detail must be quick, normal or fine.", "Pick a detail level.")
     label = body.label or ident.get("label")
+    w_img, h_img = int(meta["width"]), int(meta["height"])
+    if body.label is not None and "source" not in body.label:          # a click: grow it into the label
+        try:
+            x, y = float(body.label["x"]), float(body.label["y"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ServiceError("bad-click", "The label click needs x and y on the picture.",
+                               "Click on the label in the picture.") from exc
+        if not (0 <= x < w_img and 0 <= y < h_img):
+            raise ServiceError("bad-click", "The click is outside the picture.", "Click on the label in the picture.")
+        from ...inspect.autoroute import label_at
+        image = st.image(body.capture_id)
+        label = label_at(image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR), x, y, ident, model)
     sites = plan_sites(ident, model, label=label, detail=body.detail)
+    from ...inspect.autoroute import apply_moves
+    try:
+        apply_moves(sites, body.moves, (w_img, h_img))
+    except AutoRouteError as exc:
+        raise ServiceError("bad-click", str(exc), "Click on the site in the picture.") from exc
     for s in sites:
         if s["id"] in body.off:
             s["enabled"] = False
@@ -324,6 +347,7 @@ def _plan(request: Request, body: PlanBody) -> dict[str, Any]:
             except Exception:  # noqa: BLE001
                 shot["outline"] = None
     out = {"capture_id": body.capture_id, "serial": serial, "detail": body.detail, "off": body.off,
+           "moves": {k: [round(float(v[0]), 2), round(float(v[1]), 2)] for k, v in body.moves.items() if len(v) == 2},
            "label": label, "all_sites": sites, "overview_checks": overview_checks(ident, model, surface_types()),
            **plan}
     st.save_json(body.capture_id, PLAN, out)
