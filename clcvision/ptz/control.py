@@ -40,7 +40,9 @@ from ..runtime.aim import STILL_FRAMES, STILL_LEVEL, sharpness
 log = logging.getLogger(__name__)
 
 AXES = {"pan": "Pan", "tilt": "Tilt", "zoom": "Zoom", "focus": "Focus"}
-TOLERANCE = {"pan": 1.0, "tilt": 1.0, "zoom": 200.0, "focus": 30.0}   # read-back slack (units)
+# read-back slack (units): pan/tilt land exactly on their integer step (a live read-back 1 unit short is still
+# moving); zoom read-back is a little off on the ValueHD (8000 -> 7999, 0 -> 6)
+TOLERANCE = {"pan": 0.5, "tilt": 0.5, "zoom": 60.0, "focus": 30.0}
 GRAB_TIMEOUT_MS = 2000
 FOCUS_STABLE = 0.06          # two frames whose sharpness agrees this closely: focus has stopped moving
 NOISE_MARGIN = 1.7           # "still" = change below STILL_LEVEL or below this many times the quietest pair seen

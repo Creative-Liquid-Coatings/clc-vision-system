@@ -58,8 +58,8 @@ class SimOptics:
     hfov0: float = 57.0                 # degrees at zoom 0 (30.9 px/deg at the centre of 1920 px)
     zoom_max: int = 16384
     mag_max: float = 7.7                # magnification at zoom_max (exponential in between)
-    bore_pan: float = 0.30              # optical-axis drift at zoom_max (deg), linear in zoom
-    bore_tilt: float = -0.20
+    bore_pan: float = 1.30              # optical-axis drift at zoom_max (deg), linear in zoom; the real HD Camera
+    bore_tilt: float = -0.15            # drifts ~0.57 deg right by zoom 4000, ~1.3 deg by 12288 (real_frames_check)
     backlash_pan: float = 0.20          # deg
     backlash_tilt: float = 0.15
     backlash_focus: float = 200.0       # focus units
