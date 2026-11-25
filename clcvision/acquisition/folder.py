@@ -131,6 +131,14 @@ class WatchFolderHandle:
                     since = time.monotonic()
         return False
 
+    @property
+    def min_grab_timeout_ms(self) -> int:
+        """The folder's configured wait: the fleet never gives it less, so a slow device or upload gets its time."""
+        try:
+            return max(0, int(self._cfg.get("wait_ms") or DEFAULT_WAIT_MS))
+        except (TypeError, ValueError):
+            return DEFAULT_WAIT_MS
+
     def grab(self, timeout_ms: int = 1000) -> Frame:
         with self._lock:
             if self._closed:

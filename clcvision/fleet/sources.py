@@ -16,6 +16,7 @@ handle's counters and the driver's own diagnose() when it has one (bounded by a 
 """
 from __future__ import annotations
 
+import inspect
 import ipaddress
 import re
 import threading
@@ -45,6 +46,15 @@ def _timed(fn: Any, timeout_s: float) -> tuple[Any, str]:
     if t.is_alive():
         return None, f"no answer within {timeout_s:g} s"
     return box.get("value"), box.get("error", "")
+
+
+def _accepts(fn: Any, name: str) -> bool:
+    """True when fn takes a keyword argument called name."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _check(label: str, verdict: str, text: str) -> dict[str, str]:
@@ -275,7 +285,18 @@ class CameraSourcesMixin:
         driver = self._registry.driver(driver_id)
         dfn = getattr(driver, "diagnose", None)
         if callable(dfn) and (not live or driver_id == "gige"):
-            value, err = _timed(lambda: dfn(serial), DIAGNOSE_TIMEOUT_S)
+            def call() -> Any:
+                return dfn(serial)
+            if driver_id == "gige" and handle is not None and _accepts(dfn, "handle"):
+                # the fleet holds the camera: diagnose through that open handle (a second control session would be
+                # refused), one user at a time, and without the jumbo-packet test that changes its packet size
+                kw = {k: v for k, v in (("handle", handle), ("frames", 3), ("jumbo", False)) if _accepts(dfn, k)}
+                lock = self._serial_lock(serial)
+
+                def call() -> Any:   # noqa: F811 - the open-handle variant
+                    with lock:
+                        return dfn(serial, **kw)
+            value, err = _timed(call, DIAGNOSE_TIMEOUT_S)
             drv = dict(value or {}) if not err else {"error": err}
         checks = self._checks(kind, driver_id, details, live, drv, handle)
         present = self._presence(serial, ident)

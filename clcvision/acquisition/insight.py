@@ -300,6 +300,8 @@ def decode_bmp(data: bytes) -> np.ndarray:
 class InSightHandle:
     """An opened In-Sight: a persistent session, serialised; reconnects once when the session dropped."""
 
+    min_grab_timeout_ms = 6000    # trigger (SW8) + picture transfer (RB): the fleet never gives it less
+
     def __init__(self, identity: CameraIdentity, cfg: dict[str, Any]) -> None:
         self.identity = identity
         self._cfg = dict(cfg)

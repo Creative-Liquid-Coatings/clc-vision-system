@@ -261,7 +261,9 @@ class FleetServiceImpl(CameraSourcesMixin):
             return frame
         with self._serial_lock(serial):
             try:
-                frame = handle.grab(timeout_ms)
+                # a camera that needs longer than the program's time (an In-Sight triggers and sends its picture, a
+                # watch folder waits for the device to write the file) gets its own budget (2026-11-25)
+                frame = handle.grab(max(int(timeout_ms), _min_grab_ms(handle)))
             except Exception as exc:  # noqa: BLE001 - fail closed, never let a driver crash the trigger path
                 self._drop_handle(serial, handle)
                 status = FrameStatus.TIMEOUT if isinstance(exc, TimeoutError) else FrameStatus.INCOMPLETE
@@ -274,6 +276,17 @@ class FleetServiceImpl(CameraSourcesMixin):
                                  code="identity-mismatch", binding=binding.key)
         self._remember(binding.key, frame)
         return frame
+
+    def grab_budget_ms(self, station: str, role: str, timeout_ms: int) -> int:
+        """The grab time a role really gets: the caller's timeout, or more when its open camera declares
+        min_grab_timeout_ms. The station sizes its hang guard with it."""
+        try:
+            binding = self._require_binding(station, role)
+        except ServiceError:
+            return int(timeout_ms)
+        with self._lock:
+            handle = self._handles.get(binding.serial)
+        return max(int(timeout_ms), _min_grab_ms(handle)) if handle is not None else int(timeout_ms)
 
     def last_frame(self, station: str, role: str) -> Frame | None:
         with self._lock:
@@ -971,4 +984,12 @@ def _is_builtin_camera(cam: Any) -> bool:
                     if x)
     from ..acquisition.uvc import looks_builtin
     return looks_builtin(name)
+
+
+def _min_grab_ms(handle: Any) -> int:
+    """A camera handle's own minimum grab time (0 when it declares none)."""
+    try:
+        return max(0, int(getattr(handle, "min_grab_timeout_ms", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
 

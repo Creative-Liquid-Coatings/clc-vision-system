@@ -743,10 +743,22 @@ class StationServiceImpl:
         out: dict[str, Frame | BaseException] = {}
         for role, fut in futures.items():
             try:
-                out[role] = fut.result(timeout=timeout_ms / 1000.0 + 5.0)
+                out[role] = fut.result(timeout=self._grab_wait_s(role, timeout_ms))
             except Exception as exc:  # noqa: BLE001 (TimeoutError included)
                 out[role] = exc
         return out
+
+    def _grab_wait_s(self, role: str, timeout_ms: int) -> float:
+        """Hang guard for one role's grab (the driver bounds its own wait): the program's time + 5 s, and twice the
+        camera's own budget + 5 s for a camera that needs longer (In-Sight, watch folder)."""
+        budget = int(timeout_ms)
+        fn = getattr(self._fleet, "grab_budget_ms", None)
+        if callable(fn):
+            try:
+                budget = max(budget, int(fn(self._station_id, role, timeout_ms)))
+            except Exception:  # noqa: BLE001 - the plain guard then
+                log.debug("grab budget of role %s unknown", role, exc_info=True)
+        return timeout_ms / 1000.0 + 5.0 if budget <= int(timeout_ms) else 2.0 * budget / 1000.0 + 5.0
 
     @staticmethod
     def _grab_fault(role: str, exc: BaseException) -> Reason:
