@@ -11,7 +11,13 @@ import pytest
 
 from clcvision.model.program import Program
 from clcvision.tools.matching import FAST_MAX_PIXELS, PatternModel
-from clcvision.tools.options import FAST_LOCATOR, HELP, fast_locator, new_program_options, with_new_program_options
+from clcvision.tools.options import (
+    FAST_LOCATOR,
+    HELP,
+    fast_locator,
+    new_program_options,
+    with_new_program_options,
+)
 
 STATIC = Path(__file__).resolve().parents[1] / "clcvision" / "web" / "static" / "studio"
 
