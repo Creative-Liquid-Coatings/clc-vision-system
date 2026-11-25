@@ -71,7 +71,9 @@ export function startTour(tour, opts = {}) {
   endTour(false);
   const root = document.createElement("div");
   root.id = "tour-root";
-  root.innerHTML = '<div class="tour-block"></div><div class="tour-spot" hidden></div>' +
+  root.innerHTML = '<div class="tour-block"></div>' +
+    '<div class="tour-dim" data-d="t"></div><div class="tour-dim" data-d="b"></div><div class="tour-dim" data-d="l"></div><div class="tour-dim" data-d="r"></div>' +
+    '<div class="tour-spot" hidden></div>' +
     '<div class="tour-pop" role="dialog" aria-modal="false" aria-live="polite">' +
     '<div class="tour-count"></div><h3 class="tour-title"></h3><p class="tour-text"></p><p class="tour-miss" hidden>This part is not on the screen right now.</p>' +
     '<div class="tour-btns"><button type="button" class="btn sm" data-t="skip">Skip tour</button><span class="spacer"></span>' +
@@ -134,7 +136,10 @@ function place() {
   const pw = Math.min(360, vw - 24);
   pop.style.width = pw + "px";
   const ph = pop.offsetHeight || 160;
+  const dim = (d, l, t, wd, ht) => Object.assign(root.querySelector('.tour-dim[data-d="' + d + '"]').style,
+    { left: l + "px", top: t + "px", width: Math.max(0, wd) + "px", height: Math.max(0, ht) + "px" });
   if (!target || !target.isConnected) {
+    dim("t", 0, 0, vw, vh); dim("b", 0, 0, 0, 0); dim("l", 0, 0, 0, 0); dim("r", 0, 0, 0, 0);     // no target: dim it all
     spot.hidden = true;
     pop.style.left = Math.round((vw - pw) / 2) + "px"; pop.style.top = Math.round((vh - ph) / 2) + "px";
     pop.dataset.at = "centre";
@@ -145,6 +150,8 @@ function place() {
   const w = Math.min(vw - 4, r.right + pad) - x, hgt = Math.min(vh - 4, r.bottom + pad) - y;
   spot.hidden = false;
   Object.assign(spot.style, { left: x + "px", top: y + "px", width: w + "px", height: hgt + "px" });
+  dim("t", 0, 0, vw, y); dim("b", 0, y + hgt, vw, vh - y - hgt);                         // four panes dim all but the target
+  dim("l", 0, y, x, hgt); dim("r", x + w, y, vw - x - w, hgt);
   let left, top, at;
   if (y + hgt + 12 + ph < vh) { top = y + hgt + 12; left = r.left; at = "below"; }
   else if (y - 12 - ph > 0) { top = y - 12 - ph; left = r.left; at = "above"; }

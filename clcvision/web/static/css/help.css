@@ -8,6 +8,8 @@
 .hq::before { content: "?"; }
 .hq:hover, .hq:focus-visible { color: var(--text); border-color: var(--accent); background: var(--sel); outline: none; }
 .hq:focus-visible { box-shadow: 0 0 0 2px var(--focus); }
+.hq-l { display: inline-flex; align-items: center; gap: 0; }
+.help-body:focus { outline: none; }
 
 .help-pop { position: fixed; z-index: 2200; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius);
   background: var(--panel); color: var(--text); box-shadow: var(--pop-shadow); font-size: 13px; line-height: 1.4; }
@@ -66,10 +68,9 @@
 /* Tour overlay: a dimmed screen with a bright window around the element of the step. */
 #tour-root { position: fixed; inset: 0; z-index: 2300; pointer-events: none; }
 #tour-root .tour-block { position: absolute; inset: 0; pointer-events: auto; background: transparent; }
-#tour-root .tour-spot { position: fixed; border: 2px solid var(--focus); border-radius: 8px; box-shadow: 0 0 0 9999px rgba(5,7,9,.58);
-  transition: left .2s, top .2s, width .2s, height .2s; pointer-events: none; }
+#tour-root .tour-dim { position: fixed; background: rgba(5,7,9,.55); pointer-events: none; }
+#tour-root .tour-spot { position: fixed; border: 2px solid var(--focus); border-radius: 6px; pointer-events: none; }
 #tour-root .tour-spot[hidden] { display: none; }
-#tour-root .tour-spot[hidden] ~ .tour-pop { box-shadow: 0 0 0 9999px rgba(5,7,9,.58), var(--pop-shadow); }
 #tour-root .tour-pop { position: fixed; pointer-events: auto; padding: 14px 16px 12px; border: 1px solid var(--accent); border-radius: var(--radius);
   background: var(--panel); color: var(--text); box-shadow: var(--pop-shadow); }
 .tour-count { color: var(--faint); font-size: 12px; }

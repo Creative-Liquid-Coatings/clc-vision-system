@@ -59,7 +59,12 @@ export function withHelp(node, topic, entry) {
     const icon = helpIcon(topic, entry);
     const first = host.firstChild;
     if (!first || (first.nodeType === 1 && /^(INPUT|SELECT|TEXTAREA)$/.test(first.tagName))) host.append(icon);
-    else first.after(icon);
+    else if (first.nodeType === 3) {          // bare label text (Studio label.f is a grid): keep text and ? on one line
+      const wrap = document.createElement("span");
+      wrap.className = "hq-l";
+      first.replaceWith(wrap);
+      wrap.append(first, icon);
+    } else first.after(icon);
   } catch (err) { console.warn("help icon", err); }
   return node;
 }
