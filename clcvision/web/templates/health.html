@@ -1,0 +1,11 @@
+{% extends "shell.html" %}
+{% block title %}Health{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/health.css">{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Health</h1><div class="muted small">Is the station fit to run for the next shift? Watchdog, cameras, disk, pictures, backups and the last errors in one place.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-health" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-health.js"></script>{% endblock %}

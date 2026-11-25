@@ -590,6 +590,8 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
                           next_at=0.0, delay=self.KEEP_RETRY_S)
         for serial in [s for s in hold if s not in wanted]:
             hold.pop(serial, None)
+        from .reconnect import observe       # "camera lost" / "camera back" + downtime (lane OPS)
+        observe(self, hold)
         return self.camera_hold_status()
 
     def camera_hold_status(self) -> dict[str, dict[str, Any]]:

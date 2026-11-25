@@ -488,10 +488,9 @@ class StationServiceImpl:
         msg: str | None = None
         try:
             from . import housekeeping
+            from ..ops.disk import readiness_text      # warning / critical limits from the Health page (lane OPS)
             free = housekeeping.free_bytes(Path(self._settings.data_dir))
-            limit = housekeeping.RetentionPolicy.from_env().min_free_gb
-            if free < limit * 1e9:
-                msg = f"Disk almost full: {free / 1e9:.1f} GB free where evidence is stored (minimum {limit:g} GB)"
+            msg = readiness_text(self._settings.data_dir, free=free)
         except Exception as exc:  # noqa: BLE001 - an unreadable disk is a storage problem as well
             msg = f"Free disk space could not be read: {exc}"
         cache[0], cache[1] = now, msg
@@ -554,6 +553,9 @@ class StationServiceImpl:
                 out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} (role '{role}') is not connected",
                                   "Plug the camera in (same USB port), or plug in the new camera and press 'Use for "
                                   "this station' on the Cameras page", role))
+            elif (lost := _camera_lost(self._fleet, b.serial)) is not None:
+                # bound camera dropped out while the station holds it (lane OPS): reconnecting in the background
+                out.append(reason(2001, NR_CAMERA, lost[0], lost[1], role))
             elif mode == "production":
                 if seen == "dev":
                     out.append(reason(2003, NR_CAMERA, f"Camera {b.serial} (role '{role}') is a development "
@@ -1431,3 +1433,12 @@ class StationServiceImpl:
             self._audit.log("station.counters_reset", user, {"previous": previous})
         self._emit_status()
         return _counters_view(fresh)
+
+
+def _camera_lost(fleet: Any, serial: str) -> tuple[str, str] | None:
+    """(text, action) while the camera keeper reports this bound camera lost (clcvision.fleet.reconnect, lane OPS)."""
+    try:
+        from ..fleet.reconnect import lost_reason
+        return lost_reason(fleet, serial)
+    except Exception:  # noqa: BLE001 - only a readiness hint
+        return None
