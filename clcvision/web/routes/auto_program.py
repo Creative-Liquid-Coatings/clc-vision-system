@@ -201,8 +201,9 @@ def auto_overview(body: OverviewBody, request: Request) -> dict[str, Any]:
 
 
 # ------------------------------------------------------------------------------------------------ identify
-def _label_seed(image: np.ndarray, box: list[int] | None, cid: str, st: Any) -> tuple[dict[str, Any] | None, list[str]]:
-    """Label position and the texts read on the part (part map when stored, else a quick one on the part box)."""
+def _label_seed(image: np.ndarray, box: list[int] | None, cid: str,
+                st: Any) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
+    """Label position, the texts read on the part and the part map (stored, else a quick one on the part box)."""
     from ...inspect.autoroute import label_from_partmap
     pm = st.load_json(cid, "partmap")
     if not isinstance(pm, dict):
@@ -219,7 +220,7 @@ def _label_seed(image: np.ndarray, box: list[int] | None, cid: str, st: Any) -> 
     for f in (pm or {}).get("features") or []:
         if isinstance(f.get("content"), str) and f.get("type") in ("code", "text", "label"):
             texts.append(f["content"])
-    return label_from_partmap(pm), texts
+    return label_from_partmap(pm), texts, pm if isinstance(pm, dict) else None
 
 
 @router.post("/api/auto/identify")
@@ -247,7 +248,7 @@ def auto_identify(body: IdentifyBody, request: Request) -> dict[str, Any]:
             image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
         jc.progress(0.05, "Reading the label")
         box = list(part_box(image, body.polygon))
-        label, texts = _label_seed(image, box, cid, st)
+        label, texts, pm = _label_seed(image, box, cid, st)
         jc.check()
 
         def progress(f: float, text: str) -> None:
@@ -259,6 +260,9 @@ def auto_identify(body: IdentifyBody, request: Request) -> dict[str, Any]:
                            progress=progress)
         except AutoRouteError as exc:
             raise ServiceError("not-identified", str(exc), "Draw the area round the part, or pick the part.") from exc
+        if label is not None and res.get("outline"):    # only a label ON the identified part (not beside it)
+            from ...inspect.autoroute import label_from_partmap
+            label = label_from_partmap(pm, res["outline"])
         if label is None:
             from ...inspect.autoroute import find_label
             try:

@@ -546,13 +546,33 @@ def label_at(image: np.ndarray, x: float, y: float, ident: dict[str, Any],
     return out
 
 
-def label_from_partmap(pm: dict[str, Any] | None) -> dict[str, Any] | None:
-    """The most likely part label of a part map (largest confident label, else a code) as a site seed."""
+def _inside(outline: np.ndarray | None, x: float, y: float) -> bool:
+    return outline is None or cv2.pointPolygonTest(outline, (float(x), float(y)), False) >= 0
+
+
+def label_from_partmap(pm: dict[str, Any] | None, outline: list[list[float]] | None = None) -> dict[str, Any] | None:
+    """The most likely part label of a part map as a site seed.
+
+    With the identified part's outline (overview px) only labels and codes ON the part count: the part map runs on the
+    box round the part, and a bright strip beside the part (the edge of the filter the part stands on, live station
+    2026-11-25) is the largest "label" in that box. A label that carries a code beats a bare one, then the largest
+    confident label, else a code."""
     if not isinstance(pm, dict):
         return None
-    feats = [f for f in pm.get("features") or [] if f.get("type") in ("label", "code")]
+    poly = np.asarray(outline, np.float32).reshape(-1, 1, 2) if outline is not None and len(outline) >= 3 else None
+    feats = [f for f in pm.get("features") or [] if f.get("type") in ("label", "code") and f.get("center")
+             and _inside(poly, *f["center"][:2])]
     if not feats:
         return None
-    f = max(feats, key=lambda f: (f.get("type") == "label", f.get("confidence", 0), f["size_px"][0] * f["size_px"][1]))
+    codes = [f["center"] for f in feats if f.get("type") == "code"]
+
+    def has_code(f: dict[str, Any]) -> bool:
+        if f.get("type") != "label" or not f.get("size_px"):
+            return False
+        (cx, cy), (w, h) = f["center"][:2], f["size_px"][:2]
+        return any(abs(x - cx) <= 0.5 * w + 2 and abs(y - cy) <= 0.5 * h + 2 for x, y in (c[:2] for c in codes))
+
+    f = max(feats, key=lambda f: (f.get("type") == "label", has_code(f), f.get("confidence", 0),
+                                  f["size_px"][0] * f["size_px"][1]))
     return {"x": f["center"][0], "y": f["center"][1], "source": f"part map {f['id']}",
             "content": f.get("content")}
