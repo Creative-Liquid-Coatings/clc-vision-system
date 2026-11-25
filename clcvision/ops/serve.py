@@ -73,8 +73,7 @@ def main(argv: list[str] | None = None) -> int:
         ops.start()
         config = uvicorn.Config(app, host=settings.host, port=settings.port, log_level="info", lifespan="on",
                                 timeout_graceful_shutdown=5)
-        logs.attach("uvicorn")             # uvicorn's own loggers do not propagate: send them to the log file too
-        logs.attach("uvicorn.error")
+        logs.attach("uvicorn")             # uvicorn does not propagate to the root logger (uvicorn.error -> uvicorn)
         keeper = start_camera_keeper(rt.ctx)   # bound cameras open now, before anything else on the PC takes them
         server = Server(config, app)
         ops.server = server
