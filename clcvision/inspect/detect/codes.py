@@ -7,6 +7,7 @@ does not decode (too small, blurred) is reported as subtype "unread" so the user
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import cv2
@@ -120,10 +121,16 @@ def _whole_passes(gray: np.ndarray) -> list[tuple[Any, np.ndarray]]:
 def detect_codes(scene: Scene) -> list[dict[str, Any]]:
     gray = scene.crop_gray
     x0, y0 = scene.box[0], scene.box[1]
-    decoded, how = C.search_codes(gray, FORMATS, max_candidates=16, allow_3x=True)
-    if not decoded:
-        decoded = _whole_passes(gray)
-        how = "whole area" if decoded else ""
+    # the candidate search and the whole-area passes run side by side (zxing-cpp releases the GIL): the whole-area
+    # result is used only when no candidate decodes, so the wall time is the slower of the two, not their sum
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="codes") as pool:
+        f_whole = pool.submit(_whole_passes, gray)
+        decoded, how = C.search_codes(gray, FORMATS, max_candidates=16, allow_3x=True)
+        if not decoded:
+            decoded = f_whole.result()
+            how = "whole area" if decoded else ""
+        else:
+            f_whole.cancel()
     rmask = scene.region_mask
     out: list[dict[str, Any]] = []
     for b, corners in decoded:

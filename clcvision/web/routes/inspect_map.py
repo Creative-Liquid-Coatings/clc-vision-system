@@ -4,8 +4,12 @@ GET  /inspect                                      the Inspect page (operators s
 POST /api/inspect/analyze      {capture_id, polygon?, options?}  technician+ -> job; writes the capture artifacts
                                                     partmap.json and partmap-overlay.png
 GET  /api/inspect/captures/{cid}/partmap           the stored part map (404 when the picture was not analysed)
-POST /api/inspect/identify     {capture_id}        technician+ -> job; ranks the programs / drawings, stored in
-                                                    the part map's "identify"
+POST /api/inspect/identify     {capture_id}        technician+ -> job; ranks the programs / drawings (3D CAD
+                                                    registration + hand), re-checks the drawing's clip sites,
+                                                    stored in the part map's "identify"
+POST /api/inspect/zoom-read    {capture_id, feature_id, dry_run?}  technician+: a code / label too small to read -
+                                                    PTZ camera: job (aim + zoom to ~4 px per module, take a picture,
+                                                    read it, merge into the part map); fixed camera: advice only
 GET  /api/inspect/captures/{cid}/program-plan      the tools a program would get (one row per usable feature)
 POST /api/inspect/make-program {capture_id, feature_ids?, name, number?}  engineer+, audited -> {number, revision,
                                                     url, report}: a DRAFT program (never approved or activated)
@@ -23,7 +27,10 @@ from pydantic import BaseModel, Field
 from ...inspect import CaptureError, CaptureNotFound, get_captures, get_jobs
 from ...inspect.autoprogram import AutoProgramError, make_program, plan
 from ...inspect.identify import build_library, cad_library, identify
-from ...inspect.partmap import KINDS, PartMapError, analyze, render_overlay
+from ...inspect.detect import zoomread
+from ...inspect.partmap import KINDS, PartMapError, analyze, render_overlay, summarize
+from ...ptz.panorama import aim_units, capture_angles
+from ...ptz.service import get_ptz
 from ...runtime.services import ServiceError
 from ..deps import get_ctx, render
 from ._common import not_found, require_at_least
@@ -43,6 +50,12 @@ class IdentifyBody(BaseModel):
     capture_id: str
 
 
+class ZoomReadBody(BaseModel):
+    capture_id: str
+    feature_id: str
+    dry_run: bool = False
+
+
 class MakeProgramBody(BaseModel):
     capture_id: str
     name: str = Field(min_length=1, max_length=80)
@@ -58,6 +71,40 @@ def _meta(request: Request, cid: str) -> dict[str, Any]:
         raise not_found(f"Capture {cid} not found.") from exc
     except CaptureError as exc:
         raise HTTPException(400, detail=str(exc)) from exc
+
+
+def _ptz_pose(meta: dict[str, Any]) -> dict[str, Any] | None:
+    pose = (meta.get("extra") or {}).get("ptz_pose") or ((meta.get("source") or {}).get("frame_meta") or {}).get("ptz")
+    return pose if isinstance(pose, dict) and pose.get("pan") is not None else None
+
+
+def _ptz_of(ctx: Any, meta: dict[str, Any]) -> tuple[Any, str] | None:
+    """(PTZ service, serial) when the capture's camera is a PTZ camera this station knows, else None."""
+    serial = (meta.get("source") or {}).get("camera") or meta.get("camera")
+    if not serial:
+        return None
+    try:
+        svc = get_ptz(ctx)
+        rec = svc._record(str(serial))
+        if rec is None or not svc.is_ptz(rec)[0]:
+            return None
+        return svc, str(serial)
+    except Exception:  # noqa: BLE001 - no PTZ service / camera gone: treat as fixed
+        return None
+
+
+def _focal(ctx: Any, meta: dict[str, Any], image: Any) -> float | None:
+    """Focal length in px for the 3D registration: the PTZ model at the capture's zoom, else None (the
+    registration's default for a normal lens)."""
+    pose = _ptz_pose(meta)
+    got = _ptz_of(ctx, meta) if pose else None
+    if not got:
+        return None
+    try:
+        m = got[0].model(got[1]).scaled_to(int(image.shape[1]), int(image.shape[0]))
+        return float(m.f(pose.get("zoom")))
+    except Exception:  # noqa: BLE001 - no model yet: default focal
+        return None
 
 
 def _partmap(request: Request, cid: str) -> dict[str, Any]:
@@ -148,6 +195,7 @@ def identify_capture(body: IdentifyBody, request: Request) -> dict[str, Any]:
     user = require_at_least(request, "technician")
     ctx = get_ctx(request)
     pm = _partmap(request, body.capture_id)
+    meta = _meta(request, body.capture_id)
     store = get_captures(ctx)
     cid = body.capture_id
 
@@ -155,16 +203,134 @@ def identify_capture(body: IdentifyBody, request: Request) -> dict[str, Any]:
         jc.progress(0.05, "Collecting the programs and drawings")
         library = build_library(ctx)
         jc.check()
-        jc.progress(0.5, f"Comparing with {len(library)} programs and drawings")
-        res = identify(pm, library, cad=cad_library(ctx))
+        jc.progress(0.3, f"Comparing with {len(library)} programs and drawings")
+        image = store.image(cid)
+
+        def progress(f: float, text: str) -> None:
+            jc.check()
+            jc.progress(0.3 + 0.55 * f, text)
+
+        res = identify(pm, library, cad=cad_library(ctx), image=image, focal=_focal(ctx, meta, image),
+                       progress=progress)
         fresh = store.load_json(cid, PARTMAP)
-        if isinstance(fresh, dict):
-            fresh["identify"] = res
-            store.save_json(cid, PARTMAP, fresh)
+        if not isinstance(fresh, dict):
+            return res
+        if res.get("clip_sites"):           # look again for clips where the drawing has them
+            jc.progress(0.9, "Checking the clip sites of the drawing")
+            opts = dict(fresh.get("options") or {})
+            opts["clip_sites"] = res["clip_sites"]
+            paints = _paints(ctx)
+            if paints:
+                opts["paints"] = paints
+            again = analyze(image, region=fresh.get("region"), px_per_mm=fresh.get("px_per_mm"), options=opts,
+                            capture_id=cid)
+            again["options"]["clip_sites"] = res["clip_sites"]
+            fresh = again
+            store.save_image(cid, OVERLAY, render_overlay(image, fresh))
+            jc.log(f"Clip sites: {fresh['summary'].get('clip_sites', '')}")
+        fresh["identify"] = res
+        store.save_json(cid, PARTMAP, fresh)
         return res
 
     job = get_jobs(ctx).submit("identify", run, user=user["name"], params={"capture_id": cid})
     return {"job_id": job.id, "job": job.view()}
+
+
+@router.post("/api/inspect/zoom-read")
+def zoom_read(body: ZoomReadBody, request: Request) -> dict[str, Any]:
+    """Smart zoom: aim a PTZ camera at a code / label of the part map, zoom so it reads (about 4 px per module or
+    letter stroke), take a picture, read it and merge the reading into the part map. Fixed camera: how much closer."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    cid = body.capture_id
+    meta = _meta(request, cid)
+    pm = _partmap(request, cid)
+    f = next((x for x in pm.get("features", []) if x.get("id") == body.feature_id), None)
+    if f is None:
+        raise not_found(f"Feature {body.feature_id} is not on the part map of {cid}.")
+    if f["type"] not in zoomread.READABLE_KINDS:
+        raise ServiceError("not-readable", f"{body.feature_id} is a {f['type']}: nothing to read.",
+                           "Pick a code, label or text.")
+    need = zoomread.feature_need(pm, f)
+    ptz = _ptz_of(ctx, meta)
+    pose0 = _ptz_pose(meta)
+    if ptz is None or pose0 is None:
+        return {"ptz": False, "need": need, "advice": zoomread.fixed_advice(need, meta), "job_id": None}
+    svc, serial = ptz
+    w, h = int(meta.get("width") or pm["image_size"][0]), int(meta.get("height") or pm["image_size"][1])
+    try:
+        model = svc.model(serial).scaled_to(w, h)
+    except Exception as exc:  # noqa: BLE001
+        raise ServiceError("ptz-no-model", f"Camera {serial} has no extents model yet: {exc}",
+                           "Calibrate the camera on the PTZ page first.") from exc
+    feature_px = float(max(f.get("size_px") or [40.0]))
+    zplan = zoomread.plan_ptz_zoom(model, pose0.get("zoom"), float(need["factor"]), feature_px, w)
+    out = {"ptz": True, "serial": serial, "need": need, "plan": zplan, "advice": None}
+    if not zplan["enough"]:
+        out["advice"] = (f"The camera reaches {zplan['factor']:.1f}x of the {need['factor']:.1f}x needed "
+                         f"({zplan['limited_by']}); the close-up may still not read.")
+    if body.dry_run:
+        return {**out, "job_id": None}
+    store = get_captures(ctx)
+    fid = body.feature_id
+    x, y = float(f["center"][0]), float(f["center"][1])
+
+    def run(jc: Any) -> dict[str, Any]:
+        guard = svc.job_guard(serial, jc)
+        ctl = svc.control(serial)
+        m = svc.model(serial, ctl)
+        jc.progress(0.1, f"Aiming at {fid} and zooming {zplan['factor']:.1f}x")
+        az, el = capture_angles(meta, m, x, y)
+        pan, tilt = aim_units(m, float(az), float(el), zplan["zoom"], ctl.pose())
+        guard()
+        kw: dict[str, Any] = {"pan": pan, "tilt": tilt}
+        if ctl.ranges().get("zoom"):
+            kw["zoom"] = zplan["zoom"]
+        ctl.move(**kw, wait=True, timeout_s=20.0)
+        jc.check()
+        jc.progress(0.45, "Taking the close-up")
+        frame = ctl.grab()
+        pose = ctl.pose()
+        small = {k: pose.get(k) for k in ("pan", "tilt", "zoom", "focus")}
+        fm = {k: v for k, v in (frame.meta or {}).items() if isinstance(v, (str, int, float, bool)) or v is None}
+        fm["ptz"] = small
+        cap = svc.save_capture(frame.image, kind="frame", user=user["name"], serial=serial, parent=cid,
+                               title=f"Close-up of {fid} ({zplan['factor']:.1f}x) from {cid}",
+                               extra={"ptz_pose": small, "zoom_read": {"capture_id": cid, "feature_id": fid}},
+                               source={"kind": "frame", "frame_id": int(frame.frame_id), "frame_meta": fm})
+        cid2 = cap["id"] if isinstance(cap, dict) else str(getattr(cap, "id", cap))
+        img2 = frame.image
+        jc.progress(0.6, "Reading the close-up")
+        hh, ww = img2.shape[:2]
+        area = zoomread.crop_box((ww / 2.0, hh / 2.0), feature_px, zplan["factor"], (ww, hh))
+        pm2 = analyze(img2, region=area, options={"kinds": ["codes", "labels", "text"], "read_text": True},
+                      capture_id=cid2)
+        store.save_json(cid2, PARTMAP, pm2)
+        reading = zoomread.reading_of(pm2)
+        info = {"capture_id": cid2, "zoom": zplan["zoom"], "factor": zplan["factor"], "need": need,
+                "area": area}
+        fresh = store.load_json(cid, PARTMAP)
+        if isinstance(fresh, dict):
+            zoomread.merge_reading(fresh, fid, reading, info)
+            old = fresh["summary"]
+            new = summarize(fresh, None, [], set(fresh.get("options", {}).get("kinds") or KINDS))
+            for k in ("codes", "texts", "part_numbers"):
+                if isinstance(new.get(k), list) or isinstance(old.get(k), list):
+                    new[k] = list(dict.fromkeys(list(new.get(k) or []) + list(old.get(k) or [])))
+            for k in ("zoom_reads", "clip_sites"):
+                if old.get(k):
+                    new[k] = old[k]
+            extra = [old["clip_sites"]] if old.get("clip_sites") else []
+            new["text"] = " ".join([str(new.get("text") or "").rstrip()] + extra + list(old.get("zoom_reads") or []))
+            fresh["summary"] = new
+            store.save_json(cid, PARTMAP, fresh)
+            store.save_image(cid, OVERLAY, render_overlay(store.image(cid), fresh))
+        jc.log(f"Close-up {cid2}: {reading['text'] or 'nothing read'}")
+        return {"capture_id": cid, "closeup_id": cid2, "feature_id": fid, "reading": reading, "plan": zplan,
+                "need": need}
+
+    job = svc.submit("zoom-read", serial, run, user=user["name"], params={"capture_id": cid, "feature_id": fid})
+    return {**out, "job_id": job.id, "job": job.view()}
 
 
 @router.get("/api/inspect/captures/{cid}/program-plan")

@@ -17,13 +17,15 @@ from .base import SMALL_SIDE, Scene, contour_polygon, feature, fill_holes
 
 MIN_PART_SHARE = 0.03
 MAX_PART_SHARE = 0.97
+SEG_SIDE = 240            # GrabCut size: 240 px takes ~0.14 s where 320 px took ~0.35-1.1 s on real 1080p frames
+DRAWN_MIN_SHARE = 0.12   # a drawn area is drawn round the part: a 'part' under this share of it is a detail
 
 
 def segment(scene: Scene) -> tuple[np.ndarray | None, np.ndarray | None, str]:
     """(part mask, through-hole mask) at work scale, and a note when the silhouette was not usable."""
     crop = scene.crop_bgr
     h, w = crop.shape[:2]
-    k = min(1.0, SMALL_SIDE / float(max(h, w)))
+    k = min(1.0, SEG_SIDE / float(max(h, w)))
     size = (max(16, int(round(w * k))), max(16, int(round(h * k))))
     small = cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
     region = cv2.resize(scene.region_mask, size, interpolation=cv2.INTER_NEAREST) > 0
@@ -50,7 +52,8 @@ def segment(scene: Scene) -> tuple[np.ndarray | None, np.ndarray | None, str]:
     best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     part = (labels == best).astype(np.uint8) * 255
     share = float(stats[best, cv2.CC_STAT_AREA]) / max(1.0, float(region.sum()))
-    if not MIN_PART_SHARE <= share <= MAX_PART_SHARE:
+    low = DRAWN_MIN_SHARE if scene.polygon else MIN_PART_SHARE
+    if not low <= share <= MAX_PART_SHARE:
         return None, None, ("The part's outline could not be told from the background "
                             f"({share * 100:.0f} % of the region): draw the region closer around the part.")
     filled = fill_holes(part)

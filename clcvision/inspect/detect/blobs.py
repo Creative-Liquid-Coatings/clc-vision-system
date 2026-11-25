@@ -143,9 +143,8 @@ def detect_holes(scene: Scene, through: np.ndarray | None) -> list[dict[str, Any
     if part_area < 100:
         return []
     k = odd(np.clip(0.08 * short, 9, 61))
-    se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
     gray = scene.work_gray
-    bh = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, se)
+    bh = _hat(gray, k, cv2.MORPH_CLOSE)
     thr = _threshold(scene, part)
     inner = cv2.erode(part, np.ones((5, 5), np.uint8))
     excl = scene.exclusion_work()
@@ -158,7 +157,7 @@ def detect_holes(scene: Scene, through: np.ndarray | None) -> list[dict[str, Any
     thru = np.zeros_like(cand) if through is None else ((through > 0) & (inner > 0)).astype(np.uint8) * 255
     bg = _background(scene, part)
     if bg is not None:                     # light see-through holes (a bright background behind a dark part)
-        th = cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, se)
+        th = _hat(gray, k, cv2.MORPH_OPEN)
         light = ((th >= thr) & surface).astype(np.uint8) * 255
         seg_holes = thru.copy()
         for b in _components(light, a_min, a_max):
@@ -210,6 +209,19 @@ def detect_holes(scene: Scene, through: np.ndarray | None) -> list[dict[str, Any
             items.append((contrast * math.sqrt(sh["area"]) * (2.0 if source == "through" else 1.0), f))
     items.sort(key=lambda t: -t[0])
     return [f for _, f in items[:40]]
+
+
+def _hat(gray: np.ndarray, k: int, op: int) -> np.ndarray:
+    """Black-hat (op=CLOSE) or top-hat (op=OPEN) with an ellipse of size k; the background estimate runs at half size
+    for big elements (4x fewer pixels, half the element: the same answer within a grey level or two, ~6x faster)."""
+    if k >= 31 and min(gray.shape) >= 64:
+        small = cv2.resize(gray, (gray.shape[1] // 2, gray.shape[0] // 2), interpolation=cv2.INTER_AREA)
+        se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (odd(k / 2), odd(k / 2)))
+        base = cv2.resize(cv2.morphologyEx(small, op, se), (gray.shape[1], gray.shape[0]),
+                          interpolation=cv2.INTER_LINEAR)
+    else:
+        base = cv2.morphologyEx(gray, op, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return cv2.subtract(base, gray) if op == cv2.MORPH_CLOSE else cv2.subtract(gray, base)
 
 
 def _patch(gray: np.ndarray, bbox: tuple[int, int, int, int]) -> np.ndarray:

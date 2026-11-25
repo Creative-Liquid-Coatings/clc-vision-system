@@ -28,7 +28,7 @@ import cv2
 import numpy as np
 
 from ..scan.types import parse_region
-from .detect import blobs, codes, colors, defects, labels, outline
+from .detect import blobs, clips, codes, colors, defects, labels, outline
 from .detect.base import Scene, prepare, to_bgr8
 
 VERSION = 1
@@ -112,6 +112,7 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
         if seg is not None:
             part_mask, through, note = seg
             scene.part_mask = part_mask
+            scene.through = through
             if note:
                 scene.notes.append(note)
             if part_mask is not None:
@@ -129,7 +130,7 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
     if "holes" in kinds:
         jobs["holes"] = lambda: blobs.detect_holes(scene, through)
     if "clips" in kinds:
-        jobs["clips"] = lambda: blobs.detect_clips(scene)
+        jobs["clips"] = lambda: clips.detect_clips(scene)
     if "outline" in kinds and scene.part_mask is not None:
         jobs["tabs"] = lambda: outline.detect_tabs(scene, scene.part_mask)
     if "colors" in kinds:
@@ -147,6 +148,10 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
         results["clips"] = label_clips + [c for c in results.get("clips", [])
                                           if not any(_overlaps(c, lc) for lc in label_clips)]
     resolve_labels_and_clips(scene, results)
+    if scene.options.get("clip_sites"):
+        apply_sites(scene, results, scene.options["clip_sites"])
+    if results.get("defects"):
+        results["defects"] = clear_surface(results["defects"], results, scene.options.get("clip_sites"))
     _progress(progress, 0.9, "Writing the part map")
     feats: list[dict[str, Any]] = []
     if "codes" in kinds:
@@ -168,11 +173,91 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
           "features": [_ordered(f) for f in feats], "summary": {}, "identify": None, "timings_ms": timings,
           "options": {"kinds": sorted(kinds), "sensitivity": scene.sensitivity,
                       "read_text": bool(opts.get("read_text", True))}}
+    sites = [s for s in (opts.get("clip_sites") or []) if isinstance(s, dict) and s.get("center")]
+    pm["clip_sites"] = clips.site_report(pm["features"], sites) if sites else None
     t = time.perf_counter()
     pm["summary"] = summarize(pm, scene, errors, kinds)
+    if pm["clip_sites"]:
+        st = [s["status"] for s in pm["clip_sites"]]
+        line = "Clip sites of the drawing: " + ", ".join(
+            f"{st.count(k)} {k}" for k in ("found", "missing", "hidden", "not in view") if st.count(k)) + "."
+        pm["summary"]["clip_sites"] = line
+        pm["summary"]["text"] = (pm["summary"].get("text") or "").rstrip() + " " + line
     timings["summary"] = round((time.perf_counter() - t) * 1000.0, 1)
     timings["total"] = round((time.perf_counter() - t0) * 1000.0, 1)
     return pm
+
+
+def apply_sites(scene: Scene, results: dict[str, list[dict[str, Any]]], sites: Any) -> None:
+    """Drawing clip sites (projected by identify's 3D registration): each visible site takes the nearest clip or
+    fastener within 1.5 x its radius, else a clip-sized plain label or unread code spot there; clips
+    away from every site are only 'possible' - the drawing says where the clips are."""
+    sites = [s for s in sites or [] if isinstance(s, dict) and s.get("center") and s.get("visible", True)
+             and s.get("in_view", True)]
+    if not sites:
+        return
+    clips_ = results.setdefault("clips", [])
+    for s in sites:
+        sid = str(s.get("id"))
+        if any(c["details"].get("site") == sid for c in clips_):
+            continue
+        r = 1.5 * float(s.get("radius") or 40.0)
+        sx, sy = float(s["center"][0]), float(s["center"][1])
+
+        def dist(f: dict[str, Any]) -> float:
+            return math.hypot(f["center"][0] - sx, f["center"][1] - sy)
+
+        free = [c for c in clips_ if c["type"] in ("clip", "fastener") and not c["details"].get("site")
+                and dist(c) <= r]
+        if free:
+            c = min(free, key=dist)
+        else:
+            labs = [lab for lab in scene.labels if dist(lab) <= r and max(lab["size_px"]) <= 3.0 * r
+                    and not any(k["content"] for k in scene.codes if _inside(k["center"], lab["polygon"]))]
+            spots = [k for k in scene.codes if not k["content"] and dist(k) <= r and max(k["size_px"]) <= 3.0 * r]
+            if not labs and not spots:
+                continue
+            c = min(labs + spots, key=dist)     # a silver retainer reads as an unread code, a metal clip as a label
+            scene.labels[:] = [lab for lab in scene.labels if lab is not c]
+            scene.codes[:] = [k for k in scene.codes if k is not c]
+            c["type"] = "clip"
+            c["content"] = None
+            clips_.append(c)
+        c["subtype"] = "site"
+        c["confidence"] = max(float(c.get("confidence") or 0.0), 0.8)
+        c["details"] = dict(c.get("details") or {})
+        c["details"]["site"] = sid
+        c["details"]["note"] = f"At clip site {sid} of the drawing."
+    for c in clips_:
+        if c["type"] == "clip" and c["subtype"] == "repeated" and not c["details"].get("site"):
+            c["subtype"] = "possible"
+            c["confidence"] = min(float(c["confidence"]), 0.35)
+            c["details"]["note"] = "Looks like a clip but is not at a clip site of the drawing."
+
+
+def clear_surface(found: list[dict[str, Any]], results: dict[str, list[dict[str, Any]]],
+                  sites: Any = None) -> list[dict[str, Any]]:
+    """Surface marks that lie on a hole, slot, clip, fastener or tab (grown by a third), or at a drawing clip site,
+    are that feature's own edges and shading, not defects: the surface check's mask is the outline minus labels and
+    codes (before the search) minus these (after it, so the search runs alongside the other detectors)."""
+    zones: list[np.ndarray] = []
+    for name in ("holes", "clips", "tabs"):
+        for f in results.get(name) or []:
+            if f["type"] in ("hole", "slot", "clip", "fastener", "tab") and len(f["polygon"]) >= 3:
+                p = np.asarray(f["polygon"], np.float64)
+                c = p.mean(axis=0)
+                zones.append((c + (p - c) * 1.35).astype(np.float32))
+    discs = [(float(s["center"][0]), float(s["center"][1]), float(s.get("radius") or 40.0))
+             for s in (sites or []) if isinstance(s, dict) and s.get("center")]
+    out = []
+    for d in found:
+        x, y = d["center"]
+        if any(cv2.pointPolygonTest(z, (float(x), float(y)), False) >= 0 for z in zones):
+            continue
+        if any(math.hypot(x - sx, y - sy) <= r for sx, sy, r in discs):
+            continue
+        out.append(d)
+    return out
 
 
 def _overlaps(a: dict[str, Any], b: dict[str, Any]) -> bool:
@@ -182,27 +267,20 @@ def _overlaps(a: dict[str, Any], b: dict[str, Any]) -> bool:
 def resolve_labels_and_clips(scene: Scene, results: dict[str, list[dict[str, Any]]]) -> None:
     """A bright "label" with look-alikes is a clip (a white metal clip passes for paper); a lone bright structure
     on a label is the label. The text found on a dropped label goes with it."""
-    loose = [c for c in scene.codes if not c["content"] and not any(_inside(c["center"], lab["polygon"])
-                                                                    for lab in scene.labels)]
-    pairs = [c for c in loose if any(c is not d and 1 / 1.5 <= (c["size_px"][0] * c["size_px"][1]) /
-                                     max(1.0, d["size_px"][0] * d["size_px"][1]) <= 1.5 for d in loose)]
-    for c in pairs:                   # look-alike busy spots off any label: clip retainers, not codes
-        c["type"], c["subtype"] = "clip", "repeated"
-        c["confidence"] = 0.6
-        c["details"] = {"group": "C1", "group_size": len(pairs),
-                        "note": "A pair of look-alike textured spots off the labels: clips or retainers."}
-    if pairs:
-        scene.codes[:] = [c for c in scene.codes if c not in pairs]
-        results["clips"] = pairs + [c for c in results.get("clips", []) if not any(_overlaps(c, p) for p in pairs)]
+    found_clips = [c for c in results.get("clips", []) if c["type"] in ("clip", "fastener")]
+    if found_clips:                   # an unread 'code' on a clip is the clip's own texture (silver retainers)
+        scene.codes[:] = [c for c in scene.codes if c["content"] or not any(_overlaps(c, k) for k in found_clips)]
+    # (lane MAP2: look-alike unread code spots are no longer guessed to be clips - on real PTZ frames glints paired
+    # up as 'clips'; the clip finder sees retainers and towers itself, and drawing clip sites confirm them)
     clips = results.get("clips", [])
-    repeated = [c for c in clips if c["details"].get("group")]
+    repeated = [c for c in clips if c["details"].get("group") or c["details"].get("site")]
     dropped = [lab for lab in scene.labels if any(_overlaps(lab, c) for c in repeated)
                and not any(c["content"] for c in scene.codes if _inside(c["center"], lab["polygon"]))]
     if dropped:
         scene.labels[:] = [lab for lab in scene.labels if lab not in dropped]
         results["text"] = [t for t in results.get("text", []) if not any(_inside(t["center"], lab["polygon"])
                                                                           for lab in dropped)]
-    results["clips"] = [c for c in clips if c["details"].get("group")
+    results["clips"] = [c for c in clips if c["details"].get("group") or c["details"].get("site")
                         or not any(_overlaps(c, lab) for lab in scene.labels)]
 
 
@@ -248,7 +326,7 @@ def summarize(pm: dict[str, Any], scene: Scene | None, errors: list[str], kinds:
             parts.append(f"{str(main['details'].get('word') or 'unknown').capitalize()} part")
     else:
         parts.append("Part")
-    clips = [f for f in by.get("clip", []) if f["subtype"] == "repeated"]
+    clips = [f for f in by.get("clip", []) if f["subtype"] in ("repeated", "site")]
     if clips:
         parts.append(_count(len(clips), "clip"))
     possible = [f for f in by.get("clip", []) if f["subtype"] == "possible"]

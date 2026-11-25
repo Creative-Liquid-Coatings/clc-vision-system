@@ -26,6 +26,7 @@ from ..tools.paint import default_catalogue
 from .detect.base import colour_word
 
 UNKNOWN_BELOW = 0.35
+CAD_3D_MIN_FIT = 0.6       # coarse silhouette overlap a drawing needs before the 3D registration is run
 PART_REF_KEY = "part_ref"
 REF_KINDS = ["outline", "colors", "codes", "labels", "clips", "holes", "text"]
 
@@ -329,6 +330,24 @@ def score_entry(pm: dict[str, Any], entry: dict[str, Any]) -> tuple[float, list[
     # drawings
     fits = pm.get("_cad_fits") or {}
     mine = [fits[p] for p in entry.get("cad_parts") or [] if p in fits]
+    reg = pm.get("_cad_reg") or {}
+    regc = [reg["candidates"][p] for p in entry.get("cad_parts") or [] if p in (reg.get("candidates") or {})]
+    if regc:                                  # 3D registration (lane MAP2): overlap, holes, clip sides, label
+        c = max(regc, key=lambda c: (c["hand_score"], c["iou"]))
+        if c["iou"] >= 0.8:
+            pos.append((min(0.55, 0.2 + 2.0 * (c["iou"] - 0.8)),
+                        f"The drawing {c['part_number']} lines up with the outline in 3D (overlap {c['iou']:.2f}, "
+                        f"edges within {c['edge_fit_px'] or 0:.1f} px)."))
+        elif c["iou"] < 0.6:
+            neg.append((0.4, f"The drawing {c['part_number']} does not line up in 3D (overlap {c['iou']:.2f})."))
+        if reg.get("decided"):
+            if reg.get("best") == c["part_number"]:
+                pos.append((0.6, f"Hand {c['hand']}: " + " ".join(c["evidence"])))
+            else:
+                neg.append((0.75, f"Not {c['hand']}: " + " ".join(c["against"] or ["the other hand fits better."])))
+        elif c["holes_seen"]:
+            pos.append((0.1, f"{c['holes_seen']} of {len(c['holes'])} mounting holes at their drawing positions."))
+        mine = []                             # the 3D result replaces the coarse 2D silhouette fit
     if mine:
         iou = max(mine)
         others = [v for p, v in fits.items() if p not in (entry.get("cad_parts") or [])]
@@ -346,7 +365,7 @@ def score_entry(pm: dict[str, Any], entry: dict[str, Any]) -> tuple[float, list[
         if holes and abs(holes - entry["hole_count"]) <= 1:
             pos.append((0.15, f"{holes} holes found; the drawing has {entry['hole_count']} mounting holes."))
     # counts
-    clips = len([f for f in pm.get("features", []) if f["type"] == "clip" and f["subtype"] == "repeated"])
+    clips = len([f for f in pm.get("features", []) if f["type"] == "clip" and f["subtype"] in ("repeated", "site")])
     want = entry.get("clip_count")
     if want is None and ref.get("counts"):
         want = ref["counts"].get("clip") or None
@@ -364,12 +383,23 @@ def score_entry(pm: dict[str, Any], entry: dict[str, Any]) -> tuple[float, list[
     return round(p_for * p_against, 4), [t for _, t in pos], [t for _, t in neg]
 
 
-def identify(pm: dict[str, Any], library: list[dict[str, Any]], top: int = 5, cad: Any = None) -> dict[str, Any]:
+def identify(pm: dict[str, Any], library: list[dict[str, Any]], top: int = 5, cad: Any = None,
+             image: np.ndarray | None = None, focal: float | None = None,
+             progress: Any = None) -> dict[str, Any]:
+    """Rank the library for the part map. With the picture ('image') and drawings, the best-fitting drawing pair is
+    also lined up in 3D (detect/cadfit.register_hands): pose, mounting holes, clip sites and the hand."""
     ranked = []
     parts = sorted({p for e in library for p in e.get("cad_parts") or []})
     fits = cad_fits(pm, cad, parts) if cad is not None and parts else {}
     pmx = dict(pm)
     pmx["_cad_fits"] = fits
+    reg = None
+    if image is not None and fits and max(fits.values()) >= CAD_3D_MIN_FIT:
+        from .detect.cadfit import register_hands
+        top_part = max(fits, key=lambda k: fits[k])
+        pair = _pair_of(top_part, library)
+        reg = register_hands(image, pm, cad, pair, focal=focal, progress=progress)
+        pmx["_cad_reg"] = reg
     for entry in library:
         score, why, against = score_entry(pmx, entry)
         ranked.append({"number": entry.get("number"), "revision": entry.get("revision"), "name": entry.get("name"),
@@ -389,5 +419,27 @@ def identify(pm: dict[str, Any], library: list[dict[str, Any]], top: int = 5, ca
         sure = "clearly" if best["score"] - second >= 0.2 else "probably"
         what = f"program {best['number']} - {best['name']}" if best["number"] is not None else best["name"]
         message = f"This is {sure} {what} (score {best['score']:.2f})."
-    return {"candidates": ranked[:top], "unknown": unknown, "threshold": UNKNOWN_BELOW, "message": message,
-            "library_size": len(library), "cad_fits": fits}
+    out = {"candidates": ranked[:top], "unknown": unknown, "threshold": UNKNOWN_BELOW, "message": message,
+           "library_size": len(library), "cad_fits": fits, "cad_registration": None, "clip_sites": None}
+    if reg:
+        out["cad_registration"] = {k: v for k, v in reg.items() if k != "candidates"}
+        out["cad_registration"]["candidates"] = reg.get("candidates") or {}
+        if reg.get("best"):            # positions are the same for both hands (mirror pose); visibility is the best's
+            out["clip_sites"] = reg["candidates"][reg["best"]]["sites"]
+        if reg.get("message"):
+            out["message"] += " " + reg["message"]
+    return out
+
+
+def _pair_of(part: str, library: list[dict[str, Any]]) -> list[str]:
+    """The drawing and its other-hand twin (same entry, or an entry whose part number differs in the last digit)."""
+    pair = {part}
+    for e in library:
+        cps = e.get("cad_parts") or []
+        if part in cps:
+            pair.update(cps)
+    allp = sorted({p for e in library for p in e.get("cad_parts") or []})
+    for p in allp:
+        if p != part and len(p) == len(part) and p[:-1] == part[:-1]:
+            pair.add(p)
+    return [part] + sorted(pair - {part})[:1]

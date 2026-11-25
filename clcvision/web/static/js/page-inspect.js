@@ -144,6 +144,16 @@ function draw() {
       path(f.polygon, f.polygon.length > 2); g.stroke();
       if (sel || S.view.k > 0.35) { const q = toScreen(f.polygon[0]); g.font = "11px " + cssVar("--font"); g.fillStyle = g.strokeStyle; g.fillText(f.id, q[0] + 2, q[1] - 3); }
     }
+    // clip sites of the identified drawing: found (ok), missing (ng), hidden / not in view (dashed)
+    const radius = {}; for (const s of (S.ident && S.ident.clip_sites) || []) radius[s.id] = s.radius;
+    for (const s of S.pm.clip_sites || []) {
+      if (!s.center) continue;
+      const q = toScreen(s.center); const r = Math.max(8, (radius[s.id] || 30) * S.view.k);
+      g.lineWidth = 2; g.strokeStyle = s.status === "found" ? cssVar("--ok") : s.status === "missing" ? cssVar("--ng") : cssVar("--faint");
+      g.setLineDash(s.status === "found" || s.status === "missing" ? [] : [4, 3]);
+      g.beginPath(); g.arc(q[0], q[1], r, 0, 2 * Math.PI); g.stroke(); g.setLineDash([]);
+      g.font = "11px " + cssVar("--font"); g.fillStyle = g.strokeStyle; g.fillText(s.id + " " + s.status, q[0] + r + 3, q[1] + 4);
+    }
   }
   if (S.poly.length) {
     g.lineWidth = 2; g.strokeStyle = cssVar("--accent"); path(S.poly, S.closed); g.stroke();
@@ -355,8 +365,10 @@ function resultsTab() {
   for (const f of S.pm.features) (groups[f.type] = groups[f.type] || []).push(f);
   const t = S.pm.timings_ms || {};
   const timing = Object.entries(t).filter(([k]) => k !== "total").sort((a, b) => b[1] - a[1]).map(([k, v]) => k + " " + Math.round(v)).join(" - ");
+  const selF = S.sel && S.pm.features.find((x) => x.id === S.sel);
   return [
     el("div", { class: "ins-summary" }, s.text || ""),
+    selF && READABLE.includes(selF.type) ? zoomBlock(selF) : null,
     (s.hints || []).length || (s.notes || []).length ? el("ul", { class: "ins-hints" }, [...(s.notes || []), ...(s.hints || [])].map((h) => el("li", {}, h))) : null,
     S.pm.outline ? el("label", { class: "ins-check" }, el("input", { type: "checkbox", checked: !S.hidden.has("outline"), onchange: (e) => { toggle("outline", !e.target.checked); } }), "Part outline") : null,
     ORDER.filter((k) => groups[k]).map((k) => el("div", { class: "ins-group" },
@@ -373,12 +385,47 @@ function resultsTab() {
 }
 function toggle(k, hide) { if (hide) S.hidden.add(k); else S.hidden.delete(k); draw(); }
 
+// ------------------------------------------------------------------ smart zoom: "Zoom in and read"
+const READABLE = ["code", "label", "text"];
+function unreadable(f) {
+  const d = f.details || {};
+  return !f.content || (d.module_px && d.module_px < 3) || (d.text_note && /too small/.test(d.text_note));
+}
+function zoomBlock(f) {
+  const d = f.details || {}; const z = d.zoom_read; const adv = S.zoomAdvice && S.zoomAdvice.id === f.id ? S.zoomAdvice : null;
+  const ptzCam = (S.ptz || []).find((c) => c.ptz && S.cap && S.cap.source && c.serial === S.cap.source.camera);
+  const ptzPose = S.cap && ((S.cap.extra && S.cap.extra.ptz_pose) || (S.cap.source && S.cap.source.frame_meta && S.cap.source.frame_meta.ptz));
+  const canPtz = !!(ptzCam && ptzPose);
+  const go = button(canPtz ? "Zoom in and read" : "How much closer?", (e) => act(e.currentTarget, async () => {
+    const r = await api("POST", "/api/inspect/zoom-read", { capture_id: S.cap.id, feature_id: f.id });
+    S.zoomAdvice = { id: f.id, ...r }; renderTab();
+    if (r.job_id) watchJob(r.job_id, "Zoom in and read", async (res) => {
+      S.pm = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/partmap");
+      S.zoomAdvice = { id: f.id, ...r, result: res }; renderTab(); draw();
+      toast(res && res.reading && res.reading.read ? "Read: " + res.reading.text : "The close-up did not read either.", res && res.reading && res.reading.read ? "ok" : "error");
+    });
+  }), { kind: unreadable(f) ? "primary" : "sm", disabled: !S.cap || !can("technician") || !!S.job,
+    title: canPtz ? "Aims the PTZ camera at it, zooms to about 4 px per module / letter stroke, takes a picture and reads it" : "This picture is from a fixed camera: says how much closer, or which lens" });
+  const lines = [];
+  if (adv && adv.need) lines.push("Now " + adv.need.why + "; reading needs about " + adv.need.target_px + " px - " + fmtNum(adv.need.factor, 1) + "x closer.");
+  if (adv && adv.plan) lines.push("PTZ: zoom " + Math.round(adv.plan.zoom) + " gives " + fmtNum(adv.plan.factor, 1) + "x" + (adv.plan.enough ? "." : " (" + (adv.plan.limited_by || "limited") + ")."));
+  if (adv && adv.advice) lines.push(adv.advice);
+  if (z) lines.push("Close-up " + z.capture_id + " (" + fmtNum(z.factor, 1) + "x): " + (z.reading && z.reading.read ? "read " + z.reading.text : "not readable"));
+  return el("div", { class: "ins-sec ins-zoom" }, el("h3", {}, f.id + " - " + (TYPE_WORD[f.type] || f.type).replace(/s$/, "") + (f.content ? ": " + short(f.content, 40) : " (not read)")),
+    el("div", { class: "ins-row" }, go, z ? el("a", { href: "/inspect?capture=" + encodeURIComponent(z.capture_id) + "&tab=results", class: "small" }, "Open the close-up") : null),
+    lines.map((t) => el("div", { class: "ins-note" }, t)));
+}
+
 function identifyTab() {
   const out = [el("div", { class: "ins-sec" }, el("h3", {}, "Which part is this?"),
     el("div", { class: "ins-note" }, "Compares the codes, part numbers, label text, colour, outline (also with the CAD drawings) and clip / hole counts with every program."),
     el("div", { class: "ins-row" }, button("Identify", (e) => act(e.currentTarget, async () => {
       const r = await api("POST", "/api/inspect/identify", { capture_id: S.cap.id });
-      watchJob(r.job_id, "Identify", async (res) => { S.ident = res; renderTab(); });
+      watchJob(r.job_id, "Identify", async (res) => {
+        S.ident = res;
+        try { S.pm = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/partmap", undefined, { quiet: true }); } catch { /* kept */ }
+        renderTab(); draw();
+      });
     }), { kind: "primary", disabled: !S.pm || !can("technician") || !!S.job })))];
   if (!S.pm) out.push(el("div", { class: "ins-note" }, "Analyse the picture first."));
   const r = S.ident;
@@ -390,38 +437,93 @@ function identifyTab() {
       el("div", { class: "score" }, el("i", { style: { width: Math.round(c.score * 100) + "%" } })),
       el("ul", {}, c.evidence.map((x) => el("li", {}, x)), c.against.map((x) => el("li", { class: "against" }, x))),
       c.number != null ? el("a", { href: "/programs/" + c.number + "/studio", class: "small" }, "Open in Studio") : null)));
+    const reg = r.cad_registration;
+    if (reg && reg.candidates) {
+      const rows = Object.values(reg.candidates).sort((a, b) => b.hand_score - a.hand_score);
+      out.push(el("div", { class: "ins-sec" }, el("h3", {}, "3D drawing check"),
+        el("div", { class: reg.decided ? "ins-summary" : "ins-warn" }, reg.message),
+        el("table", { class: "ins-reg" }, el("tr", {}, ["Drawing", "Hand", "Overlap", "Holes", "Clip sites", "Hand score"].map((h) => el("th", {}, h))),
+          rows.map((c) => el("tr", { class: c.part_number === reg.best && reg.decided ? "best" : "" }, el("td", {}, c.part_number), el("td", {}, c.hand || ""),
+            el("td", {}, fmtNum(c.iou, 2)), el("td", {}, c.holes_seen + " / " + (c.holes || []).length),
+            el("td", {}, (c.sites || []).map((s) => s.id + (s.visible ? " faces camera" : " faces away") + (s.clip_seen ? ", clip seen" : "")).join("; ")),
+            el("td", {}, fmtNum(c.hand_score, 1))))),
+        el("div", { class: "ins-timing" }, "3D registration " + Math.round((reg.timings_ms || {}).total_ms || 0) + " ms")));
+    }
+    if (S.pm && S.pm.clip_sites) out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Clip sites of the drawing"),
+      el("ul", {}, S.pm.clip_sites.map((s) => el("li", { class: s.status === "found" ? "" : "against" }, s.id + ": " + s.status + (s.feature ? " (" + s.feature + ")" : ""))))));
   }
   return out;
 }
 
 async function loadDrawings() {
-  try { const d = await api("GET", "/api/drawings", undefined, { quiet: true }); S.drawings = Array.isArray(d) ? d : d.items || d.drawings || []; }
-  catch (e) { S.drawings = e && e.status === 404 ? null : []; }
+  const [d, lib] = await Promise.allSettled([api("GET", "/api/drawings", undefined, { quiet: true }),
+    api("GET", "/api/drawings/cad-library", undefined, { quiet: true })]);
+  if (d.status === "fulfilled") S.drawings = Array.isArray(d.value) ? d.value : d.value.items || [];
+  else S.drawings = d.reason && d.reason.status === 404 ? null : [];
+  S.cadLib = lib.status === "fulfilled" ? (lib.value.part_numbers || []) : [];
+  if (!S.drawSel && S.drawings && S.drawings.length) {    // pre-pick the drawing identify named, if it is loaded
+    const pn = S.ident && S.ident.cad_registration && S.ident.cad_registration.best;
+    const hit = pn && S.drawings.find((x) => (x.part_number || x.title || "").includes(pn));
+    if (hit) S.drawSel = hit.id;
+  }
+  if (S.cap && !S.compare) {
+    try { S.compare = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-compare.json", undefined, { quiet: true }); } catch { S.compare = null; }
+  }
   if (S.tab === "drawing") renderTab();
 }
+const areaParam = () => (S.closed && S.poly.length >= 3 ? S.poly.map((p) => Math.round(p[0]) + "," + Math.round(p[1])).join(";") : "");
 function drawingTab() {
   if (S.drawings === undefined) return el("div", { class: "ins-note" }, "Loading drawings...");
   if (S.drawings === null) return el("div", { class: "ins-warn" }, "Drawing compare is not available in this build.");
-  const sel = el("select", { onchange: (e) => { S.drawSel = e.target.value; } }, el("option", { value: "" }, S.drawings.length ? "Pick a drawing" : "No drawings yet"),
-    S.drawings.map((d) => el("option", { value: d.id || d.drawing_id, selected: (d.id || d.drawing_id) === S.drawSel }, d.name || d.title || d.id)));
-  const file = el("input", { type: "file", hidden: true, accept: ".dxf,.svg,.png,.jpg,.jpeg", onchange: async (e) => {
-    const f = e.target.files[0]; if (!f) return; const fd = new FormData(); fd.append("file", f);
-    try { await api("POST", "/api/drawings", fd); S.drawings = undefined; loadDrawings(); } catch { /* shown */ } } });
+  const label = (d) => (d.title || d.filename || d.id) + (d.format ? " - " + d.format : "");
+  const sel = el("select", { onchange: (e) => { S.drawSel = e.target.value; renderTab(); } },
+    el("option", { value: "" }, S.drawings.length ? "Pick a drawing" : "No drawings yet"),
+    S.drawings.map((d) => el("option", { value: d.id, selected: d.id === S.drawSel }, label(d))));
+  const file = el("input", { type: "file", hidden: true, multiple: true, accept: ".dxf,.svg,.png,.jpg,.jpeg,.step,.stp,.npz,.json", onchange: (e) => act(null, async () => {
+    const fs = [...e.target.files]; if (!fs.length) return; const fd = new FormData();
+    fs.forEach((f) => fd.append("file", f)); fd.append("title", fs[0].name.replace(/\.[^.]+$/, ""));
+    const m = await api("POST", "/api/drawings", fd); S.drawSel = m.id; S.drawings = undefined; e.target.value = ""; loadDrawings();
+  }, "Drawing added") });
+  const imported = new Set(S.drawings.map((d) => d.part_number).filter(Boolean));
+  const libLeft = (S.cadLib || []).filter((pn) => !imported.has(pn));
+  const libSel = libLeft.length ? el("select", { id: "cadlib" }, libLeft.map((pn) => el("option", { value: pn }, pn))) : null;
+  const dw = S.drawings.find((d) => d.id === S.drawSel);
+  const viewer = S.cap && S.drawSel ? "/drawings?capture=" + encodeURIComponent(S.cap.id) + "&drawing=" + encodeURIComponent(S.drawSel) + (areaParam() ? "&area=" + encodeURIComponent(areaParam()) : "") : null;
   const out = [el("div", { class: "ins-sec" }, el("h3", {}, "Engineering drawing"), el("div", { class: "ins-row" }, sel),
-    el("div", { class: "ins-row" }, button("Upload drawing", () => file.click(), { kind: "sm", disabled: !can("engineer"), title: can("engineer") ? "" : needRole("engineer") }), file,
+    dw && dw.format === "cad3d" ? el("div", { class: "ins-note" }, "3D CAD drawing: the compare lines the part up in 3D and checks the hand (about 15-20 s).") : null,
+    el("div", { class: "ins-row" },
       button("Compare", (e) => act(e.currentTarget, async () => {
+        if (!S.cap) throw new Error("Pick a picture first.");
         if (!S.drawSel) throw new Error("Pick a drawing first.");
-        const r = await api("POST", "/api/inspect/compare", { capture_id: S.cap.id, drawing_id: S.drawSel, polygon: S.closed ? S.poly : null });
+        const r = await api("POST", "/api/inspect/compare", { capture_id: S.cap.id, drawing_id: S.drawSel, polygon: S.closed && S.poly.length >= 3 ? S.poly : null, check_hand: true });
         watchJob(r.job_id || (r.job && r.job.id), "Drawing compare", async () => {
           try { S.compare = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-compare.json", undefined, { quiet: true }); } catch { S.compare = null; }
-          renderTab();
+          S.compareStamp = Date.now(); renderTab();
         });
-      }), { kind: "primary", disabled: !S.cap || !can("technician") })))];
-  if (S.compare) out.push(el("div", { class: "ins-summary" }, S.compare.summary && (S.compare.summary.text || JSON.stringify(S.compare.summary)) || "Compared."),
-    el("img", { src: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-overlay.png", style: { width: "100%" }, alt: "" }));
-  if (S.cap) out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Measured drawing of this part"),
-    el("div", { class: "ins-row" }, el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.dxf" }, "DXF"),
-      el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.svg" }, "SVG"))));
+      }), { kind: "primary", disabled: !S.cap || !S.drawSel || !can("technician") || !!S.job }),
+      viewer ? el("a", { href: viewer, class: "btn sm", title: "The Drawings page compare viewer: drawing over the picture, every dimension" }, "Open in the compare viewer") : null)),
+    el("div", { class: "ins-sec" }, el("h3", {}, "Add a drawing"),
+      el("div", { class: "ins-row" }, button("Upload drawing", () => file.click(), { kind: "sm", disabled: !can("engineer"), title: can("engineer") ? "DXF, SVG, PNG / JPEG, STEP, or a 3D CAD archive (.npz + .json [+ sites])" : needRole("engineer") }), file),
+      libSel ? el("div", { class: "ins-row" }, libSel, button("Import from the CAD library", (e) => act(e.currentTarget, async () => {
+        const m = await api("POST", "/api/drawings/import-cad", { part_number: $("cadlib").value }); S.drawSel = m.id; S.drawings = undefined; loadDrawings();
+      }, "Drawing imported"), { kind: "sm", disabled: !can("engineer"), title: can("engineer") ? "" : needRole("engineer") })) : null)];
+  const rep = S.compare;
+  if (rep && S.cap && rep.capture === S.cap.id) {
+    const ok = /^(OK|PASS|MATCH)/i.test(rep.verdict || "");
+    const hand = rep.hand && rep.hand.found ? "Hand: " + rep.hand.found + (rep.hand.part_number ? " (" + rep.hand.part_number + ")" : "") + (rep.hand.expected && rep.hand.expected !== rep.hand.found ? " - the drawing is " + rep.hand.expected : "") : null;
+    out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Result: " + (rep.drawing_title || rep.drawing)),
+      el("div", { class: ok ? "ins-summary" : "ins-warn" }, (rep.verdict || "") + (rep.reasons && rep.reasons.length ? ": " + rep.reasons.join(" ") : "")),
+      hand ? el("div", { class: "ins-note" }, hand) : null,
+      rep.summary ? el("div", { class: "ins-note" }, Object.entries(rep.summary).filter(([, v]) => typeof v !== "object").map(([k, v]) => k.replace(/_/g, " ") + " " + v).join(" - ")) : null,
+      el("img", { src: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-overlay.png?t=" + (S.compareStamp || 0), class: "ins-cmp-img", alt: "The drawing over the picture" })));
+  }
+  if (S.cap) {
+    const q = !S.pm && areaParam() ? "?area=" + encodeURIComponent(areaParam()) : "";
+    out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Measured drawing of this part"),
+      el("div", { class: "ins-note" }, S.pm ? "From the part map (outline, holes, slots)." : areaParam() ? "From the drawn area." : "Draw round the part or analyse it first for a clean outline."),
+      el("div", { class: "ins-row" }, el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.dxf" + q, class: "btn sm" }, "DXF"),
+        el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.svg" + q, class: "btn sm", target: "_blank" }, "SVG"))));
+  }
   return out;
 }
 

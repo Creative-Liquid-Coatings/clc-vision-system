@@ -130,8 +130,10 @@ def _twins_are_clips(scene: Scene, feats: list[dict[str, Any]], part_area: float
         for j in range(i + 1, len(plain)):
             ai = plain[i]["size_px"][0] * plain[i]["size_px"][1]
             aj = plain[j]["size_px"][0] * plain[j]["size_px"][1]
-            if 1 / 1.6 <= math.sqrt(ai / max(aj, 1e-6)) <= 1.6:
-                group |= {i, j}
+            ci, cj = plain[i]["center"], plain[j]["center"]
+            apart = math.hypot(ci[0] - cj[0], ci[1] - cj[1]) >= 0.6 * (plain[i]["size_px"][0] + plain[j]["size_px"][0])
+            if apart and 1 / 1.6 <= math.sqrt(ai / max(aj, 1e-6)) <= 1.6:
+                group |= {i, j}            # (crossed labels, e.g. an X of tape, overlap: they are labels, not clips)
     for i in group:
         f = plain[i]
         f["type"], f["subtype"] = "clip", "repeated"

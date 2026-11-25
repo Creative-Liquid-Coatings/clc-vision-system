@@ -51,6 +51,7 @@ class Scene:
     labels: list[dict[str, Any]] = field(default_factory=list)
     codes: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    through: np.ndarray | None = None       # work-scale see-through openings found by the outline (or None)
 
     @property
     def crop_gray(self) -> np.ndarray:
