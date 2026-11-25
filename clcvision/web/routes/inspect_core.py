@@ -63,6 +63,18 @@ def _small(meta: Any) -> dict[str, Any]:
     return out
 
 
+def _ptz_pose(ctx: Any, serial: str) -> dict[str, Any] | None:
+    """pan / tilt / zoom / focus of a PTZ camera right now, or None (not a PTZ camera, or no PTZ support)."""
+    try:
+        from ...ptz.service import get_ptz   # noqa: PLC0415 - optional package
+        pose = get_ptz(ctx).control(serial).pose()
+    except Exception:  # noqa: BLE001 - a picture is still a picture without its pose
+        return None
+    if not isinstance(pose, dict):
+        return None
+    return {k: v for k, v in pose.items() if isinstance(v, (int, float, bool, str)) or v is None}
+
+
 def _audit(request: Request, event: str, user: str, details: dict[str, Any]) -> None:
     audit = getattr(get_ctx(request), "audit", None)
     if audit is not None:
@@ -136,6 +148,10 @@ def capture_from_camera(body: FromCameraBody, request: Request) -> dict[str, Any
                            str(meta.get("action") or "Check the camera on the Cameras page and retry."))
     src = {"camera": body.serial, "frame_id": int(frame.frame_id), "timestamp_ns": int(frame.timestamp_ns),
            "status": status.name, "frame_meta": _small(frame.meta)}
+    if "ptz" not in src["frame_meta"]:
+        pose = _ptz_pose(ctx, body.serial)       # USB frames do not carry the pose: ask the PTZ service (lane PTZ)
+        if pose:
+            src["frame_meta"]["ptz"] = pose
     return _guard(_store(request).create, img, kind="frame", user=user["name"],
                   title=body.title or f"Camera {body.serial}", source=src)
 

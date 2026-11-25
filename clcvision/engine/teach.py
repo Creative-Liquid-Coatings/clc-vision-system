@@ -14,6 +14,13 @@ from .teach_paint import teach_color_paint  # lane PAINT-OCR
 from .teach_types import (teach_blob, teach_code, teach_color_area, teach_color_id, teach_compare, teach_generic,
                           teach_pattern)
 
+def _teach_surface_variation(session: TeachSession) -> TeachOutcome:
+    """Learned surface (surface.variation): imported on use - the tool module is large and imports the engine's
+    helpers itself."""
+    from ..tools.surface import teach_surface_variation
+    return teach_surface_variation(session)
+
+
 TEACHERS: dict[str, Callable[[TeachSession], TeachOutcome]] = {
     "locate.pattern": teach_pattern,
     "locate.blob": teach_blob,
@@ -29,6 +36,7 @@ TEACHERS: dict[str, Callable[[TeachSession], TeachOutcome]] = {
     "color.area": teach_color_area,
     "code.read": teach_code,
     "compare.template": teach_compare,
+    "surface.variation": lambda session: _teach_surface_variation(session),   # lane DEFECT, 2026-11-25
     "color.paint": teach_color_paint,          # lane PAINT-OCR
     "locate.cad": teach_locate_cad,
     "inspect.silhouette": teach_silhouette,

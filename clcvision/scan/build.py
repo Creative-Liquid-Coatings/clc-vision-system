@@ -34,7 +34,7 @@ from ..model.status import ToolStatus
 from .propose import propose
 from .types import ScanResult
 
-NEEDS_TEACH = {"locate.pattern", "compare.template"}
+NEEDS_TEACH = {"locate.pattern", "compare.template", "surface.variation"}
 KIND_ORDER = {"locator": 0, "code": 1, "label": 2, "bright_blob": 3, "slot_group": 4, "dark_blob": 5, "circle": 6,
               "colour": 7, "edge_pair": 8, "edge": 9}
 MAX_VERIFY = 16

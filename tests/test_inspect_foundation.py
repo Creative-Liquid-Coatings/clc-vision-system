@@ -195,3 +195,28 @@ def test_job_routes(app_ctx):
     assert c.get("/api/jobs").json()["items"][0]["id"] == job.id
     assert c.get("/api/jobs/jnope").status_code == 404
     assert c.post(f"/api/jobs/{job.id}/cancel", headers=TECH).json()["cancelled"] is False
+
+
+def test_learned_surface_is_teachable_and_scans_teach_it():
+    from clcvision.engine.teach import TEACHERS
+    from clcvision.scan.build import NEEDS_TEACH
+    assert "surface.variation" in TEACHERS and callable(TEACHERS["surface.variation"])
+    assert "surface.variation" in NEEDS_TEACH
+
+
+def test_camera_pictures_carry_the_ptz_pose(app_ctx, monkeypatch):
+    c, ctx = app_ctx
+    import clcvision.ptz.service as svc
+
+    class Ctl:
+        def pose(self):
+            return {"pan": 12, "tilt": -20, "zoom": 4000, "focus": 300, "autofocus": False, "extra": [1]}
+
+    monkeypatch.setattr(svc, "get_ptz", lambda ctx_: type("S", (), {"control": lambda self, s: Ctl()})())
+    serial = next(cam["identity"]["serial"] for cam in ctx.fleet.cameras() if cam.get("identity"))
+    m = c.post("/api/inspect/captures/from-camera", json={"serial": serial}, headers=TECH).json()
+    assert m["source"]["frame_meta"]["ptz"] == {"pan": 12, "tilt": -20, "zoom": 4000, "focus": 300, "autofocus": False}
+    monkeypatch.setattr(svc, "get_ptz", lambda ctx_: (_ for _ in ()).throw(RuntimeError("no ptz")))
+    m = c.post("/api/inspect/captures/from-camera", json={"serial": serial}, headers=TECH).json()
+    assert "ptz" not in m["source"]["frame_meta"]
+
