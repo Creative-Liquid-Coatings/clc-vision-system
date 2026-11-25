@@ -8,6 +8,7 @@ import { renderResults } from "./results.js";
 import { LibraryPane, imageUrl } from "./library.js";
 import { openDialog, confirmDialog, settingsDialog, teachDialog, diffDialog, reportDialog } from "./dialogs.js";
 import { initScan } from "./scan.js";
+import { renderSteps, renderStepPanel, renderJudge, renderTestRun, setStep, leftTab, initNavigator, initialStep } from "./navigator.js";
 import { explain, helpTip, signIn } from "/static/js/ui.js";
 
 const RUN_DEBOUNCE_MS = 350;
@@ -48,7 +49,7 @@ function renderRevbar() {
   if (!p) return;
   const m = S.meta;
   const dirty = isDirty();
-  $("rv-number").textContent = "P" + String(p.number).padStart(3, "0");
+  $("rv-number").textContent = "No." + String(p.number).padStart(3, "0");
   $("rv-name").textContent = p.name;
   $("rv-name").title = p.name + (p.part_numbers.length ? " - part numbers " + p.part_numbers.join(", ") : "");
   const revs = m ? m.revisions : [{ revision: p.revision, state: "new" }];
@@ -109,12 +110,31 @@ function renderBanners() {
     el("span", { class: "st-bn-text", title: full }, short), helpTip("", full), extra || null)));
 }
 
+// Setting navigator: the step decides which panels show (navigation only; every panel keeps working in every step).
+function applyStep() {
+  const n = S.step;
+  $("st-results").hidden = n >= 5;
+  $("st-judge").hidden = n !== 5;
+  $("st-testrun").hidden = n !== 6;
+  $("st-props").hidden = n <= 2;
+  $("st-steppanel").classList.toggle("big", n <= 2);
+}
+
+function renderStepViews() {
+  renderSteps($("st-steps"));
+  renderStepPanel($("st-steppanel"));
+  if (S.step === 5) renderJudge($("st-judge"));
+  if (S.step === 6) renderTestRun($("st-testrun"));
+}
+
 function renderAll() {
   renderRevbar();
   renderBanners();
+  applyStep();
   renderToolList($("st-tools"));
   renderProps($("st-props"));
   renderResults($("st-results"));
+  renderStepViews();
 }
 
 // ------------------------------------------------------------------------------------------ live run
@@ -171,7 +191,7 @@ async function save() {
   S.boot.mode = "edit";
   S.boot.number = data.program.number;
   S.boot.revision = data.program.revision;
-  history.replaceState(null, "", "/programs/" + data.program.number + "/studio?rev=" + data.program.revision);
+  history.replaceState(null, "", "/programs/" + data.program.number + "/studio?rev=" + data.program.revision + "&step=" + S.step);
   toast("Saved program " + data.program.number + " revision " + data.program.revision + " (" + data.signature_text + ").", "ok");
 }
 
@@ -201,13 +221,7 @@ async function lifecycle(action) {
 function isTyping(t) { return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable); }
 
 function wire() {
-  for (const b of document.querySelectorAll(".st-tab")) {
-    b.addEventListener("click", () => {
-      for (const x of document.querySelectorAll(".st-tab")) x.classList.toggle("active", x === b);
-      $("tab-library").hidden = b.dataset.tab !== "library";
-      $("tab-regression").hidden = b.dataset.tab !== "regression";
-    });
-  }
+  for (const b of document.querySelectorAll(".st-tab")) b.addEventListener("click", () => leftTab(b.dataset.tab));
   $("btn-settings").addEventListener("click", () => settingsDialog());
   $("btn-undo").addEventListener("click", () => undo());
   $("btn-redo").addEventListener("click", () => redo());
@@ -241,8 +255,14 @@ function wire() {
   });
 
   on("program", (e) => { renderAll(); if (e && e.rerun) scheduleRun(); });
-  on("select", () => { renderToolList($("st-tools")); renderProps($("st-props")); renderResults($("st-results")); });
-  on("run", () => { renderToolList($("st-tools")); renderPropsLive($("st-props")); renderResults($("st-results")); renderRevbar(); });
+  on("select", (id) => {
+    if (id && S.step <= 2) { setStep(4); return; }       // picking a tool opens its settings
+    renderToolList($("st-tools")); renderProps($("st-props")); renderResults($("st-results")); renderStepViews();
+  });
+  on("run", () => { renderToolList($("st-tools")); renderPropsLive($("st-props")); renderResults($("st-results")); renderRevbar(); renderStepViews(); });
+  on("step", () => { renderAll(); canvas.render(); });
+  on("prop-tab", () => renderProps($("st-props")));
+  on("testrun", () => { renderSteps($("st-steps")); if (S.step === 6) { renderTestRun($("st-testrun")); renderStepPanel($("st-steppanel")); } });
   on("image", () => {
     const id = S.images[S.role];
     canvas.setImage(id, imageUrl(id));
@@ -250,6 +270,7 @@ function wire() {
     S.runError = null;
     updatePoses(null);
     renderResults($("st-results"));
+    renderStepViews();
     scheduleRun(0);
   });
   on("role", () => {
@@ -274,6 +295,7 @@ async function main() {
   S.boot = JSON.parse($("studio-boot").textContent);
   canvas = new StudioCanvas($("st-viewport"), $("st-canvasbar"));
   library = new LibraryPane($("tab-library"), $("tab-regression"), $("reg-count"));
+  initNavigator(library);
   wire();
   initScan(canvas);
   if (S.boot.error) { fatal(S.boot.error); return; }
@@ -299,6 +321,8 @@ async function main() {
     }
   }
   if (S.program.tools.length) select(S.program.tools[0].id);
+  setStep(initialStep(), { quiet: true });
+  renderAll();
   await library.load();
   const first = library.firstImage();
   if (first) library.pick(first);

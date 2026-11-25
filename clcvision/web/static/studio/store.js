@@ -22,6 +22,11 @@ export const S = {
   knownPoses: {},        // locating tool id -> {pose: Pose2D, stale: bool}
   undo: [],
   redo: [],
+  // Setting navigator (controller-style pass): current step 1..6 (navigation only, never a lock), the settings tab of the
+  // selected tool and the last test run over stored images.
+  step: 4,
+  propTab: "region",       // region | detection | judgement | output
+  testRun: { running: false, rows: [], source: "sets", canon: "", stop: false },
 };
 
 export const TOOL_ID_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,39}$/;
@@ -92,6 +97,7 @@ function restore(from, to, label) {
 export function undo() { restore(S.undo, S.redo, "undo"); }
 export function redo() { restore(S.redo, S.undo, "redo"); }
 
+export function toolIndex(id) { return S.program ? S.program.tools.findIndex((t) => t.id === id) : -1; }
 export function toolById(id) { return S.program ? S.program.tools.find((t) => t.id === id) || null : null; }
 export function selectedTool() { return toolById(S.selected); }
 export function select(id) {
