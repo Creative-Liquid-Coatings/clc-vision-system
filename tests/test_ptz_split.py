@@ -171,7 +171,7 @@ class FakeFleet:
 
 
 def test_service_uses_the_link_pictures_from_one_camera_motors_from_another(tmp_path, monkeypatch) -> None:
-    drv, h = _sim()
+    _drv, h = _sim()
     from clcvision.acquisition import dshow
     fake = _fake_dshow(h)
     monkeypatch.setattr(dshow, "get_controls", fake.get_controls)
@@ -193,7 +193,7 @@ def test_service_uses_the_link_pictures_from_one_camera_motors_from_another(tmp_
 
 
 def test_station_roles_of_the_moving_camera_guard_the_link(tmp_path, monkeypatch) -> None:
-    drv, h = _sim()
+    _drv, h = _sim()
     ctx = SimpleNamespace(settings=SimpleNamespace(data_dir=tmp_path), fleet=FakeFleet(h, bound=["UVC-ctl"]),
                           station=SimpleNamespace(mode="production", busy=lambda: False))
     svc = PtzService(ctx)
@@ -205,7 +205,7 @@ def test_station_roles_of_the_moving_camera_guard_the_link(tmp_path, monkeypatch
 
 
 def test_unknown_control_camera_is_a_clear_error(tmp_path) -> None:
-    drv, h = _sim()
+    _drv, h = _sim()
     ctx = SimpleNamespace(settings=SimpleNamespace(data_dir=tmp_path), fleet=FakeFleet(h), station=None)
     svc = PtzService(ctx)
     split.save_link(svc.folder, "NET-pic", {"controls": "UVC-missing"})

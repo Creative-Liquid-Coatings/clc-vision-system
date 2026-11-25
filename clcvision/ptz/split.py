@@ -252,7 +252,7 @@ def _control_path(svc: Any, link: dict[str, Any]) -> str:
     if link.get("path"):
         return str(link["path"])
     ctl = str(link.get("controls") or "")
-    if ctl.startswith("\\\\?\\") or ctl.lower().startswith("usb#") or ctl.startswith("dshow-index-"):
+    if ctl.startswith(("\\\\?\\", "dshow-index-")) or ctl.lower().startswith("usb#"):
         return ctl
     for rec in svc.records():
         if rec["serial"] == ctl:
