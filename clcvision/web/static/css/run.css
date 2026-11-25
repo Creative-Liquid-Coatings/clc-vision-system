@@ -197,5 +197,8 @@ details.run-strip[open] > summary .rs-txt { white-space: normal; }
   .run-tile { font-size: clamp(30px, 2.6vw, 56px); padding: 8px 8px; }
 }
 /* lane FIX item 11: the camera chip between the result info and the view buttons */
-.rv-device { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; }
-@media (max-width: 1500px) { .rv-device .dev-chip { max-width: 190px; } }
+.rv-device { flex: 0 6 auto; min-width: 96px; display: flex; align-items: center; }   /* QA3: shrinks before the role buttons clip, keeps a readable name */
+/* QA3: the chip shrinks inside its slot (it covered the Last button at 1366x768) */
+.rv-device .dev-pick, .rv-device .dev-chip { min-width: 0; max-width: 100%; }
+.rv-device .dev-chip .dev-name { min-width: 0; }
+@media (max-width: 1500px) { .rv-device { max-width: 190px; } }

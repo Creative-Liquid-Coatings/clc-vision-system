@@ -16,6 +16,14 @@ const state = {
 const FLAG_LABELS = { production: "Production", test: "Test", challenge: "Challenge parts", all: "All results" };
 const TOTAL_WORDS = { NG: "NG", NOT_EVALUATED: "not judged", TIMEOUT: "timeout", ABORTED: "aborted", NONE: "no checks", TEST: "test", CHALLENGE_FAIL: "challenge failed" };
 
+
+// QA3: "2026-11-25 14:00 to 22:00" (the ISO offset "-05:00" read like a time range: "14:00-05:00")
+export function localSpan(a, b) {
+  const clean = (s) => String(s || "").replace("T", " ").replace(/(:\d\d)(\.\d+)?([+-]\d\d:\d\d|Z)$/, "$1").replace(/^(\d{4}-\d\d-\d\d \d\d:\d\d):00$/, "$1");
+  const x = clean(a), y = clean(b);
+  return x.slice(0, 10) === y.slice(0, 10) && x.length > 10 ? x + " to " + y.slice(11) : x + " to " + y;
+}
+
 function query(extra) {
   const p = new URLSearchParams();
   const q = state.q;
@@ -183,7 +191,7 @@ function hourlyChart(hours) {
 
 function paretoBlock(r) {
   const list = r.pareto.slice(0, 8);
-  return el("section", { class: "rp-block" }, el("h2", {}, "NG causes", el("span", { class: "rp-hint" }, r.pareto.length ? r.kpi.ng + " NG, " + r.pareto.length + " causes" : "")),
+  return el("section", { class: "rp-block" }, el("h2", {}, "NG causes", el("span", { class: "rp-hint" }, r.pareto.length ? r.kpi.ng + " NG, " + r.pareto.length + (r.pareto.length === 1 ? " cause" : " causes") : "")),
     paretoChart(r.pareto),
     list.length ? el("div", { class: "rp-pareto-list rp-scroll" }, table([
       { label: "#", cls: "num", render: (g) => String(r.pareto.indexOf(g) + 1) },
@@ -381,7 +389,9 @@ function shiftDialog() {
 function render() {
   const r = state.rep;
   if (!r) return;
-  document.getElementById("rp-sub").textContent = r.period.label + "  |  " + r.period.start_local.replace("T", " ") + " to " + r.period.end_local.replace("T", " ") + " (" + r.timezone + ")  |  " + r.filters.flag_label;
+  const span = localSpan(r.period.start_local, r.period.end_local);
+  const said = /\d\d:\d\d/.test(r.period.label) && r.period.label.includes(span.slice(11, 16));   // shift / custom labels carry their times
+  document.getElementById("rp-sub").textContent = r.period.label + "  |  " + (said ? "" : span + " ") + "(" + r.timezone + ")  |  " + r.filters.flag_label;
   mount(root,
     filterBar(r.options || {}),
     kpis(r),

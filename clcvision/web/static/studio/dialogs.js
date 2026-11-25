@@ -334,5 +334,5 @@ export async function diffDialog(number, revisions, current) {
   selA.addEventListener("change", load);
   selB.addEventListener("change", load);
   load();
-  await openDialog("Revision diff - program " + number, el("div", { class: "col" }, el("div", { class: "row" }, "Compare ", selA, " with ", selB), out));
+  await openDialog("Revision diff - program No." + String(number).padStart(3, "0"), el("div", { class: "col" }, el("div", { class: "row" }, "Compare ", selA, " with ", selB), out));
 }

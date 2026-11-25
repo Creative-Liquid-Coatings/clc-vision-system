@@ -467,7 +467,7 @@ def scour(body: ScourBody, request: Request) -> dict[str, Any]:
     user = require_at_least(request, "technician")
     svc, meta, ctl, m, choice, plan = _scour_plan(request, body)
     serial = body.serial
-    title = body.title or f"Scour of {meta.get('title') or body.capture_id}"
+    title = body.title or f"Deep inspect of {meta.get('title') or body.capture_id}"   # QA3: no internal word "Scour"
     if plan is None:                                    # fixed camera: full-resolution crop of a fresh frame
         def run_fixed(jc: Any) -> dict[str, Any]:
             jc.progress(0.2, "Taking a full-resolution picture")

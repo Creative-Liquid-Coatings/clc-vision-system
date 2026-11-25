@@ -126,6 +126,23 @@ export function highlight(container, toolId) {
   });
 }
 
+// QA3: a picture removed by the retention clean-up (lane OPS janitor) is routine, not a fault: say so instead of
+// "missing or unreadable ... check the evidence store". The ledger answers GET /api/ops/retention/removed/{id}.
+const MISSING = (role) => "Evidence image for camera '" + role + "' is missing or unreadable. The judgement record is still valid; check the evidence store (Diagnostics > disk).";
+export async function missingText(url, role) {
+  const m = /\/results\/(\d+)\//.exec(String(url || ""));
+  if (m) {
+    try {
+      const r = await fetch("/api/ops/retention/removed/" + m[1]);
+      if (r.ok) {
+        const j = await r.json();
+        if (j && j.text) return j.text + ". The result record stays; old pictures are cleared to keep the disk free (retention: Health page).";
+      }
+    } catch { /* fall back to the generic text */ }
+  }
+  return MISSING(role);
+}
+
 // One evidence image with its overlays; shows a clear message when the stored file is missing.
 export function evidenceViewer(image, tools, opts = {}) {
   const svg = svgEl("svg", { class: "ovl", "aria-hidden": "true" });
@@ -133,8 +150,11 @@ export function evidenceViewer(image, tools, opts = {}) {
   const box = el("div", { class: "viewer" + (opts.selected ? " sel" : ""), title: opts.title || null }, img, svg,
     opts.label === false ? null : el("span", { class: "vlabel" }, image.role + (image.camera_serial ? " - " + image.camera_serial : "")));
   img.addEventListener("load", () => drawOverlays(svg, tools, image.role, img.naturalWidth, img.naturalHeight));
-  img.addEventListener("error", () => box.replaceChildren(el("div", { class: "vmissing" },
-    "Evidence image for camera '" + image.role + "' is missing or unreadable. The judgement record is still valid; check the evidence store (Diagnostics > disk).")));
+  img.addEventListener("error", () => {
+    const note = el("div", { class: "vmissing" }, MISSING(image.role));
+    box.replaceChildren(note);
+    missingText(image.image_url, image.role).then((t) => { note.textContent = t; });
+  });
   return box;
 }
 
@@ -240,7 +260,9 @@ export function zoomViewer({ onZoom = null, onSize = null, numbers = false } = {
       const pre = await decode(url);
       if (pre === null) return false;
       if (pre === "error") {
-        api.message("Evidence image for camera '" + role + "' is missing or unreadable. The judgement record is still valid; check the evidence store (Diagnostics > disk).");
+        api.message(MISSING(role));
+        const mine = seq;
+        missingText(url, role).then((t) => { if (seq === mine && t !== MISSING(role)) api.message(t); });
         return false;
       }
       swap(pre);

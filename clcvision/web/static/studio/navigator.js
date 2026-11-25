@@ -119,7 +119,8 @@ export function renderStepPanel(host) {
   if (!S.program) { host.replaceChildren(); return; }
   const n = S.step;
   const body = { 1: capturePanel, 2: masterPanel, 3: positionPanel, 4: toolsPanel, 5: judgePanel, 6: testPanel }[n]();
-  host.replaceChildren(head(n), ...body);
+  // QA3: replaceChildren() writes a null entry as the text "null" (seen under Test run and Position adjustment)
+  host.replaceChildren(head(n), ...body.filter((x) => x !== null && x !== undefined && x !== false));
 }
 
 function capturePanel() {

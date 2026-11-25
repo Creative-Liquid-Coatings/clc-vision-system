@@ -1,5 +1,5 @@
 // Shared page helpers for lane N4a pages (builds on /static/js/common.js; no framework, no build step).
-import { el, badge, fmtNum, fmtTime, api, toast, currentUser } from "/static/js/common.js";
+import { el, badge, fmtNum, fmtTime, api, toast, currentUser, ApiError } from "/static/js/common.js";
 
 export const ROLES = ["operator", "technician", "engineer", "quality", "admin"];
 export const role = () => document.body.dataset.role || "operator";
@@ -116,6 +116,9 @@ export async function act(button, fn, okMessage) {
     if (okMessage) toast(typeof okMessage === "function" ? okMessage(out) : okMessage, "ok");
     return out;
   } catch (err) {
+    // QA3: a plain Error thrown by the page ("Pick a drawing first.", a bad scale) was dropped without a word;
+    // api() errors are already toasted by api() (or asked to stay quiet), so only the others are shown here.
+    if (err && !(err instanceof ApiError) && err.name !== "AbortError") toast(err.message || String(err), "error");
     return null;
   } finally {
     if (button) button.disabled = false;

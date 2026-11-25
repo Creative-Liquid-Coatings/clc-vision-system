@@ -255,6 +255,17 @@ def collect(ctx: Any, ops: Any, app: Any = None, *, detail: bool = True) -> dict
         problem("yellow", "Restarts", f"The watchdog restarted the server {len(unexpected)} time(s) in the last "
                 f"24 h (last: {unexpected[-1].get('reason')}).", "See the last errors below and logs\\supervisor.log.")
     if not detail:
+        # QA3: the short answer (monitoring) said green while the bound camera was lost: add the cheap station facts
+        st = _section(errors, "station", lambda: ctx.station.status()) or {}
+        if st.get("state") == "FAULT":
+            problem("red", "Station", "The station is in FAULT.", "Open Diagnostics for the fault and its action.")
+        for reason in st.get("not_ready_reasons") or []:
+            try:
+                code = int(reason.get("code") or 0)
+            except (TypeError, ValueError):
+                code = 0
+            if 2000 <= code < 3000:                 # camera reasons (lost, not bound, wrong model)
+                problem("yellow", "Camera", str(reason.get("text") or "Camera not ready."), str(reason.get("action") or ""))
         out["level"] = _level(problems)
         out["problems"] = problems
         return out

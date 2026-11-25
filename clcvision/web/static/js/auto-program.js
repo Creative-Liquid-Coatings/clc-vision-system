@@ -412,7 +412,7 @@ function stepSave() {
 
 async function doSave(b, name, number) {
   const r = await act(b, () => api("POST", "/api/auto/save", { capture_id: S.cap.id, name: name || "", number: number ? Number(number) : null }),
-    (x) => "Saved program " + x.number + " rev " + x.revision + " (draft)");
+    (x) => "Saved program No." + String(x.number).padStart(3, "0") + " rev " + x.revision + " (draft)");
   if (!r) return;
   S.saved = r; renderSteps(); savedView();
 }
@@ -420,7 +420,7 @@ async function doSave(b, name, number) {
 function savedView() {
   const r = S.saved;
   const tryBtn = button("Try it now", (e, b) => tryNow(b), { kind: "primary", disabled: !can("engineer"), why: needRole("engineer") });
-  mount($("save-out"), el("div", { class: "ap-card" }, el("div", { class: "ap-big" }, "Program " + r.number + " rev " + r.revision + " (draft)"),
+  mount($("save-out"), el("div", { class: "ap-card" }, el("div", { class: "ap-big" }, "Program No." + String(r.number).padStart(3, "0") + " rev " + r.revision + " (draft)"),
     el("div", { class: "ap-row", style: "margin-top:8px" }, el("a", { class: "btn", href: r.url }, "Open in Studio"), tryBtn),
     el("p", { class: "ap-note" }, "Try it now loads the draft as a Test-mode trial on this station and triggers it once; the result opens on the Run screen.")));
 }

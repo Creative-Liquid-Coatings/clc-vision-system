@@ -140,6 +140,8 @@ function panel() {
   };
   const prog = el("input", { type: "number", min: "1", max: "999", value: String((window.clcvStatus && window.clcvStatus.active_program && window.clcvStatus.active_program.number) || 1), style: { width: "80px" }, "aria-label": "Program number" });
   const part = el("input", { type: "number", min: "0", placeholder: "next", style: { width: "100px" }, "aria-label": "Part sequence number" });
+  // QA3: "Request challenge" sent no part and always answered "Challenge part None has no number."
+  const chal = el("input", { type: "text", placeholder: "CH-101", value: "CH-101", style: { width: "90px" }, "aria-label": "Challenge part" });
   return card(cardHead("PLC test panel", el("span", { class: "small muted" }, "Test mode only: a stand-in for the line PLC for commissioning; every action is audited")),
     live.vstate, live.note, el("div", { class: "vpanel" },
       el("fieldset", {}, el("legend", {}, "PLC"), b("Start", "start"), b("Stop", "stop", null, "danger"), b("Power-up reset", "reset")),
@@ -149,7 +151,8 @@ function panel() {
         b("Trigger", "trigger", () => (part.value ? { part_seq: Number(part.value) } : {}), "primary"), b("Ack result", "ack")),
       el("fieldset", {}, el("legend", {}, "Line"), b("Inhibit", "inhibit", { on: true }), b("Enable", "inhibit", { on: false }),
         b("Test mode on", "test_mode", { on: true }), b("Test mode off", "test_mode", { on: false })),
-      el("fieldset", {}, el("legend", {}, "Faults"), b("Fault reset", "fault_reset"), b("Request challenge", "request_challenge"))));
+      el("fieldset", {}, el("legend", {}, "Faults"), b("Fault reset", "fault_reset"),
+        el("label", { class: "f" }, "Challenge part", chal), b("Request challenge", "request_challenge", () => ({ part: chal.value.trim() })))));
 }
 
 async function exportsCard() {

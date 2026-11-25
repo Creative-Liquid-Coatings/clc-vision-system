@@ -14,7 +14,7 @@
 // - "Hold NG": a new NG freezes the main view on it until Release (Space); counters and the image history keep
 //   updating. Image history filter All / NG only. Keys: F5 trigger, Space release, Left / Right step through history.
 import { el, svgEl, api, fmtNum, fmtTime, badge, statusClass, triggerCount } from "/static/js/common.js";
-import { can, needRole, errorBox, mount, cardHead, button, act, onLive, fmtAge, lockButton, helpTip, signIn, confirmBox, limitsText, vbar } from "/static/js/ui.js";
+import { can, needRole, errorBox, mount, cardHead, button, act, onLive, fmtAge, lockButton, helpTip, helpTipRight, signIn, confirmBox, limitsText, vbar } from "/static/js/ui.js";
 import { zoomViewer, toolNo } from "/static/js/overlay.js";
 import "/static/js/run-extras.js";   // automatic trigger and part identification (lead), mounted into #rb-extras
 import { devicePicker } from "/static/js/device-picker.js";
@@ -296,7 +296,7 @@ function updateChecks(r) {
   // switched-off helpers (e.g. the clip templates a quick setup teaches) are not checks for the operator
   const list = (r.tools || []).filter((t) => t.status_name !== "DISABLED");
   mount(box, cardHead(el("h2", {}, "Checks ", el("span", { class: "muted small tnum" }, list.length + (bad ? "  -  " + bad + " not OK" : ""))),
-    helpTip("", "Click a tool to mark it on the image and to chart it on the Trend and Histogram tabs; click it again to clear the mark. Hover to see its limits.")),
+    helpTipRight("", "Click a tool to mark it on the image and to chart it on the Trend and Histogram tabs; click it again to clear the mark. Hover to see its limits.")),
   list.length ? el("div", { class: "cklist" },
     el("div", { class: "ck ck-head", "aria-hidden": "true" }, el("span", {}, "No."), el("span", {}, "Tool"), el("span", { class: "r" }, "Value"),
       el("span", { class: "r" }, "Lower"), el("span", { class: "r" }, "Upper"), el("span", { class: "c" }, "Judge")),

@@ -310,7 +310,7 @@ async function load() {
     render();
     loadPtz();
     const want = new URLSearchParams(location.search).get("live");      // deep link: /cameras?live=<serial>
-    if (want && !load.opened) {
+    if (want && !load.opened && can("technician")) {   // QA3: operators got the Live view (and PTZ) over the lock
       const c = camOf(want);
       if (c) { load.opened = true; openLive(c, { bindings: ov.bindings, onChange: load }); }
     }

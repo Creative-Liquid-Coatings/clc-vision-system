@@ -105,6 +105,13 @@ export function devicePicker({ role = "main", mode = "bind", serial = null, onPi
         return b;
       }));
     root.appendChild(menu);
+    // QA3: a column with overflow hidden (Inspect) cut the menu: place it fixed under the chip, inside the window
+    const cr = chip.getBoundingClientRect();
+    Object.assign(menu.style, { position: "fixed", top: Math.round(cr.bottom + 4) + "px", left: "0px" });
+    const mw = menu.offsetWidth, mh = menu.offsetHeight;
+    const left = Math.max(8, Math.min(cr.left, innerWidth - mw - 8));
+    const top = cr.bottom + 4 + mh > innerHeight - 8 && cr.top - 4 - mh > 8 ? cr.top - 4 - mh : cr.bottom + 4;
+    Object.assign(menu.style, { left: Math.round(left) + "px", top: Math.round(top) + "px" });
     document.addEventListener("mousedown", outside, true);
     document.addEventListener("keydown", esc, true);
   }

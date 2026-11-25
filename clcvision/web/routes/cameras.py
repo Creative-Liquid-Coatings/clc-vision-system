@@ -408,6 +408,8 @@ def snapshot(serial: str, request: Request) -> Response:
     frame = get_ctx(request).fleet.snapshot(serial)
     headers = {"Cache-Control": "no-store", "X-Frame-Status": frame.status.name,
                "X-Frame-Id": str(frame.frame_id), "X-Settings-Hash": frame.settings_hash or ""}
+    if getattr(frame.image, "shape", None) is not None and len(frame.image.shape) >= 2:   # QA3: the switch's test picture showed "- -"
+        headers["X-Frame-Size"] = f"{frame.image.shape[1]}x{frame.image.shape[0]}"
     return Response(encode_jpeg(frame.image), media_type="image/jpeg", headers=headers)
 
 

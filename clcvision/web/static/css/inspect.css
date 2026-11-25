@@ -5,6 +5,9 @@
 .ins-col { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); display: flex;
   flex-direction: column; min-height: 0; overflow: hidden; }
 .ins-col > .ins-scroll { overflow: auto; padding: 8px 10px; flex: 1 1 auto; min-height: 0; }
+/* QA3: the camera chip fits the column (it read "Synthetic bracket camer"); its menu is placed fixed by device-picker.js */
+.ins-col .dev-pick, .ins-col .dev-chip { max-width: 100%; min-width: 0; }
+.ins-col .dev-chip .dev-name { min-width: 0; }
 .ins-sec { margin-bottom: 12px; }
 .ins-sec h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0 0 6px; }
 .ins-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }

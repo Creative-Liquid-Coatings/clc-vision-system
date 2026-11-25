@@ -1134,6 +1134,8 @@ class FakePlc:
                 "outputs": {"bits": [{"name": n, "dint": 0, "bit": b, "value": bool(v)} for n, b, v in bits_out],
                             "words": [{"name": n, "dint": d, "value": v, "decoded": x} for n, d, v, x in words_out]},
                 "timeline": list(self.timeline), "now_ms": self._ms(),
+                # QA3: page-plc.js reads virtual_plc.running (the real runtime's key); without it the panel stayed "Stopped"
+                "virtual_plc": {"running": self.running, "heartbeat": self.heartbeat},
                 "fault": fault, "virtual": {"running": self.running, "heartbeat": self.heartbeat, "trigger_enable": self.trigger_enable,
                                             "test_mode": self.test_mode, "result_valid": self.result_valid, "part_seq": self.part_seq,
                                             "program_req": self.program_req}}

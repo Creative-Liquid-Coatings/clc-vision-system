@@ -192,7 +192,7 @@ async function save() {
   S.boot.number = data.program.number;
   S.boot.revision = data.program.revision;
   history.replaceState(null, "", "/programs/" + data.program.number + "/studio?rev=" + data.program.revision + "&step=" + S.step);
-  toast("Saved program " + data.program.number + " revision " + data.program.revision + " (" + data.signature_text + ").", "ok");
+  toast("Saved program No." + String(data.program.number).padStart(3, "0") + " revision " + data.program.revision + " (" + data.signature_text + ").", "ok");
 }
 
 async function lifecycle(action) {
@@ -202,9 +202,9 @@ async function lifecycle(action) {
   const perm = permission(action);
   if (!perm.ok) { toast(perm.why, "warn"); return; }
   const sig = S.meta.signature_text;
-  if (action === "approve" && !(await confirmDialog("Approve revision", "Approve program " + p.number + " revision " + p.revision + " (" + sig +
+  if (action === "approve" && !(await confirmDialog("Approve revision", "Approve program No." + String(p.number).padStart(3, "0") + " revision " + p.revision + " (" + sig +
       ") for production? The approval is recorded under the name " + S.boot.user.name + ".", "Approve", false))) return;
-  if (action === "activate" && !(await confirmDialog("Activate revision", "Make program " + p.number + " revision " + p.revision + " (" + sig +
+  if (action === "activate" && !(await confirmDialog("Activate revision", "Make program No." + String(p.number).padStart(3, "0") + " revision " + p.revision + " (" + sig +
       ") the active revision? The station inspects the next parts with it.", "Activate", false))) return;
   let data;
   try {
@@ -213,8 +213,8 @@ async function lifecycle(action) {
     return;
   }
   markSaved(data.program, metaOf(data));
-  toast("Program " + p.number + " revision " + p.revision + " is now " + data.program.state + ".", "ok");
-  if (action === "verify") reportDialog("Verification - program " + p.number + " revision " + p.revision, data.report);
+  toast("Program No." + String(p.number).padStart(3, "0") + " revision " + p.revision + " is now " + data.program.state + ".", "ok");
+  if (action === "verify") reportDialog("Verification - program No." + String(p.number).padStart(3, "0") + " revision " + p.revision, data.report);
 }
 
 // ------------------------------------------------------------------------------------------ wiring
@@ -286,7 +286,7 @@ function wire() {
 }
 
 function fatal(err) {
-  $("rv-name").textContent = S.boot.number ? "Program " + S.boot.number + " is not available" : "Program Studio";
+  $("rv-name").textContent = S.boot.number ? "Program No." + String(S.boot.number).padStart(3, "0") + " is not available" : "Program Studio";
   $("st-banners").replaceChildren(el("div", { class: "banner ng" }, el("div", {}, el("b", {}, err.message || String(err)), " ",
     err.action || "", " ", el("a", { href: "/programs" }, "Back to the program list"))));
 }

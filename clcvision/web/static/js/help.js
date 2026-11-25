@@ -33,6 +33,9 @@ export function loadHelpIndex() {
 }
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// QA3: replaceChildren() writes a null entry as the text "null" (seen in every help topic without a tour)
+function put(node, ...kids) { node.replaceChildren(...kids.filter((k) => k !== null && k !== undefined && k !== false)); }
+
 function h(tag, attrs = {}, ...kids) {
   const n = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -187,7 +190,7 @@ function renderTopic(t, anchor) {
   panelSearch.value = "";
   if (!t) { panelBody.textContent = "No help for this yet."; return; }
   const tours = (IDX.tours || []).filter((tr) => tr.topic === t.id);
-  panelBody.replaceChildren(
+  put(panelBody,
     h("div", { class: "help-kind" }, kindLabel(t.kind)),
     h("h2", {}, t.title),
     h("p", { class: "help-lead" }, t.tip),
@@ -244,7 +247,7 @@ function renderSearch(q) {
   if (!q.trim()) { if (helpIsOpen()) { renderTopic(IDX.byId.get(panelTopic) || IDX.byId.get("page.help")); setTab("page"); } return; }
   setTab("");
   const hits = searchHelp(IDX, q, 25);
-  panelBody.replaceChildren(
+  put(panelBody,
     h("div", { class: "help-kind" }, hits.length ? hits.length + " results" : "No results"),
     h("ul", { class: "help-results" }, ...hits.map((hit) => h("li", {},
       h("button", { type: "button", onclick: () => renderTopic(hit.topic, hit.entry ? hit.entry.anchor : null) },
@@ -272,10 +275,14 @@ async function resolvePath(path) {
 }
 
 function onTourPage(tour, path) {
-  if (tour.page === PAGE) return true;
+  const want = String(path || "").split("?")[0];
   const t = IDX && IDX.byId.get(tour.topic);
-  if (t && t.match) { try { return new RegExp(t.match).test(location.pathname); } catch { return false; } }
-  return location.pathname === path;
+  if (t && t.match) { try { if (new RegExp(t.match).test(location.pathname)) return true; } catch { /* below */ } }
+  // QA3: two screens can share a nav page ("Build a full program" sits under Programs): a concrete tour path decides,
+  // else the tour started on the Programs list with every step "not on the screen right now".
+  if (want && !String(tour.path || "").includes("{")) return location.pathname === want;
+  if (tour.page === PAGE) return true;
+  return location.pathname === want;
 }
 
 export async function launchTour(tour) {
@@ -432,7 +439,7 @@ async function helpPage() {
     const t = idx.byId.get(id);
     if (!t) { showHome(); return; }
     const tours = idx.tours.filter((tr) => tr.topic === t.id);
-    main.replaceChildren(h("div", { class: "help-kind" }, kindLabel(t.kind)), h("h1", {}, t.title), h("p", { class: "help-lead" }, t.tip),
+    put(main, h("div", { class: "help-kind" }, kindLabel(t.kind)), h("h1", {}, t.title), h("p", { class: "help-lead" }, t.tip),
       tours.length ? h("div", { class: "help-tourline" }, ...tours.map((tr) => h("button", { type: "button", class: "btn sm primary", onclick: () => launchTour(tr) }, "Tour: " + tr.title))) : null,
       t.path && t.kind === "page" ? h("p", {}, h("a", { href: t.path }, "Go to this screen")) : null,
       h("div", { class: "help-md", html: t.html }));

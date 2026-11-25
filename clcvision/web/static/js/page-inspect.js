@@ -88,7 +88,7 @@ function renderLeft() {
     el("span", { class: "ins-cap-t" }, c.title || c.id))) : el("div", { class: "ins-note" }, "No pictures yet."));
   const hist = S.history.slice(0, 8).map((r) => {
     const id = r.inspection_id || r.id;
-    return button((r.program_number || r.program ? progNo(r.program_number || r.program) : "No.?") + " - " + short(r.total || r.total_status || "", 10) + " #" + id, (e) => act(e.currentTarget, async () => {
+    return button((r.program_number || r.program ? progNo(r.program_number || r.program) : "No.?") + " - " + short(r.total_name || r.total_status || (typeof r.total === "string" ? r.total : ""), 10) + " #" + id, (e) => act(e.currentTarget, async () => {
       const m = await api("POST", "/api/inspect/captures/from-result", { inspection_id: id });
       await openCapture(m.id); loadSources();
     }), { kind: "sm", disabled: !can("technician") });
@@ -260,6 +260,7 @@ function watchJob(id, label, onDone, onPartial) {
     if (["done", "error", "cancelled", "failed"].includes(j.state)) {
       S.job = null; renderTools(); cancel.remove();
       if (j.state === "done") { box.className = "ins-job done"; bar.style.width = "100%"; txt.textContent = label + " finished"; await onDone(j.result); setTimeout(() => { if (!S.job) box.hidden = true; }, 2500); }
+      else if (j.state === "cancelled") { box.className = "ins-job"; txt.textContent = label + " cancelled."; setTimeout(() => { if (!S.job) box.hidden = true; }, 4000); }
       else { box.className = "ins-job err"; const er = j.error || {}; txt.textContent = (er.message || j.state) + (er.action ? " - " + er.action : ""); }
       return;
     }
@@ -271,6 +272,7 @@ function watchJob(id, label, onDone, onPartial) {
 async function analyse(btn) {
   if (!S.cap) return;
   if (S.mode === "draw" && !S.closed && S.poly.length) { toast("Close the area first: double-click the last corner.", "error"); return; }
+  if (!S.kinds.size) { toast("Tick at least one thing to look for.", "error"); return; }   // QA3: it analysed everything without a word
   const body = { capture_id: S.cap.id, polygon: S.closed && S.poly.length >= 3 ? S.poly : null,
     options: { kinds: [...S.kinds], sensitivity: S.sens, read_text: S.readText } };
   await act(btn, async () => {
@@ -584,7 +586,7 @@ function programTab() {
     el("div", { class: "ins-row" }, name), el("div", { class: "ins-row" }, el("span", { class: "small" }, "Number"), num),
     el("div", { class: "ins-plan" }, rows),
     el("div", { class: "ins-row", style: { marginTop: "8px" } }, button("Make draft program", (e) => act(e.currentTarget, async () => {
-      const n = $("pname").value.trim(); if (!n) { toast("Type a program name first.", "error"); $("pname").focus(); return; }
+      const n = $("pname").value.trim(); if (!n) { $("pname").focus(); throw new Error("Type a program name first."); }   // QA3: no false "saved"
       const body = { capture_id: S.cap.id, name: n, feature_ids: [...S.planSel] };
       if (S.plan.some((r) => r.feature_id === "outline")) { /* outline / surface ids travel with the features */ }
       const v = parseInt($("pnum").value, 10); if (v > 0) body.number = v;
