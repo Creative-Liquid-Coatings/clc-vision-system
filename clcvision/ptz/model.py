@@ -44,7 +44,7 @@ from .control import (
     change,
     thumbnail,
 )
-from .geometry import RAD, View, focal_from_hfov, hfov_from_focal
+from .geometry import RAD, View, focal_from_hfov, hfov_from_focal, smooth_maps
 from .stitch import phase_shift
 
 MODEL_VERSION = 1
@@ -401,6 +401,78 @@ def _predicted_shift(va: View, vb: View, crop: float = CROP) -> tuple[float, flo
     return float(np.sum((bx - gx) * wt) / np.sum(wt)), float(np.sum((by - gy) * wt) / np.sum(wt))
 
 
+REFINE_DONE_PX = 0.01       # warp-refined focal fit: residual shift that counts as aligned ...
+REFINE_ACCEPT_PX = 0.05     # ... and the most a refined fit may leave (else the mean-shift fit stays)
+
+
+def _warp_residual(a: np.ndarray, b: np.ndarray, f: float, axis: str, pose: tuple[float, float], step: float,
+                   model: PtzModel, crop: float) -> float | None:
+    """Shift (px, along the step axis) that is left between the central part of a and picture b warped into a's view
+    through the exact pinhole rotation of the step with focal length f; 0 when f is right. None: no usable match."""
+    h, w = a.shape[:2]
+    p0, t0 = pose
+    pdu, tdu = model.pan_deg_per_unit, model.tilt_deg_per_unit
+    va = View(w, h, f, p0 * pdu, t0 * tdu)
+    if axis == "pan":
+        vb = View(w, h, f, (p0 + step) * pdu, t0 * tdu)
+    else:
+        vb = View(w, h, f, p0 * pdu, (t0 + step) * tdu)
+    cw, ch = int(w * crop), int(h * crop)
+    x0, y0 = (w - cw) // 2, (h - ch) // 2
+
+    def fn(xs: np.ndarray, ys: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        bx, by, front = vb.to_pixels(*va.to_angles(xs, ys))
+        return np.where(front, bx, -1e6), np.where(front, by, -1e6)
+
+    mx, my = smooth_maps(fn, x0, y0, cw, ch, 8)
+    inside = (mx >= 0) & (mx <= w - 1) & (my >= 0) & (my <= h - 1)
+    ys, xs = np.nonzero(inside)
+    if len(xs) < 32 * 32:
+        return None
+    sx0, sx1, sy0, sy1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+    if sx1 - sx0 < 32 or sy1 - sy0 < 32 or inside[sy0:sy1, sx0:sx1].mean() < 0.9:
+        return None
+    wb = cv2.remap(b, mx[sy0:sy1, sx0:sx1], my[sy0:sy1, sx0:sx1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    pa = a[y0 + sy0:y0 + sy1, x0 + sx0:x0 + sx1]
+    dx, dy, resp = phase_shift(pa, wb)
+    if resp < MIN_RESPONSE:
+        return None
+    return dx if axis == "pan" else dy
+
+
+def _refine_f(a: np.ndarray, b: np.ndarray, f0: float, axis: str, pose: tuple[float, float], step: float,
+              model: PtzModel, crop: float = CROP) -> float:
+    """Focal length that makes picture b, warped into a's view through the exact pinhole rotation of the step, land
+    on a (lane FLAKY, 2026-11-25).
+
+    _fit_f matches the window-weighted MEAN displacement of the central part, but phase correlation follows where the
+    picture's detail is, and across a wide-angle patch the displacement of a step varies by several per cent: on the
+    simulator the fit was off by -1.4 % .. +3.3 % depending on the pose (+0.4 % at its home pose; truth known). A
+    panorama only corrects tile positions, not scale, so 0.4 % put tiles 2-3.6 px off. After warping, the remaining
+    displacement is the same everywhere, so where the detail is no longer matters (RMS error 0.04 % on the same
+    poses). Secant iteration from f0 until the residual is below REFINE_DONE_PX (the match's own noise is ~0.005 px);
+    f0 is kept when the pictures do not match or no step got the residual below REFINE_ACCEPT_PX."""
+    if not (f0 > 0 and math.isfinite(f0)):
+        return f0
+    f_prev, r_prev = f0, _warp_residual(a, b, f0, axis, pose, step, model, crop)
+    if r_prev is None:
+        return f0
+    best = (abs(r_prev), f0)
+    f_cur = f0 * 1.005
+    for _ in range(8):
+        r_cur = _warp_residual(a, b, f_cur, axis, pose, step, model, crop)
+        if r_cur is None:
+            break
+        best = min(best, (abs(r_cur), f_cur))
+        if abs(r_cur) < REFINE_DONE_PX or abs(r_cur - r_prev) < 1e-9:
+            break
+        f_next = f_cur - r_cur * (f_cur - f_prev) / (r_cur - r_prev)
+        if not (0.9 * f0 <= f_next <= 1.1 * f0):
+            return f0                       # far from the mean-shift fit: not a fit of this match
+        f_prev, r_prev, f_cur = f_cur, r_cur, f_next
+    return best[1] if best[0] < REFINE_ACCEPT_PX else f0
+
+
 def _fit_f(meas: float, f0: float, axis: str, pose: tuple[float, float], step: float, model: PtzModel,
            w: int, h: int, crop: float = CROP) -> float:
     """Focal length that makes the exact pinhole prediction of a step match the measured picture shift (px)."""
@@ -426,13 +498,14 @@ MOVE_PROBE_S = 8.0
 
 def _quiet(ptz: FeaturePtz, max_s: float = 6.0) -> tuple[np.ndarray, float]:
     """Wait (bounded) until two consecutive frames agree; returns the last thumbnail and the frame-to-frame change."""
-    t_end = time.time() + max_s
+    wall = getattr(ptz, "wall_time", time.time)       # the clock the frame timestamps use (a test may inject one)
+    t_end = wall() + max_s
     prev = thumbnail(ptz.grab().image)
     while True:
         th = thumbnail(ptz.grab().image)
         c = change(th, prev)
         prev = th
-        if c < STILL_LEVEL or time.time() > t_end:
+        if c < STILL_LEVEL or wall() > t_end:
             return th, c
 
 
@@ -443,18 +516,19 @@ def time_move(ptz: FeaturePtz, *, timeout_s: float = MOVE_PROBE_S, **target_kw: 
     ref, noise = _quiet(ptz)
     thr = max(2.5, 4.0 * noise + 0.5)                 # change against the reference that means "the picture moved"
     still_level = max(STILL_LEVEL, 2.0 * noise + 0.3)
-    t_cmd = time.time()
+    wall = getattr(ptz, "wall_time", time.time)       # frame_taken() is on this clock too
+    t_cmd = wall()
     target = ptz.command(**target_kw)
     pose_at = start_at = still_at = None
     prev: np.ndarray | None = None
     still = reads = frames = 0
-    while time.time() - t_cmd < timeout_s:
+    while wall() - t_cmd < timeout_s:
         if pose_at is None and reads < 30:          # the read-back first: it must not wait behind a frame
             reads += 1
             p = ptz.pose()
             axes = [a for a in ("pan", "tilt") if a in target]
             if axes and all(p.get(a) is not None and abs(float(p[a]) - float(target[a])) <= ECHO_TOL for a in axes):
-                pose_at = time.time() - t_cmd
+                pose_at = wall() - t_cmd
         fr = ptz.grab()
         frames += 1
         taken = ptz.frame_taken(fr) - t_cmd
@@ -651,6 +725,10 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
             model.tilt_deg_per_unit = abs(model.tilt_deg_per_unit) * signs["tilt"]
         f_pan = _fit_f(bx, f_est, "pan", (p0, t0), s, model, w, h, cr)
         f_tilt = _fit_f(dy, f_est, "tilt", (p0, t0), st, model, w, h, cr)
+        if pan_ok:
+            f_pan = _refine_f(a, b, f_pan, "pan", (p0, t0), s, model, cr)
+        if tilt_ok:
+            f_tilt = _refine_f(a, d, f_tilt, "tilt", (p0, t0), st, model, cr)
         if pan_ok and tilt_ok and min(rb, rd) >= STRONG_RESPONSE:
             aspects.append(f_tilt / max(f_pan, 1e-9))
         k_now = float(np.median(aspects)) if aspects else 1.0
@@ -755,6 +833,10 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
         _, dy, rd = measure(a, d, cr)
         f_meas = _fit_f(bx, model.f(zv), "pan", (p0, t0), sv, model, w, h, cr)
         f_meas_t = _fit_f(dy, model.f(zv), "tilt", (p0, t0), svt, model, w, h, cr)
+        if rb >= MIN_RESPONSE:
+            f_meas = _refine_f(a, b, f_meas, "pan", (p0, t0), sv, model, cr)
+        if rd >= MIN_RESPONSE:
+            f_meas_t = _refine_f(a, d, f_meas_t, "tilt", (p0, t0), svt, model, cr)
         err = (model.f(zv) - f_meas) / f_meas * 100.0
         err_t = (model.f(zv) - f_meas_t) / f_meas_t * 100.0
         validation = {"zoom": zv, "predicted_px_per_deg": round(model.ppd(zv), 3),
