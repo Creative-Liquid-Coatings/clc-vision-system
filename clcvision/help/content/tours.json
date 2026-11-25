@@ -300,7 +300,6 @@
    "requires": {
     "route": "/reports"
    },
-   "pending": "lane REPORTS: selectors written from the task text; adjust after the merge",
    "summary": "Period, KPIs, NG Pareto, Cp / Cpk, trends and export.",
    "steps": [
     {
@@ -319,7 +318,7 @@
      "selector": "#root",
      "title": "NG Pareto",
      "text": "NG causes ranked: start with the biggest bar.",
-     "text_match": "Pareto"
+     "text_match": "NG causes"
     },
     {
      "selector": "#root",
@@ -341,48 +340,32 @@
    "role": "engineer",
    "offer_for": [],
    "page": "programs",
-   "path": "/programs",
+   "path": "/auto-program",
    "topic": "feature.auto-program",
    "requires": {
     "static": "js/auto-program.js"
    },
-   "pending": "lane AUTO: selectors written from the task text; adjust after the merge",
    "summary": "One click from a good part to a draft program: identify, plan the sites, PTZ close-ups, teach, review, save.",
    "steps": [
     {
-     "selector": "button",
-     "title": "New program from a part",
-     "text": "Starts the wizard. Put a known good part in view of the camera first.",
-     "text_match": "New program from a part"
+     "selector": "#steps",
+     "title": "Six steps",
+     "text": "Camera, Identify, Sites, Capture and teach, Review, Save draft. You can go back to any finished step; Cancel puts the camera back where it was."
     },
     {
-     "selector": "[role=dialog], dialog",
-     "title": "The wizard",
-     "text": "Camera, identify, sites, capture and teach, review, save draft. Cancel at any time.",
-     "before": [
-      {
-       "click": "button",
-       "text_match": "New program from a part"
-      }
-     ]
+     "selector": "#view",
+     "title": "The overview",
+     "text": "The camera's overview picture. After Identify it shows the part's drawing on top, then every planned site (clips, holes, label) with its number."
     },
     {
-     "selector": "[role=dialog], dialog",
-     "title": "Identify",
-     "text": "The CAD outline is drawn on the overview with the part number, hand and confidence. Not this part lets you choose.",
-     "text_match": "Identify"
+     "selector": "#panel",
+     "title": "This step's choices",
+     "text": "Pick the camera, confirm the part (or choose 'Not this part'), switch sites off, set the detail level and see the time estimate before the camera moves."
     },
     {
-     "selector": "[role=dialog], dialog",
-     "title": "Sites",
-     "text": "Each planned check: clips, holes, label, outline. Switch off what you do not need.",
-     "text_match": "Sites"
-    },
-    {
-     "selector": "[role=dialog], dialog",
-     "title": "Save draft",
-     "text": "The program is saved as a draft: open it in Studio or try it on the station.",
-     "text_match": "draft"
+     "selector": "#steps",
+     "title": "Save the draft",
+     "text": "The result is a draft program: it is never approved or activated by itself. Open it in Studio, or 'Try it now' runs it once in Test mode."
     }
    ]
   }
