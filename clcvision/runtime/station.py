@@ -1005,7 +1005,7 @@ class StationServiceImpl:
                                        f"written: {exc}", "Check the camera on the Cameras page, then retry.",
                                        cam.role))
                 continue
-            motion = _motion_keys(cam.features, applied.read_back)
+            motion = _motion_keys(cam.features, getattr(applied, "read_back", None))
             if motion and not self._aim.settle(cam.role):
                 problems.append(reason(2004, NR_CAMERA, f"The camera of role '{cam.role}' was still moving after "
                                        "turning to the program's view", "Check that nothing blocks the camera, then "
