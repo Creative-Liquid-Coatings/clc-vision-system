@@ -135,7 +135,13 @@ async def upload_drawing(request: Request, file: list[UploadFile] = File(...), t
 def cad_library(request: Request) -> dict[str, Any]:
     folder = _cad_library_dir(request)
     from ...cad.model import CadLibrary
-    return {"folder": str(folder), "part_numbers": CadLibrary(folder).part_numbers()}
+    # QA2 #27: no server path in the answer (the dialog showed C:\Users\...); "folder" is a plain name now
+    pns = CadLibrary(folder).part_numbers()
+    store = get_drawings(get_ctx(request))
+    have = {str(m.get("part_number") or ""): m.get("title") or m["id"] for m in store.list(limit=1000)
+            if m.get("format") == "cad3d"}
+    return {"folder": "CAD library", "part_numbers": pns,
+            "items": [{"part_number": pn, "in_drawings": have.get(pn)} for pn in pns]}
 
 
 class ImportCadBody(BaseModel):
@@ -147,8 +153,9 @@ def import_cad(body: ImportCadBody, request: Request) -> dict[str, Any]:
     user = require_at_least(request, "engineer")
     meta = _guard(get_drawings(get_ctx(request)).import_cad_library, _cad_library_dir(request),
                   body.part_number.strip(), user=user["name"])
-    _audit(request, "drawing.upload", user["name"], {"drawing": meta["id"], "file": meta["filename"],
-                                                      "format": meta["format"], "from": "cad library"})
+    if not meta.get("already"):                     # an identical model already stored is not imported again
+        _audit(request, "drawing.upload", user["name"], {"drawing": meta["id"], "file": meta["filename"],
+                                                          "format": meta["format"], "from": "cad library"})
     return meta
 
 
@@ -192,6 +199,7 @@ class CompareBody(BaseModel):
     mirror: str = "auto"
     px_per_mm: float | None = None
     check_hand: bool = True
+    use_partmap: str = "auto"          # 3D: "auto" (part map outline when it is confident), "yes", "no"
 
 
 def _partmap(captures: Any, cid: str) -> dict[str, Any] | None:
@@ -241,8 +249,11 @@ def start_compare(body: CompareBody, request: Request) -> dict[str, Any]:
                 model = drawings.cad_model(did)
                 twin_id = drawings.twin(did) if body.check_hand else None
                 twin = drawings.cad_model(twin_id) if twin_id else None
+                upm = (body.use_partmap or "auto").strip().lower()
                 rep = compare_cad(img, model, region=body.polygon, partmap=pm, tolerance_mm=tol, twin=twin,
-                                  progress=prog)
+                                  progress=prog, capture_kind=cmeta.get("kind"),
+                                  use_partmap=True if upm in ("yes", "true", "on") else
+                                  False if upm in ("no", "false", "off") else "auto")
                 rep["hand"]["twin_drawing"] = twin_id
             else:
                 rep = compare(img, drawings.model(did), region=body.polygon, px_per_mm=ppm, partmap=pm,
@@ -258,7 +269,8 @@ def start_compare(body: CompareBody, request: Request) -> dict[str, Any]:
         jc.progress(0.92, "Saving the result")
         rep.update({"capture": cid, "drawing": did, "drawing_title": dmeta.get("title"),
                     "drawing_format": dmeta.get("format"), "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "user": user["name"], "region": body.polygon, "used_partmap": pm is not None})
+                    "user": user["name"], "region": body.polygon,
+                    "used_partmap": pm is not None and (rep.get("part") or {}).get("source", "part map") == "part map"})
         captures.save_json(cid, "drawing-compare", rep)
         captures.save_image(cid, "drawing-overlay", render_overlay(img, rep))
         ms = round((time.perf_counter() - t0) * 1000.0, 1)

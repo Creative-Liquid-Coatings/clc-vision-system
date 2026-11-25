@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -32,6 +33,156 @@ from .segment import PartShape, SegmentError, from_partmap, segment_part, to_bgr
 
 SIL_PARAMS = {"band_mm": 25.0, "work_px": 240, "tolerance_mm": 2.0, "min_tolerance_px": 4.0, "iterations": 1,
               "min_region_px": 30.0}
+AREA_MARGIN = 0.10          # the drawn area is grown by this share of its size before the part is segmented (QA2 #6)
+CUT_SHARE = 0.01            # share of the fitted drawing outside the drawn area that counts as "the area cuts the part"
+FEATURE_WORDS = {"mount_hole": "Mounting hole", "mounting_hole": "Mounting hole", "hole": "Hole", "clip": "Clip",
+                 "clip_site": "Clip", "slot": "Slot", "tab": "Tab", "rib": "Rib", "boss": "Boss", "pin": "Pin",
+                 "stud": "Stud", "tower": "Clip tower"}
+NO_HAND = "RH or LH cannot be told from this view"
+
+
+def plain_name(fid: Any) -> str:
+    """'mount_hole_5' -> 'Mounting hole 5', 'clip_1' -> 'Clip 1' (QA2 #24: no raw ids on the picture or in tables)."""
+    s = str(fid or "").strip()
+    m = re.match(r"^(.*?)[\s_\-]*(\d+)$", s)
+    base, n = (m.group(1), m.group(2)) if m and m.group(1) else (s, "")
+    key = re.sub(r"[\s\-]+", "_", base.strip("_- ").lower())
+    word = FEATURE_WORDS.get(key) or (base.replace("_", " ").replace("-", " ").strip().capitalize() or "Feature")
+    return f"{word} {int(n)}" if n else word
+
+
+def grow_area(region: Any, size: tuple[int, int], margin: float) -> np.ndarray | None:
+    """The drawn area grown by 'margin' x its larger side (a dilation, so a tight outline drawn ON the part edge gets
+    background all round), clipped to the picture. None when there is no area."""
+    if region is None or len(region) < 3:
+        return None
+    reg = np.asarray(region, np.float64).reshape(-1, 2)
+    w, h = size
+    lo, hi = reg.min(axis=0), reg.max(axis=0)
+    r = max(0.0, float(margin)) * float(max(hi - lo))
+    if r < 1.0:
+        return np.column_stack([np.clip(reg[:, 0], 0, w - 1), np.clip(reg[:, 1], 0, h - 1)])
+    q = min(1.0, 900.0 / float(max(hi - lo) + 2 * r + 4))
+    off = lo - r - 2
+    cw, ch = math.ceil((hi[0] - lo[0] + 2 * r + 4) * q) + 1, math.ceil((hi[1] - lo[1] + 2 * r + 4) * q) + 1
+    m = np.zeros((ch, cw), np.uint8)
+    cv2.fillPoly(m, [np.round((reg - off) * q * 16).astype(np.int32).reshape(-1, 1, 2)], 255, cv2.LINE_8, 4)
+    k = max(1, round(r * q))
+    m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1)))
+    cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cs:
+        return None
+    c = max(cs, key=cv2.contourArea).reshape(-1, 2).astype(np.float64) / q + off
+    return np.column_stack([np.clip(c[:, 0], 0, w - 1), np.clip(c[:, 1], 0, h - 1)])
+
+
+def _area_mask(poly: np.ndarray, size: tuple[int, int]) -> np.ndarray:
+    m = np.zeros((size[1], size[0]), np.uint8)
+    cv2.fillPoly(m, [np.round(np.asarray(poly, np.float64) * 16).astype(np.int32).reshape(-1, 1, 2)], 255,
+                 cv2.LINE_8, 4)
+    return m
+
+
+def _outside_polygon(poly: np.ndarray, size: tuple[int, int], pad: float = 4.0) -> np.ndarray:
+    """One polygon covering the picture OUTSIDE 'poly' (a keyhole: frame, bridge, poly backwards) - the form the
+    silhouette check's ignore list takes (one fillPoly per polygon)."""
+    p = np.asarray(poly, np.float64).reshape(-1, 2)
+    w, h = size
+    i0 = int(np.argmin(p[:, 0] + p[:, 1]))
+    inner = np.vstack([np.roll(p, -i0, axis=0), p[i0:i0 + 1]])
+    outer = np.array([[-pad, -pad], [w + pad, -pad], [w + pad, h + pad], [-pad, h + pad], [-pad, -pad]])
+    return np.vstack([outer, inner, outer[:1]])
+
+
+def partmap_outline_confident(pm: dict[str, Any] | None, size: tuple[int, int]) -> tuple[bool, str]:
+    """Is the part map's outline good enough to stand for the part (PTZREAL: on mosaics it beats a fresh
+    segmentation: overlap 0.78 -> 0.93, 21 s -> 6 s)? Not when it is tiny, fills the whole picture / its region,
+    or runs along the region border (the segmentation then took the whole area)."""
+    if not isinstance(pm, dict) or not pm.get("outline") or len(pm["outline"]) < 8:
+        return False, "the part map has no outline"
+    try:
+        out = np.asarray(pm["outline"], np.float64).reshape(-1, 2)
+    except (TypeError, ValueError):
+        return False, "the part map outline is not readable"
+    if not np.isfinite(out).all():
+        return False, "the part map outline is not readable"
+    w, h = size
+    a = abs(float(cv2.contourArea(out.astype(np.float32))))
+    if a < 0.002 * w * h:
+        return False, "the part map outline is very small"
+    if a > 0.92 * w * h:
+        return False, "the part map outline fills the whole picture"
+    reg = pm.get("region")
+    if reg and len(reg) >= 3:
+        try:
+            rp = np.asarray(reg, np.float64).reshape(-1, 2).astype(np.float32)
+        except (TypeError, ValueError):
+            rp = None
+        if rp is not None:
+            ra = abs(float(cv2.contourArea(rp)))
+            if ra > 0 and a > 0.97 * ra:
+                return False, "the part map outline fills its whole area"
+            side = float(max(np.ptp(rp, axis=0)))
+            d = np.array([abs(cv2.pointPolygonTest(rp, (float(x), float(y)), True)) for x, y in
+                          out[:: max(1, len(out) // 300)]])
+            if len(d) and float((d < 0.01 * side + 1.0).mean()) > 0.4:
+                return False, "the part map outline runs along its area border"
+    return True, "part map outline"
+
+
+def hand_hint(texts: list[str], model: CadModel, twin: CadModel | None) -> dict[str, Any] | None:
+    """The hand named by text read on the part (label / OCR / code content): a part number of one twin, or the word
+    RH / LH. None when nothing (or both hands) is named."""
+    up = " ".join(t for t in texts if isinstance(t, str)).upper()
+    if not up.strip():
+        return None
+    found: dict[str, str] = {}
+    for m in [model] + ([twin] if twin is not None else []):
+        pn = str(m.part_number or "").upper()
+        if pn and m.hand in ("RH", "LH") and re.search(r"(?<![A-Z0-9])" + re.escape(pn) + r"(?![0-9])", up):
+            found.setdefault(m.hand, f"the part number {m.part_number} ({m.hand}) is printed on the part")
+    words = set(re.findall(r"(?<![A-Z0-9])(RH|LH)(?![A-Z0-9])", up))
+    for wd in words:
+        found.setdefault(wd, f"the text on the part reads '{wd}'")
+    if len(found) != 1:
+        return None
+    hand, why = next(iter(found.items()))
+    return {"hand": hand, "evidence": why}
+
+
+def _border_share(outer: np.ndarray, area: np.ndarray | None) -> float:
+    """Share of a part outline that runs along the border of 'area' (within 1.2 % of its size + 2 px)."""
+    if area is None or len(area) < 3 or len(outer) < 3:
+        return 0.0
+    ap = np.asarray(area, np.float64).reshape(-1, 2).astype(np.float32)
+    side = float(max(np.ptp(ap, axis=0)))
+    pts = np.asarray(outer, np.float64)[:: max(1, len(outer) // 400)]
+    d = np.array([abs(cv2.pointPolygonTest(ap, (float(x), float(y)), True)) for x, y in pts])
+    return float((d < 0.012 * side + 2.0).mean()) if len(d) else 0.0
+
+
+def _side_and_hand_fn() -> Callable[..., dict[str, Any]] | None:
+    """The lead's A/B-side + hand decision (clcvision.inspect.auto_cad.side_and_hand), when that module exists."""
+    try:
+        from ..auto_cad import side_and_hand
+    except ImportError:
+        return None
+    return side_and_hand
+
+
+def _partmap_texts(pm: dict[str, Any] | None) -> list[str]:
+    if not isinstance(pm, dict):
+        return []
+    out = [str(f.get("content")) for f in pm.get("features") or [] if isinstance(f, dict) and f.get("content")]
+    ident = pm.get("identify")
+    if isinstance(ident, dict):
+        for key in ("text", "texts", "words"):
+            v = ident.get(key)
+            if isinstance(v, str):
+                out.append(v)
+            elif isinstance(v, list):
+                out += [str(x) for x in v if isinstance(x, str)]
+    return out
 
 
 def _jsonable_sites(raw: Any, part: str) -> dict[str, Any]:
@@ -159,19 +310,74 @@ def _filled(part: PartShape, shape: tuple[int, int]) -> np.ndarray:
 
 def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partmap: dict[str, Any] | None = None,
                 tolerance_mm: float = 2.0, twin: CadModel | None = None, focal: float | None = None,
-                progress: Callable[[float, str], None] | None = None) -> dict[str, Any]:
+                progress: Callable[[float, str], None] | None = None, capture_kind: str | None = None,
+                use_partmap: Any = "auto", area_margin: float = AREA_MARGIN,
+                hint_text: str | list[str] | None = None) -> dict[str, Any]:
+    """Compare the part in 'image' with a 3D drawing (see the module doc).
+
+    region: the area drawn round the part (picture px) - grown by 'area_margin' x its size before the part is
+    segmented, so the verdict does not depend on how tightly it was drawn; where the fitted drawing still leaves the
+    grown area, that part is not judged and the report says "The area cuts the part".
+    partmap / use_partmap: the part map's outline stands for the part when use_partmap is True, or "auto" (default)
+    and the outline is confident (partmap_outline_confident); False = always segment.
+    twin: the other hand's model. The hand is decided by clcvision.inspect.auto_cad.side_and_hand (A side / B side
+    first) when that module is installed, helped by text on the part (hint_text, part map text: "RH" / "LH" or a twin's
+    part number); without it the better silhouette fit names the hand (the behaviour before).
+    """
     prog = progress or (lambda f, t: None)
     t0 = time.perf_counter()
     img = to_bgr(image)
     h, w = img.shape[:2]
     tol = float(tolerance_mm)
+    warnings: list[str] = []
     prog(0.05, "Finding the part")
-    part = from_partmap(partmap) if partmap else None
+    part = None
+    pm_ok, pm_why = partmap_outline_confident(partmap, (w, h)) if partmap else (False, "no part map")
+    want_pm = use_partmap is True or (isinstance(use_partmap, str) and use_partmap.lower() in ("yes", "true", "on")) \
+        or (use_partmap == "auto" and pm_ok)
+    if partmap and want_pm:
+        part = from_partmap(partmap)
+    elif partmap and use_partmap == "auto":
+        warnings.append(f"The part map outline was not used ({pm_why}): the part was found in the picture again.")
+    user_area = None
+    if region is not None and len(region) >= 3:
+        user_area = np.asarray(region, np.float64).reshape(-1, 2)
+    elif part is not None and isinstance(partmap, dict) and partmap.get("region") and len(partmap["region"]) >= 3:
+        try:
+            user_area = np.asarray(partmap["region"], np.float64).reshape(-1, 2)
+        except (TypeError, ValueError):
+            user_area = None
+    grown = grow_area(user_area, (w, h), area_margin) if user_area is not None else None
+    reseg: dict[str, Any] = {}
     if part is None:
         try:
             part = segment_part(img, region)
         except SegmentError as exc:
-            raise DrawingError(str(exc), exc.action) from exc
+            if grown is None:
+                raise DrawingError(str(exc), exc.action) from exc
+            part, reseg["first"] = None, str(exc)
+        # QA2 #6: an area drawn ON the part edge puts the background sample (a ring just inside the area) on the
+        # part: the colour split then fails (GrabCut fallback), the part fills most of the area or runs along its
+        # border. Find the part again in the area grown by the margin and keep the cleaner of the two.
+        touch = _border_share(part.outer, user_area) if part is not None and user_area is not None else 0.0
+        info1 = part.info if part is not None else {}
+        tight = part is None or touch > 0.05 or info1.get("method") == "grabcut" or             float(info1.get("part_share") or 0.0) > 0.6
+        if grown is not None and tight:
+            reseg.update(touch_drawn=round(touch, 3), first_method=info1.get("method"),
+                         first_share=info1.get("part_share"))
+            try:
+                p2 = segment_part(img, grown)
+                touch2 = _border_share(p2.outer, grown)
+                reseg.update(touch_grown=round(touch2, 3), grown_method=p2.info.get("method"))
+                worse = touch2 > touch + 0.05 or (p2.info.get("method") == "grabcut" and
+                                                  info1.get("method") == "colour distance")
+                if part is None or not worse:
+                    part = p2
+                    reseg["used"] = "grown area"
+            except SegmentError as exc:
+                if part is None:
+                    raise DrawingError(str(exc), exc.action) from exc
+                reseg["grown_error"] = str(exc)
     lo = np.floor(part.outer.min(axis=0)).astype(int)
     hi = np.ceil(part.outer.max(axis=0)).astype(int)
     pad = 10
@@ -181,7 +387,9 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     prog(0.2, f"Registering {model.part_number} {model.hand}".strip())
     t1 = time.perf_counter()
     tried = []
-    for cand in [model] + ([twin] if twin is not None else []):
+    for n_c, cand in enumerate([model] + ([twin] if twin is not None else [])):
+        if n_c:
+            prog(0.4, f"Registering {cand.part_number} {cand.hand} (the other hand)".strip())
         try:
             reg = register(img, cand, box, focal=focal, mask=mask)
             tried.append((reg.iou, cand, reg))
@@ -195,11 +403,77 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                            "Check that this is the right part number, that the whole part is in the picture and in the "
                            "drawn area, and try again.")
     own = next(x for x in tried if x[1] is model)
-    hand_found = best_model.hand
-    wrong_hand = best_model is not model and best_iou > own[0] + 0.02
-    if not wrong_hand:
+    # geometry (pose, silhouette, holes) from the better fit: a mirror twin at the mirrored pose has the same
+    # silhouette, so short shot / flash are the same whichever hand the part is
+    sil_twin = best_model is not model and best_iou > own[0] + 0.02
+    if not sil_twin:
         best_model, reg = model, own[2] if not isinstance(own[2], Exception) else reg
     pose = reg.pose
+    # ------------------------------------------------------------------ side, then hand
+    t_h = time.perf_counter()
+    texts = _partmap_texts(partmap)
+    if isinstance(hint_text, str):
+        texts.append(hint_text)
+    elif isinstance(hint_text, list):
+        texts += [str(x) for x in hint_text if isinstance(x, str)]
+    hint = hand_hint(texts, model, twin)
+    decision: dict[str, Any] = {"method": "silhouette", "side": None, "confident": True, "evidence": [],
+                                "scores": []}
+    sh_fn = _side_and_hand_fn() if twin is not None else None
+    if sh_fn is not None:
+        cands = [{"part_number": c.part_number, "hand": c.hand, "model": c, "pose": r.pose, "iou": float(i)}
+                 for i, c, r in tried if not isinstance(r, Exception)]
+        try:
+            try:
+                sh = sh_fn(img, cands, mask=mask, texts=texts)
+            except TypeError:
+                sh = sh_fn(img, cands, mask=mask)
+        except Exception as exc:  # noqa: BLE001 - a failing helper must not fail the comparison
+            sh = None
+            decision["evidence"].append(f"The side check failed ({type(exc).__name__}); the silhouette decides.")
+        if isinstance(sh, dict):
+            by = str(sh.get("decided_by") or "")
+            decision = {"method": "side and hand", "side": sh.get("side"), "decided_by": by or None,
+                        "hand": sh.get("hand") if sh.get("hand") in ("RH", "LH") else None,
+                        "confident": bool(sh.get("confident")) and sh.get("hand") in ("RH", "LH"),
+                        "evidence": [str(e) for e in (sh.get("evidence") or [])][:12],
+                        "scores": sh.get("scores") if isinstance(sh.get("scores"), list) else [],
+                        "part_number": sh.get("part_number")}
+            if decision["confident"] and by == "outline":
+                # the side module's own rule (outline overlap gap >= 0.03) is trusted; PTZREAL's B-side views had
+                # gaps of 0.01-0.03, which it reports as unsure
+                decision["evidence"].append("Decided by the outline (the inside structure did not separate the hands).")
+    if decision["method"] == "silhouette":
+        decision["hand"] = best_model.hand if twin is not None else None
+        if twin is not None:
+            decision["evidence"].append(f"silhouette overlap {model.hand} {own[0]:.3f}, " + ", ".join(
+                f"{c.hand} {float(i):.3f}" for i, c, _r in tried if c is not model))
+    if hint is not None:
+        decision["evidence"].append(hint["evidence"])
+        if twin is not None and decision["method"] == "silhouette" and hint["hand"] != decision["hand"] and \
+                _side_and_hand_fn() is None:
+            # text on the part against a bare silhouette: a mirror twin seen from the back has the other hand's
+            # silhouette, so the text wins
+            decision.update(hand=hint["hand"], confident=True, method="text on the part")
+        elif not decision["confident"]:
+            decision.update(hand=hint["hand"], confident=True, method="text on the part")
+        elif decision["hand"] and decision["hand"] != hint["hand"]:
+            warnings.append(f"The text on the part says {hint['hand']} but the shape says {decision['hand']}: "
+                            "check the part.")
+            decision["confident"] = False
+    timings["hand_ms"] = round((time.perf_counter() - t_h) * 1000.0, 1)
+    hand_found = decision.get("hand") if decision["confident"] else None
+    wrong_hand = twin is not None and hand_found is not None and hand_found != model.hand
+    if twin is not None and not decision["confident"]:
+        side = decision.get("side")
+        where = " (seen from the B side)" if side == "B" else (" (the visible side could not be told)" if side == "?"
+                                                                else "")
+        warnings.insert(0, f"{NO_HAND}{where}: short shot and flash are judged against the better-fitting "
+                           f"{best_model.part_number} {best_model.hand}.")
+    if twin is None and hint is not None and hint["hand"] != model.hand and model.hand in ("RH", "LH"):
+        warnings.append(f"The text on the part says {hint['hand']}, the drawing is {model.hand}: check that this is "
+                        "the right drawing (the other hand's drawing is not on file).")
+    hand_model = model if not wrong_hand else (twin if twin is not None and twin.hand == hand_found else best_model)
     prog(0.6, "Comparing with the drawing")
     t2 = time.perf_counter()
     sil = silhouette_mask(best_model, pose, (w, h))
@@ -209,12 +483,33 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     poly = max(cs, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
     zc = float((best_model.vertices.mean(axis=0) @ pose.rotation().T + np.asarray(pose.tvec))[2])
     ppm = pose.f / zc
+    # ------------------------------------------------------------------ does the area cut the part? (QA2 #6)
+    area_info: dict[str, Any] = {"drawn": user_area is not None, "margin": round(float(area_margin), 3),
+                                 "grown_px": np.round(grown, 1).tolist()[:400] if grown is not None else None,
+                                 "outside_drawn_pct": 0.0, "outside_grown_pct": 0.0, "cuts_part": False,
+                                 "segmentation": reseg or None}
+    ignore = None
+    sil_px = float((sil > 0).sum())
+    if user_area is not None and sil_px > 0:
+        out_user = float(((sil > 0) & (_area_mask(user_area, (w, h)) == 0)).sum()) / sil_px
+        area_info["outside_drawn_pct"] = round(100.0 * out_user, 2)
+        if grown is not None:
+            out_grown = float(((sil > 0) & (_area_mask(grown, (w, h)) == 0)).sum()) / sil_px
+            area_info["outside_grown_pct"] = round(100.0 * out_grown, 2)
+            if out_grown > 0.005:
+                ignore = [_outside_polygon(grown, (w, h))]
+        if out_user > CUT_SHARE:
+            area_info["cuts_part"] = True
+            msg = (f"The area cuts the part: draw it a little wider ({100.0 * out_user:.0f} % of the drawing's "
+                   "outline lies outside the drawn area")
+            msg += (": that part was not judged)." if ignore else "; it was judged with a margin round the area).")
+            warnings.insert(0, msg)
     from ...tools.cad_tools import (
         silhouette_compare,  # import only: the station's own short shot / flash logic
     )
     from ...tools.common import FrameImage
     params = dict(SIL_PARAMS, tolerance_mm=tol)
-    stats = silhouette_compare(FrameImage(img), poly, ppm, params)
+    stats = silhouette_compare(FrameImage(img), poly, ppm, params, ignore)
     # per-edge deviation (signed: + part beyond the drawing, - missing), in mm at the part's depth
     outer_pts, outer_n = part.outer_with_normals(0.5)
     tree = cKDTree(outer_pts)
@@ -238,18 +533,19 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                         "points_px": np.round(p[thin], 1).tolist(), "dev": np.round(dev[thin], 3).tolist()})
     devs = np.concatenate(all_dev) if all_dev else np.zeros(1)
     features = []
-    fx = cv2.dilate(mask, np.ones((3, 3), np.uint8))
     if len(best_model.holes):
         hp = project(best_model.hole_centers, pose, (w, h))
         for hole, p in zip(best_model.holes, hp):
             r_px = hole.radius * pose.f / max(1e-6, float((np.asarray(hole.center) @ pose.rotation().T + np.asarray(pose.tvec))[2]))
-            entry = {"id": hole.id, "type": "hole", "center_px": np.round(p, 1).tolist(),
-                     "drawing": {"diameter": round(2 * hole.radius, 3)},
-                     "polygon_px": np.round(np.column_stack([p[0] + r_px * np.cos(np.linspace(0, 6.283, 24)),
-                                                             p[1] + r_px * np.sin(np.linspace(0, 6.283, 24))]), 1).tolist()}
+            entry = {"id": hole.id, "name": plain_name(hole.id), "type": "hole", "center_px": None,
+                     "drawing": {"diameter": round(2 * hole.radius, 3)}, "polygon_px": []}
             if not np.isfinite(p).all() or not (0 <= p[0] < w and 0 <= p[1] < h):
-                entry.update(status="not visible", note="Outside the picture.")
+                entry.update(status="out of view", note="Outside the picture.")
             else:
+                entry["center_px"] = np.round(p, 1).tolist()
+                entry["polygon_px"] = np.round(np.column_stack([p[0] + r_px * np.cos(np.linspace(0, 6.283, 24)),
+                                                                p[1] + r_px * np.sin(np.linspace(0, 6.283, 24))]),
+                                               1).tolist()
                 ring = np.column_stack([p[0] + 0.5 * r_px * np.cos(np.linspace(0, 6.283, 16)),
                                         p[1] + 0.5 * r_px * np.sin(np.linspace(0, 6.283, 16))])
                 pts = np.vstack([p[None, :], ring])
@@ -264,9 +560,11 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
             features.append(entry)
     for name, xyz in (best_model.sites or {}).items():
         p = project(np.array([xyz]), pose, (w, h))[0]
-        features.append({"id": name, "type": "clip site", "status": "located" if np.isfinite(p).all() and
-                         0 <= p[0] < w and 0 <= p[1] < h else "not visible", "center_px": np.round(p, 1).tolist(),
-                         "polygon_px": [], "note": "Clip tower position from the drawing."})
+        inside_pic = bool(np.isfinite(p).all() and 0 <= p[0] < w and 0 <= p[1] < h)
+        features.append({"id": name, "name": plain_name(name), "type": "clip site",
+                         "status": "located" if inside_pic else "out of view",
+                         "center_px": np.round(p, 1).tolist() if inside_pic else None, "polygon_px": [],
+                         "note": "Clip tower position from the drawing." if inside_pic else "Outside the picture."})
     material = {"missing": [], "extra": []}
     for kind, key in (("missing", "missing_contours"), ("extra", "extra_contours")):
         for c in stats[key][:30]:
@@ -277,8 +575,14 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     timings["compare_ms"] = round((time.perf_counter() - t2) * 1000.0, 1)
     reasons = []
     if wrong_hand:
-        reasons.append(f"Wrong hand: the part fits {best_model.part_number} {best_model.hand} better than "
-                       f"{model.part_number} {model.hand} (overlap {best_iou:.2f} against {own[0]:.2f}).")
+        if decision["method"] == "silhouette":
+            reasons.append(f"Wrong hand: the part fits {best_model.part_number} {best_model.hand} better than "
+                           f"{model.part_number} {model.hand} (overlap {best_iou:.2f} against {own[0]:.2f}).")
+        else:
+            other = twin if twin is not None and twin.hand == hand_found else None
+            pn = f"{other.part_number} {other.hand}" if other is not None else hand_found
+            why = "; ".join(decision["evidence"][:2]) or decision["method"]
+            reasons.append(f"Wrong hand: the part is {pn}, the drawing is {model.part_number} {model.hand} ({why}).")
     out = [s for s in seg_out if s["status"] == "out"]
     # the verdict is the station's silhouette check (inspect.silhouette default limits); the per-edge deviations of a
     # 3D part are shown for information (a 3D edge at another depth than the part's centre reads a few mm off)
@@ -300,9 +604,13 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                           "silhouette check."]
     else:
         warnings_edges = []
-    warnings = warnings_edges + ["Sizes are in mm at the part's distance from the camera (from the registered 3D pose).",
-                "Mounting holes that face away from the camera look closed; they are reported as not seen, not as "
-                "missing."]
+    n_oov = sum(1 for f in features if f["status"] == "out of view")
+    if n_oov:
+        names = [f["name"] for f in features if f["status"] == "out of view"]
+        warnings_edges.append(f"Out of view: {short_list(names)}.")
+    warnings = warnings + warnings_edges + [
+        "Sizes are in mm at the part's distance from the camera (from the registered 3D pose).",
+        "Mounting holes that face away from the camera look closed; they are reported as not seen, not as missing."]
     timings["total_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
     rv, tv = pose.rvec, pose.tvec
     return {
@@ -314,14 +622,23 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                       "mirrored": False, "angle_deg": round(math.degrees(float(np.linalg.norm(rv))), 2),
                       "scale_px_per_unit": round(ppm, 5), "distance_mm": round(zc, 1),
                       "candidates": [{"part_number": c.part_number, "hand": c.hand, "iou": round(float(i), 4)}
-                                     for i, c, _r in tried], "tvec": [round(v, 2) for v in tv]},
-        "hand": {"expected": model.hand, "found": hand_found, "part_number": best_model.part_number,
-                 "wrong_hand": wrong_hand, "checked_twin": twin is not None},
+                                     for i, c, _r in tried], "tvec": [round(v, 2) for v in tv],
+                      "fitted": f"{best_model.part_number} {best_model.hand}".strip()},
+        "hand": {"expected": model.hand,
+                 "found": (hand_found or decision.get("hand") or best_model.hand) if twin is not None else best_model.hand,
+                 "part_number": (hand_model.part_number if hand_found else best_model.part_number),
+                 "wrong_hand": wrong_hand, "checked_twin": twin is not None,
+                 "confident": bool(decision["confident"]) if twin is not None else None,
+                 "side": decision.get("side"), "method": decision["method"],
+                 "evidence": decision["evidence"], "scores": _plain(decision.get("scores") or [])},
         "silhouette": {k: (round(float(v), 3) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None)
                        for k, v in stats.items() if not k.endswith("_contours")},
+        "area": area_info,
         "part": {"source": part.source, "outline_px": np.round(part.outer[np.linspace(0, len(part.outer) - 1,
                  min(800, len(part.outer))).astype(int)], 1).tolist(), "holes_px": [], "area": None,
-                 "info": part.info, "markings_ignored": len(part.markings)},
+                 "info": part.info, "markings_ignored": len(part.markings),
+                 "partmap": {"used": part.source == "part map", "confident": pm_ok, "why": pm_why,
+                             "capture_kind": capture_kind, "setting": str(use_partmap)}},
         "outline": {"max_dev": round(float(np.abs(devs).max()), 3), "mean_dev": round(float(np.abs(devs).mean()), 3),
                     "within_share": round(float((np.abs(devs) <= tol).mean()), 4), "segments_out": len(out),
                     "segments": len(seg_out), "id": "L001", "segments_list": seg_out},
@@ -329,10 +646,35 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         "summary": {"edges": len(seg_out), "edges_out": len(out), "features": len(features),
                     "found": sum(1 for f in features if f["status"] in ("found", "located")),
                     "missing": 0, "moved": 0, "wrong_size": 0, "extra": 0,
-                    "not_seen": sum(1 for f in features if f["status"] == "not seen"),
+                    "not_seen": sum(1 for f in features if f["status"] == "not seen"), "out_of_view": n_oov,
                     "max_dev": round(float(np.abs(devs).max()), 3), "mean_dev": round(float(np.abs(devs).mean()), 3)},
         "warnings": warnings, "timings_ms": timings, "image_size": [int(w), int(h)],
     }
+
+
+def short_list(items: list[str], keep: int = 3) -> str:
+    """'A, B, C and 28 more' (QA2 #25: reason lines stay one line)."""
+    items = [str(x) for x in items]
+    if len(items) <= keep + 1:
+        return ", ".join(items)
+    return ", ".join(items[:keep]) + f" and {len(items) - keep} more"
+
+
+def _plain(v: Any, depth: int = 0) -> Any:
+    """JSON-safe copy of the side/hand scores (numbers rounded, no numpy, no models)."""
+    if depth > 4:
+        return None
+    if isinstance(v, dict):
+        return {str(k): _plain(x, depth + 1) for k, x in list(v.items())[:30]
+                if not isinstance(x, (CadModel, CameraPose, np.ndarray))}
+    if isinstance(v, (list, tuple)):
+        return [_plain(x, depth + 1) for x in list(v)[:30]]
+    if isinstance(v, (bool, str)) or v is None:
+        return v
+    if isinstance(v, (int, float, np.integer, np.floating)):
+        f = float(v)
+        return round(f, 4) if math.isfinite(f) else None
+    return str(v)[:200]
 
 
 def is_cad_error(exc: BaseException) -> bool:
