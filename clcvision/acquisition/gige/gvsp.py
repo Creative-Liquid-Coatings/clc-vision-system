@@ -264,13 +264,26 @@ class StreamStats:
     started: float = field(default_factory=time.perf_counter)
 
     def loss_percent(self) -> float:
-        """Packets that had to be re-requested, in % of all packets received (0 on a healthy link)."""
+        """Packets really lost on the link, in % of all packets: the ones that only arrived through a resend plus
+        the ones that never arrived (0 on a healthy link).
+
+        A resend request alone is not a loss: on Windows a large frame often arrives slightly out of order (NIC
+        receive queues), the receiver asks for the gap and the original packet comes a moment later. The first real
+        camera (Cognex CIC, 12 MP, 2026-11-25) showed 151 requested / 0 resent / 0 missing in 5 frames: counting
+        requests reported 0.35 % "loss" on a perfect link. Requests are reported as resend_request_percent."""
+        total = self.packets + self.missing_packets
+        lost = min(self.resend_packets_requested, self.resent_received) + self.missing_packets
+        return round(100.0 * lost / total, 3) if total else 0.0
+
+    def resend_request_percent(self) -> float:
+        """Packets this PC asked the camera to send again (reordered or lost), in % of all packets."""
         total = self.packets + self.missing_packets
         return round(100.0 * self.resend_packets_requested / total, 3) if total else 0.0
 
     def as_dict(self) -> dict[str, Any]:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k != "started"}
         d["loss_percent"] = self.loss_percent()
+        d["resend_request_percent"] = self.resend_request_percent()
         return d
 
 
@@ -316,12 +329,22 @@ class StreamReceiver:
         self._test_len = 0
         self.last_packet_t = 0.0
         self.source: tuple[str, int] | None = None
+        self._reset_ids = False
 
     # -- control ----------------------------------------------------------------------------------
     def configure(self, payload_size: int, packet_size: int) -> None:
         """Set the expected PayloadSize and GevSCPSPacketSize before the camera starts streaming."""
         self._payload_size = max(1, int(payload_size))
         self._packet_size = int(packet_size)
+
+    def new_acquisition(self) -> None:
+        """Forget the block ids of the previous acquisition (call before AcquisitionStart).
+
+        A camera may number its blocks from 1 again when the stream channel is set up anew: the Cognex CIC does after
+        GevSCPSPacketSize is written (2026-11-25). The ids of the blocks finished before were then taken for late
+        packets of old frames and every new frame was dropped ("no frame within 2000 ms", late_packets climbing)
+        until the camera's numbering passed the remembered ids. The receive thread applies it (it owns that state)."""
+        self._reset_ids = True
 
     @property
     def packet_size(self) -> int:
@@ -474,6 +497,11 @@ class StreamReceiver:
         stats = self.stats
         stats.packets += 1
         stats.bytes += n
+        if self._reset_ids:                 # a new acquisition: the camera may count its blocks from 1 again
+            self._reset_ids = False
+            self._finished.clear()
+            self._finished_set.clear()
+            self._active.clear()
         blk = self._active.get(block_id)
         if blk is None:
             if block_id in self._finished_set or (not ext and block_id == 0):

@@ -31,6 +31,7 @@ class NetInterface:
     up: bool = True
     kind: str = "other"     # "ethernet" | "wifi" | "loopback" | "tunnel" | "other"
     mtu: int = 0
+    speed_bps: int = 0      # receive link speed (0 = unknown)
 
     @property
     def network(self) -> ipaddress.IPv4Network | None:
@@ -94,7 +95,9 @@ if sys.platform == "win32":  # pragma: no branch - platform specific
         ("FirstDnsServerAddress", ctypes.c_void_p), ("DnsSuffix", ctypes.c_wchar_p),
         ("Description", ctypes.c_wchar_p), ("FriendlyName", ctypes.c_wchar_p),
         ("PhysicalAddress", ctypes.c_ubyte * 8), ("PhysicalAddressLength", ctypes.c_ulong),
-        ("Flags", ctypes.c_ulong), ("Mtu", ctypes.c_ulong), ("IfType", wintypes.DWORD), ("OperStatus", ctypes.c_int)]
+        ("Flags", ctypes.c_ulong), ("Mtu", ctypes.c_ulong), ("IfType", wintypes.DWORD), ("OperStatus", ctypes.c_int),
+        ("Ipv6IfIndex", wintypes.DWORD), ("ZoneIndices", wintypes.DWORD * 16), ("FirstPrefix", ctypes.c_void_p),
+        ("TransmitLinkSpeed", ctypes.c_ulonglong), ("ReceiveLinkSpeed", ctypes.c_ulonglong)]
 
     def _windows_interfaces() -> list[NetInterface]:
         iphlpapi = ctypes.WinDLL("iphlpapi")
@@ -116,8 +119,10 @@ if sys.platform == "win32":  # pragma: no branch - platform specific
             kind = {IF_TYPE_LOOPBACK: "loopback", IF_TYPE_TUNNEL: "tunnel", IF_TYPE_WIFI: "wifi",
                     IF_TYPE_ETHERNET: "ethernet"}.get(int(ad.IfType), "other")
             mac = ":".join(f"{ad.PhysicalAddress[i]:02X}" for i in range(min(int(ad.PhysicalAddressLength), 8)))
+            speed = int(ad.ReceiveLinkSpeed) if int(ad.Length) >= ctypes.sizeof(_Adapter) else 0
             common = {"name": ad.FriendlyName or "", "description": ad.Description or "", "mac": mac,
-                      "up": int(ad.OperStatus) == OPER_UP, "kind": kind, "mtu": int(ad.Mtu)}
+                      "up": int(ad.OperStatus) == OPER_UP, "kind": kind, "mtu": int(ad.Mtu),
+                      "speed_bps": speed if 0 < speed < (1 << 62) else 0}
             found = False
             u = ad.FirstUnicastAddress
             while u:

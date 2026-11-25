@@ -136,6 +136,19 @@ def _focus_overshoot(program: Program, cam: Any) -> int:
 
 
 FOCUS_LAND_S = 4.0       # at most this long for a PTZ camera's focus to reach a value written on its own
+MOTION_KEYS = ("Pan", "Tilt", "Zoom", "Focus")
+
+
+def _motion_keys(features: dict[str, Any], read_back: Any) -> list[str]:
+    """Pan/Tilt/Zoom/Focus settings of a profile that the camera really has (it reads them back). A fixed camera
+    bound to a PTZ program's role reports them unsupported (USB: read_back["_unsupported"]) or unreadable (GenICam:
+    None): nothing moves, so there is nothing to wait for. No read-back at all (a fake or an older driver): every
+    requested key counts, as before."""
+    wanted = [k for k in MOTION_KEYS if k in features]
+    if not wanted or not isinstance(read_back, dict) or not read_back:
+        return wanted
+    unsupported = {str(k) for k in (read_back.get("_unsupported") or [])}
+    return [k for k in wanted if k not in unsupported and read_back.get(k) is not None]
 
 
 def _focus_close(got: Any, value: Any) -> bool:
@@ -793,6 +806,12 @@ class StationServiceImpl:
         if status == FrameStatus.TIMEOUT:
             return reason(2004, NR_CAMERA, f"No image after trigger from role '{role}' (timeout)", role=role)
         if status == FrameStatus.CONFIG_MISMATCH:
+            names = [str(n) for n in (frame.meta or {}).get("mismatches") or []]
+            if names:
+                shown = ", ".join(names[:6]) + (f" (+{len(names) - 6} more)" if len(names) > 6 else "")
+                return reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{role}': the camera did not "
+                              f"take {shown}", "The program's settings may be for another camera: check them in "
+                              "Cameras > Live view and use Save settings to program", role)
             return reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{role}'", role=role)
         return reason(2004, NR_CAMERA, f"Incomplete image from role '{role}' ({status.name})", role=role)
 
@@ -963,12 +982,15 @@ class StationServiceImpl:
                                        f"written: {exc}", "Check the camera on the Cameras page, then retry.",
                                        cam.role))
                 continue
-            if any(k in cam.features for k in ("Pan", "Tilt", "Zoom", "Focus")) and not self._aim.settle(cam.role):
+            motion = _motion_keys(cam.features, applied.read_back)
+            if motion and not self._aim.settle(cam.role):
                 problems.append(reason(2004, NR_CAMERA, f"The camera of role '{cam.role}' was still moving after "
                                        "turning to the program's view", "Check that nothing blocks the camera, then "
                                        "trigger again", cam.role))
                 continue
-            landed = self._land_focus(cam, program, b.serial)
+            # a camera without pan/tilt/zoom/focus (a fixed industrial camera bound to a PTZ program's role, real
+            # Cognex 2026-11-25) has nothing to wait for: settling it waited 8 s per trigger for a still image
+            landed = self._land_focus(cam, program, b.serial) if "Focus" in motion else None
             if landed is not None:
                 got, still = landed
                 if not still:
