@@ -13,17 +13,19 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .base import SMALL_SIDE, Scene, contour_polygon, feature, fill_holes
+from .base import Scene, contour_polygon, feature, fill_holes
 
 MIN_PART_SHARE = 0.03
 MAX_PART_SHARE = 0.97
+SEG_SIDE = 240            # GrabCut size: 240 px takes ~0.14 s where 320 px took ~0.35-1.1 s on real 1080p frames
+DRAWN_MIN_SHARE = 0.12   # a drawn area is drawn round the part: a 'part' under this share of it is a detail
 
 
 def segment(scene: Scene) -> tuple[np.ndarray | None, np.ndarray | None, str]:
     """(part mask, through-hole mask) at work scale, and a note when the silhouette was not usable."""
     crop = scene.crop_bgr
     h, w = crop.shape[:2]
-    k = min(1.0, SMALL_SIDE / float(max(h, w)))
+    k = min(1.0, SEG_SIDE / float(max(h, w)))
     size = (max(16, int(round(w * k))), max(16, int(round(h * k))))
     small = cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
     region = cv2.resize(scene.region_mask, size, interpolation=cv2.INTER_NEAREST) > 0
@@ -49,8 +51,16 @@ def segment(scene: Scene) -> tuple[np.ndarray | None, np.ndarray | None, str]:
         return None, None, "No part outline found in the region (the part blends into the background)."
     best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     part = (labels == best).astype(np.uint8) * 255
+    loose = ""
     share = float(stats[best, cv2.CC_STAT_AREA]) / max(1.0, float(region.sum()))
-    if not MIN_PART_SHARE <= share <= MAX_PART_SHARE:
+    low = DRAWN_MIN_SHARE if scene.polygon else MIN_PART_SHARE
+    if not low <= share <= MAX_PART_SHARE:
+        alt = _contrast_blob(small, region, low)    # a loose rectangle: GrabCut took the sheet behind the part too
+        if alt is not None:
+            part, share = alt
+            loose = ("Outline found by contrast in a loose area: it may include dark background next to the part - "
+                     "draw the area closer round the part for a tight outline.")
+    if not low <= share <= MAX_PART_SHARE:
         return None, None, ("The part's outline could not be told from the background "
                             f"({share * 100:.0f} % of the region): draw the region closer around the part.")
     filled = fill_holes(part)
@@ -60,7 +70,45 @@ def segment(scene: Scene) -> tuple[np.ndarray | None, np.ndarray | None, str]:
     filled_w = (cv2.resize(cv2.GaussianBlur(filled, (3, 3), 0), wsize, interpolation=cv2.INTER_LINEAR) >= 128)
     holes_w = cv2.resize(holes, wsize, interpolation=cv2.INTER_NEAREST) > 0
     filled_w &= scene.work_mask > 0
-    return filled_w.astype(np.uint8) * 255, holes_w.astype(np.uint8) * 255, ""
+    return filled_w.astype(np.uint8) * 255, holes_w.astype(np.uint8) * 255, loose
+
+
+def _contrast_blob(small: np.ndarray, region: np.ndarray, low: float) -> tuple[np.ndarray, float] | None:
+    """Fallback when GrabCut takes (almost) the whole drawn area (QA2: a plain rectangle round the fascia on a white
+    sheet): split the area's grey levels in two (Otsu), call 'part' the class that is rarer along the area's border,
+    keep its biggest blob and let GrabCut refine that. None when no blob of a sensible size comes out."""
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    vals = gray[region]
+    if vals.size < 100:
+        return None
+    t, _ = cv2.threshold(vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dark = (gray <= t) & region
+    edge = region & ~(cv2.erode(region.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+    obj = dark if (dark & edge).sum() <= 0.5 * max(1, edge.sum()) else (~dark & region)
+    m = cv2.morphologyEx(obj.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    if n < 2:
+        return None
+    i = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    blob = lab == i
+    gc = np.full(gray.shape, cv2.GC_PR_BGD, np.uint8)
+    gc[cv2.dilate(blob.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0] = cv2.GC_PR_FGD
+    gc[cv2.erode(blob.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0] = cv2.GC_FGD
+    gc[~region] = cv2.GC_BGD
+    try:
+        cv2.grabCut(small, gc, None, np.zeros((1, 65)), np.zeros((1, 65)), 2, cv2.GC_INIT_WITH_MASK)
+        fg = ((gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD)).astype(np.uint8) * 255
+    except cv2.error:
+        fg = blob.astype(np.uint8) * 255
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    if n < 2:
+        return None
+    i = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
+    share = float(st[i, cv2.CC_STAT_AREA]) / max(1.0, float(region.sum()))
+    if not low <= share <= 0.9:
+        return None
+    return (lab == i).astype(np.uint8) * 255, share
 
 
 def outline_of(scene: Scene, mask: np.ndarray) -> np.ndarray | None:

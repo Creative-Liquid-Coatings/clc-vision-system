@@ -83,3 +83,15 @@
   .ins-caps { grid-template-columns: 1fr 1fr; }
   .ins-cap img { height: 50px; }
 }
+
+/* lane MAP2: smart zoom block, 3D drawing check table, drawing compare picture */
+.ins-zoom { border-left: 3px solid var(--accent); padding-left: 8px; }
+.ins-zoom h3 { overflow-wrap: anywhere; }
+table.ins-reg { width: 100%; border-collapse: collapse; font-size: 12px; margin: 6px 0; }
+table.ins-reg th, table.ins-reg td { text-align: left; padding: 3px 4px; border-bottom: 1px solid var(--line, #3334); vertical-align: top; }
+table.ins-reg tr.best td { color: var(--ok); font-weight: 600; }
+.ins-cmp-img { width: 100%; margin-top: 6px; border-radius: 4px; }
+.ins-tiles { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
+.ins-tile { min-width: 22px; padding: 1px 4px; border-radius: 3px; background: var(--ok); color: #fff; font-size: 11px; text-align: center; }
+.ins-tile.soft { background: var(--warn); }
+table.ins-reg .against { color: var(--warn); }

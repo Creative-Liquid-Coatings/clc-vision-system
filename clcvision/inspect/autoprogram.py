@@ -438,7 +438,8 @@ def _clip_tools(clips: list[dict[str, Any]], fr: _Frame, s: float, origin: dict[
 def _drop(prog: Program, ids: list[str], dropped: list[dict[str, str]], why: str) -> None:
     for tid in ids:
         if prog.tool(tid) is not None:
-            dropped.append({"id": tid, "type": prog.tool(tid).type, "why": why})
+            dropped.append({"id": tid, "type": prog.tool(tid).type, "why": why,
+                            "name": getattr(prog.tool(tid), "name", "") or tid})
     prog.tools = [t for t in prog.tools if t.id not in ids]
 
 

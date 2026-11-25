@@ -16,6 +16,8 @@ except ImportError:                      # pragma: no cover - depends on the bui
     find_defects = None
 
 KINDS = ("scratch", "spot", "dent", "stain")
+MIN_DARK_STAIN_DE = 12.0
+MAX_PIXELS = 1_000_000    # the surface search runs on the mask's box, reduced to about 1 MP (1080p: ~0.6 s -> ~0.2 s)
 
 
 def available() -> bool:
@@ -25,26 +27,60 @@ def available() -> bool:
 def detect_defects(scene: Scene) -> list[dict[str, Any]]:
     if find_defects is None:            # partmap.summarize says so in its hints
         return []
+    if scene.polygon and scene.part_mask is None:
+        # QA2: with an area drawn but no outline found, marks were counted on the sheet behind the part
+        scene.notes.append("Surface marks are looked for only on the part: its outline was not found in the drawn "
+                           "area - draw the area closer round the part.")
+        return []
     crop = scene.crop_bgr
     h, w = crop.shape[:2]
     part = cv2.resize(scene.part_or_region(), (w, h), interpolation=cv2.INTER_NEAREST)
     excl = cv2.resize(scene.exclusion_work(grow=0.35), (w, h), interpolation=cv2.INTER_NEAREST)
     mask = ((part > 0) & (excl == 0) & (scene.region_mask > 0)).astype(np.uint8) * 255
-    mask = cv2.erode(mask, np.ones((5, 5), np.uint8))
+    # real pictures of glossy parts: glints (and the halo round them) read as spots, and the outline's own shading as
+    # scratches - keep the search off saturated pixels and a band along the outline (1 % of the part's size)
+    glint = cv2.dilate((cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) >= 245).astype(np.uint8), np.ones((13, 13), np.uint8))
+    mask[glint > 0] = 0
+    band = int(np.clip(0.01 * max(h, w), 2, 12))
+    mask = cv2.erode(mask, np.ones((2 * band + 1, 2 * band + 1), np.uint8))
     kinds = tuple(k for k in (scene.options.get("defect_kinds") or KINDS) if k in KINDS) or KINDS
-    found = find_defects(crop, mask, px_per_mm=scene.px_per_mm, sensitivity=scene.sensitivity, kinds=kinds)
+    ys, xs = np.nonzero(mask)
+    if xs.size < 400:
+        return []
+    bx0, by0, bx1, by1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    sub, sub_mask = crop[by0:by1, bx0:bx1], mask[by0:by1, bx0:bx1]
+    k = min(1.0, (MAX_PIXELS / float(sub.shape[0] * sub.shape[1])) ** 0.5)
+    if k < 1.0:
+        size = (max(8, int(round(sub.shape[1] * k))), max(8, int(round(sub.shape[0] * k))))
+        sub = cv2.resize(sub, size, interpolation=cv2.INTER_AREA)
+        sub_mask = cv2.resize(sub_mask, size, interpolation=cv2.INTER_NEAREST)
+    ppm = scene.px_per_mm * k if scene.px_per_mm else None
+    found = find_defects(sub, sub_mask, px_per_mm=ppm, sensitivity=scene.sensitivity, kinds=kinds)
     out = []
-    off = np.array(scene.box[:2], np.float64)
+    off = np.array(scene.box[:2], np.float64) + np.array([bx0, by0], np.float64)
+    lab_l = None
     for d in found or []:
         kind = str(d.get("type") or "other")
         if kind not in KINDS:
             kind = "other"
+        if kind == "stain":
+            if lab_l is None:              # on a dark part a colour difference of a few dE is sensor noise, not a stain
+                lab_l = float(np.median(cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)[..., 0][mask > 0])) * 100.0 / 255.0 \
+                    if mask.any() else 50.0
+            if lab_l < 30.0 and abs(float(d.get("contrast") or 0.0)) < MIN_DARK_STAIN_DE:
+                continue
         poly = np.asarray(d.get("polygon") or [], np.float64).reshape(-1, 2)
         if poly.shape[0] < 2:
             x, y, bw, bh = (float(v) for v in d.get("bbox") or (0, 0, 1, 1))
             poly = np.array([[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]], np.float64)
-        size = (float(d.get("length_px") or 0.0), float(d.get("width_px") or 0.0))
-        details = {k: d.get(k) for k in ("area_px", "length_mm", "contrast", "length_px", "width_px") if k in d}
+        poly = (poly + 0.5) / k - 0.5
+        size = (float(d.get("length_px") or 0.0) / k, float(d.get("width_px") or 0.0) / k)
+        details = {key: d.get(key) for key in ("length_mm", "contrast") if key in d}
+        details.update({key: round(float(d[key]) / k, 1) for key in ("length_px", "width_px") if d.get(key) is not None})
+        if d.get("area_px") is not None:
+            details["area_px"] = round(float(d["area_px"]) / (k * k), 1)
+        if k < 1.0:
+            details["searched_at"] = round(k, 3)
         out.append(feature(scene, kind, poly + off, subtype=kind, confidence=float(d.get("score") or 0.5),
                            size=size if size[0] > 0 else None, details=details))
     return out

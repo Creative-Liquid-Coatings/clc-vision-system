@@ -51,6 +51,7 @@ class Scene:
     labels: list[dict[str, Any]] = field(default_factory=list)
     codes: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    through: np.ndarray | None = None       # work-scale see-through openings found by the outline (or None)
 
     @property
     def crop_gray(self) -> np.ndarray:
@@ -211,7 +212,8 @@ def colour_word(lab: Any) -> str:
     c = math.hypot(a, b)
     if L > 78 and c < 22:                  # white under warm or cool light
         return "white"
-    if c < 10.0 or (L < 22 and c < 16) or (L > 62 and c < 14):
+    if c < 10.0 or (L < 22 and c < 16) or (L < 30 and c < 13) or (L > 62 and c < 14):
+        # (L < 30, c < 13: black plastic under warm light, L 24 a 10 b 0 - lane PTZREAL's mosaic was called 'red')
         if L < 25:
             return "black"
         if L > 82:

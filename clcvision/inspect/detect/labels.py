@@ -22,6 +22,7 @@ MAX_LABELS = 12
 OCR_LABELS = 6
 TARGET_CHAR_PX = 30.0
 MIN_READ_CHAR_PX = 7.0
+SURE_READ_CHAR_PX = 12.0   # below this only confident words of 3+ characters are kept (lane MAP2: 8 px letters gave 'EO')
 OCR_TIMEOUT_S = 8.0
 
 
@@ -130,8 +131,10 @@ def _twins_are_clips(scene: Scene, feats: list[dict[str, Any]], part_area: float
         for j in range(i + 1, len(plain)):
             ai = plain[i]["size_px"][0] * plain[i]["size_px"][1]
             aj = plain[j]["size_px"][0] * plain[j]["size_px"][1]
-            if 1 / 1.6 <= math.sqrt(ai / max(aj, 1e-6)) <= 1.6:
-                group |= {i, j}
+            ci, cj = plain[i]["center"], plain[j]["center"]
+            apart = math.hypot(ci[0] - cj[0], ci[1] - cj[1]) >= 0.6 * (plain[i]["size_px"][0] + plain[j]["size_px"][0])
+            if apart and 1 / 1.6 <= math.sqrt(ai / max(aj, 1e-6)) <= 1.6:
+                group |= {i, j}            # (crossed labels, e.g. an X of tape, overlap: they are labels, not clips)
     for i in group:
         f = plain[i]
         f["type"], f["subtype"] = "clip", "repeated"
@@ -203,6 +206,13 @@ def _labels_ink(scene: Scene, lab: dict[str, Any]) -> tuple[np.ndarray, np.ndarr
         cv2.fillPoly(patch, [np.round(pp).astype(np.int32)], int(np.percentile(patch, 90)))
     ink = T.dark_print(patch)
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    # an unread 2-D code (or a logo) is a dense block as tall as several text lines: it would merge the lines beside
+    # it into one tall 'line' and nothing gets read (lane MAP2: the PTZ close-up of a date label)
+    # (found by ink density: a code is about half dark over a window a quarter of the label tall, print far less)
+    win = int(max(5, 0.25 * ink.shape[0])) | 1
+    dense = cv2.blur(ink.astype(np.float32), (win, win)) > 0.4
+    if dense.any():
+        ink[cv2.dilate(dense.astype(np.uint8), np.ones((win // 2 + 1, win // 2 + 1), np.uint8)) > 0] = 0
     lines = _lines(ink)
     if lines:                                  # a signature or a logo is not a text line
         med = float(np.median([y1 - y0 for _, y0, _, y1 in lines]))
@@ -239,6 +249,8 @@ def detect_text(scene: Scene) -> list[dict[str, Any]]:
             ocr_note = f"OCR failed: {exc}"
     for index, lab, patch, rot, lines, char_px in jobs:
         got = readings.get(index)
+        if got and char_px < SURE_READ_CHAR_PX:   # small print: keep only confident words, not 2-letter guesses
+            got = [g for g in got if g[1] >= 60 and len(g[0].strip()) >= 3]
         if got:
             texts = []
             for text, conf, corners in got:
@@ -254,8 +266,8 @@ def detect_text(scene: Scene) -> list[dict[str, Any]]:
             why = "reading is switched off"
         elif not exe:
             why = "no OCR engine on this station"
-        elif char_px < MIN_READ_CHAR_PX:
-            why = f"letters about {char_px:.0f} px tall: too small to read here, zoom in (Deep inspect)"
+        elif char_px < SURE_READ_CHAR_PX:
+            why = f"letters about {char_px:.0f} px tall: too small to read here, zoom in (Zoom in and read, Deep inspect)"
         else:
             why = ocr_note or "the reader found no words"
         for x0, y0, x1, y1 in lines[:12]:
