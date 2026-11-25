@@ -448,6 +448,7 @@ def time_move(ptz: FeaturePtz, *, timeout_s: float = MOVE_PROBE_S, **target_kw: 
     pose_at = start_at = still_at = None
     prev: np.ndarray | None = None
     still = reads = frames = 0
+    last_quiet = 0.0              # taken time of the last frame after the command that still showed the old view
     while time.time() - t_cmd < timeout_s:
         if pose_at is None and reads < 30:          # the read-back first: it must not wait behind a frame
             reads += 1
@@ -462,6 +463,8 @@ def time_move(ptz: FeaturePtz, *, timeout_s: float = MOVE_PROBE_S, **target_kw: 
         if start_at is None:
             if change(th, ref) > thr:
                 start_at = max(0.0, taken)
+            elif taken > 0:
+                last_quiet = taken
         elif prev is not None:
             still = still + 1 if change(th, prev) < still_level else 0
             if still >= STILL_FRAMES:
@@ -474,10 +477,33 @@ def time_move(ptz: FeaturePtz, *, timeout_s: float = MOVE_PROBE_S, **target_kw: 
         readback = "echo"
     else:
         readback = "live"
+    # delay_window_s: how precisely the start is known (start minus the last frame that still showed the old view). A
+    # command or read-back that blocked for seconds (a DirectShow call stalled 4 s on the live HD Camera, lane LIVE1)
+    # leaves no frame between the command and the moved picture: the delay is then only an upper bound.
     return {"target": target, "delay_s": None if start_at is None else round(start_at, 3),
+            "delay_window_s": None if start_at is None else round(start_at - last_quiet, 3),
             "still_s": None if still_at is None else round(still_at, 3),
             "readback_on_target_s": None if pose_at is None else round(pose_at, 3), "readback": readback,
             "noise": round(noise, 3), "frames": frames}
+
+
+DELAY_WINDOW_S = 0.5          # a start time known only within more than this is an upper bound, not a measurement
+
+
+def _resolved_delays(moves: list[dict[str, Any]]) -> list[float]:
+    """The command-to-motion delays that were really measured: starts seen right after a frame that still showed the
+    old view (see time_move), without outliers (> 2.5x the median + 0.2 s) when there are three or more. Every later move
+    of the camera waits the largest of them, so one stalled call must not set it (live HD Camera: 0.43-0.56 s and one
+    4.05 s after a 4 s stall gave a 4.1 s wait on every move and aimed shot)."""
+    seen = [m for m in moves if m.get("delay_s") is not None]
+    good = [float(m["delay_s"]) for m in seen
+            if m.get("delay_window_s") is None or float(m["delay_window_s"]) <= DELAY_WINDOW_S]
+    if not good:                     # nothing resolved: the smallest upper bound is the best we know
+        return [min(float(m["delay_s"]) for m in seen)] if seen else []
+    if len(good) >= 3:
+        med = float(np.median(good))
+        good = [d for d in good if d <= 2.5 * med + 0.2] or good
+    return good
 
 
 def probe_motion(ptz: FeaturePtz, pan: float, tilt: float, step_pan: float, step_tilt: float,
@@ -497,7 +523,7 @@ def probe_motion(ptz: FeaturePtz, pan: float, tilt: float, step_pan: float, step
         if split_settle is not None:
             ptz.backend.settle_s = split_settle
         ptz.delay_s = saved_delay
-    delays = [m["delay_s"] for m in out if m["delay_s"] is not None]
+    delays = _resolved_delays(out)
     stills = [m["still_s"] for m in out if m["still_s"] is not None]
     kinds = [m["readback"] for m in out if m["readback"]]
     res: dict[str, Any] = {"moves": out}
@@ -782,7 +808,8 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
     except Exception as exc:  # noqa: BLE001 - the model is still good
         say(f"could not return to the start position: {exc}")
     model.motion = {k: v for k, v in motion.items() if k != "moves"}
-    model.motion["moves"] = [{k: m.get(k) for k in ("delay_s", "still_s", "readback_on_target_s", "readback")}
+    model.motion["moves"] = [{k: m.get(k) for k in ("delay_s", "delay_window_s", "still_s", "readback_on_target_s",
+                                                    "readback")}
                              for m in motion.get("moves", [])]
     model.validation = validation
     model.calibration = {"levels": levels_out, "base": [p0, t0], "unsettled_moves": unsettled,

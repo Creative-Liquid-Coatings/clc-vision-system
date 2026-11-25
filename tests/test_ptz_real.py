@@ -8,6 +8,7 @@ planning work on it as well as on the plain simulator.
 from __future__ import annotations
 
 import math
+import time
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -103,6 +104,30 @@ def test_probe_measures_delay_settle_and_readback_kind() -> None:
     p2.move(pan=0, tilt=0, timeout_s=10)
     m = time_move(p2, pan=8)
     assert m["readback"] == "live", m
+
+
+def test_probe_ignores_a_start_hidden_by_a_stalled_call() -> None:
+    """Live HD Camera (lane LIVE1): one DirectShow call stalled 4 s during the motion probe, so the first frame after it
+    already showed the moved picture; that 4.05 s 'delay' became the wait of every later move and aimed shot."""
+    _drv, _cam, _optics, ptz = _real(ts=2)                     # 0.75 s sim delay = 0.375 s of wall time
+    ptz.move(pan=0, tilt=0, zoom=0, timeout_s=10)
+    real_command = ptz.command
+    calls = {"n": 0}
+
+    def stalling_command(**kw):
+        out = real_command(**kw)
+        calls["n"] += 1
+        if calls["n"] == 3:                                    # the third probe move: the call returns 1.6 s late
+            time.sleep(1.6)
+        return out
+
+    ptz.command = stalling_command
+    res = probe_motion(ptz, 0.0, 0.0, 6.0, 6.0)
+    stalled = res["moves"][2]
+    assert stalled["delay_s"] > 1.2 and stalled["delay_window_s"] > 1.2, stalled     # only an upper bound
+    assert res["delay_s"] < 0.9, res                           # not the stalled call's 1.6 s
+    assert 0.25 < res["delay_median_s"] < 0.65, res
+    assert ptz.delay_s == res["delay_s"]
 
 
 # ------------------------------------------------------------------------------------------------ calibration
