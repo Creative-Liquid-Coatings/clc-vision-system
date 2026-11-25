@@ -5,6 +5,22 @@ import { el, api, badge, fmtNum, statusClass, toast, progRev } from "/static/js/
 import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, stateBadge, button, act, dialog, fmtAge, loading, confirmBox } from "/static/js/ui.js";
 import { openLive, addNetworkCamera, modeText, openDiagnostics } from "/static/js/page-cameras-live.js";
 import { addCameraCard } from "/static/js/page-cameras-add.js";
+import { openPtzLink } from "/static/js/ptz-panel.js";
+
+// PTZ cameras (lane PTZ2): their row gets "PTZ link..." (pictures from / moves with, ptz/links.json)
+let ptzCams = new Set();
+async function loadPtz() {
+  try {
+    const r = await api("GET", "/api/ptz/cameras", undefined, { quiet: true });
+    const items = Array.isArray(r) ? r : (r.items || []);
+    const s = new Set(items.filter((x) => x.ptz || x.can_move || x.via || x.linked).map((x) => x.serial));
+    const l = await api("GET", "/api/ptz/links", undefined, { quiet: true }).catch(() => null);
+    for (const [pic, lk] of Object.entries((l && l.links) || {})) { s.add(pic); if (lk && lk.controls) s.add(lk.controls); }
+    const changed = s.size !== ptzCams.size || [...s].some((x) => !ptzCams.has(x));
+    ptzCams = s;
+    if (changed && ov) render();
+  } catch (err) { /* no PTZ support on this station: no link buttons */ }
+}
 
 const root = document.getElementById("root");
 const plugRoot = document.getElementById("plug");
@@ -228,6 +244,8 @@ function camerasCard() {
         button("Live view", () => openLive(c, { bindings: ov.bindings, onChange: load }), { kind: "primary", disabled: !TECH() || c.reachable === false, why: !TECH() ? needRole("technician") : "Camera not reachable: check its cable and power, then press Discover.", explain: true }),
         button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable: check its cable and power, then press Discover.", explain: true }),
         button("Diagnostics", () => openDiagnostics(c.identity.serial, c.identity.model || c.identity.serial), { disabled: !TECH(), why: needRole("technician") }),
+        ptzCams.has(c.identity.serial) ? button("PTZ link...", () => openPtzLink(c.identity.serial, c.identity.model || c.identity.serial, () => loadPtz()),
+          { disabled: !can("engineer"), why: needRole("engineer"), title: "Pictures from / Moves with: take this pan/tilt camera's picture from one camera and move it through another (engineer)" }) : null,
         c.binding ? null : button("Remove", (e, btn) => forget(c, btn), { disabled: !TECH(), why: needRole("technician") })) },
   ], rows, { empty: empty("No cameras known yet.", "Press Discover to look for USB, network and industrial cameras.") }));
 }
@@ -268,6 +286,7 @@ async function load() {
     ov = o; health = h.items || [];
     if (o.plug) { plug = o.plug; plugKey = plugSig(o.plug); renderPlug(); }
     render();
+    loadPtz();
     const want = new URLSearchParams(location.search).get("live");      // deep link: /cameras?live=<serial>
     if (want && !load.opened) {
       const c = camOf(want);

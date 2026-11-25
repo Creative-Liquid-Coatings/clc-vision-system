@@ -70,25 +70,32 @@ def overview_scale(meta: dict[str, Any], model: PtzModel, at: tuple[float, float
 
 
 def choose_detail(model: PtzModel, detail: Any, meta: dict[str, Any], polygon: list[list[float]]) -> dict[str, Any]:
+    """The zoom for a detail wish: "fine", "finest" (longest zoom), "best" (the longest zoom calibration measured),
+    a px_per_mm number (needs the overview's scale), {"px_per_deg": n} or {"zoom": z}. A zoom beyond what calibration
+    measured is flagged unproven: its scale is an extrapolation."""
     zlo, zhi = model.zrange()
     poly = np.asarray(polygon, dtype=np.float64).reshape(-1, 2)
     centre = (float(poly[:, 0].mean()), float(poly[:, 1].mean()))
     ov_ppd = overview_scale(meta, model, centre)
     ov_pxmm = meta.get("px_per_mm")
     notes: list[str] = []
+    best = model.proven_zoom if (model.calibrated and model.proven_zoom is not None) else zhi
+    best = min(max(float(best), zlo), zhi) if model.ranges.get("zoom") else best
     if isinstance(detail, dict) and detail.get("zoom") is not None:
         zoom = min(max(float(detail["zoom"]), zlo), zhi)
     elif isinstance(detail, dict) and detail.get("px_per_deg"):
         zoom = model.zoom_for_ppd(float(detail["px_per_deg"]))
     elif detail in (None, "", "fine"):
-        zoom = model.zoom_for_ppd(math.sqrt(model.ppd(zlo) * model.ppd(zhi)))
+        zoom = model.zoom_for_ppd(math.sqrt(model.ppd(zlo) * model.ppd(best)))
     elif detail == "finest":
         zoom = zhi
+    elif detail in ("best", "proven"):
+        zoom = best
     else:
         try:
             want = float(detail if not isinstance(detail, dict) else detail.get("px_per_mm"))
         except (TypeError, ValueError):
-            raise PtzError("detail must be 'fine', 'finest' or a number of pixels per mm") from None
+            raise PtzError("detail must be 'fine', 'best', 'finest' or a number of pixels per mm") from None
         if not ov_pxmm:
             raise PtzError("This overview has no scale (px per mm); set the scale on it first, or ask for 'fine'.")
         mm_per_deg = ov_ppd / float(ov_pxmm)
@@ -99,10 +106,16 @@ def choose_detail(model: PtzModel, detail: Any, meta: dict[str, Any], polygon: l
                          f"({model.ppd(zhi) / mm_per_deg:.2f} px/mm).")
     step = (model.ranges.get("zoom") or {}).get("step") or 1
     zoom = round(zoom / step) * step if model.ranges.get("zoom") else None
+    unproven = bool(model.calibrated) and zoom is not None and not model.proven(zoom)
+    if unproven:
+        notes.append(f"Zoom {zoom:g} is beyond the longest zoom calibration could measure ({model.proven_zoom:g}): "
+                     "its scale is an estimate (unproven), so sizes and stitching may be off. 'Best' detail uses the "
+                     "longest measured zoom.")
     ppd = model.ppd(zoom)
     pxmm = ppd / (ov_ppd / float(ov_pxmm)) if ov_pxmm else None
     return {"zoom": zoom, "px_per_deg": ppd, "px_per_mm": pxmm, "overview_px_per_deg": ov_ppd, "notes": notes,
-            "hfov": model.hfov(zoom), "vfov": model.vfov(zoom)}
+            "hfov": model.hfov(zoom), "vfov": model.vfov(zoom), "unproven": unproven,
+            "proven_zoom": model.proven_zoom if model.calibrated else None}
 
 
 def _centres(top: float, bottom: float, size: float, step: float) -> list[float]:
@@ -115,7 +128,33 @@ def _centres(top: float, bottom: float, size: float, step: float) -> list[float]
     return [a + (b - a) * i / (n - 1) for i in range(n)]
 
 
+COVER_SHRINK = 0.96         # coverage is checked with each tile's central 96 % (pose error, registration margin)
+COVER_GOAL = 0.998          # planned coverage of the area to reach before giving up adding tiles
+COVER_MAX_PX = 1_500_000    # coverage is computed on a grid of at most this many pixels
+
+
+def _snap(model: PtzModel, az: float, el: float, zoom: float | None, pdir: int, tdir: int) -> tuple[float, float, bool]:
+    """The reachable camera pose (unit steps, inside the ranges) nearest to centring az/el; clamped flag."""
+    pr, tr = model.ranges["pan"], model.ranges["tilt"]
+    pan, tilt = model.units(az, el, zoom, pdir, tdir)
+    pq = round(pan / pr["step"]) * pr["step"]
+    tq = round(tilt / tr["step"]) * tr["step"]
+    pc, tc = min(max(pq, pr["min"]), pr["max"]), min(max(tq, tr["min"]), tr["max"])
+    return float(pc), float(tc), (pc, tc) != (pq, tq)
+
+
+def _tile_poly(model: PtzModel, pan: float, tilt: float, zoom: float | None, pdir: int, tdir: int, cgrid: Grid) -> np.ndarray:
+    v = model.view(pan, tilt, zoom, pdir, tdir)
+    inner = type(v)(max(2, int(v.width * COVER_SHRINK)), max(2, int(v.height * COVER_SHRINK)), v.f, v.pan, v.tilt)
+    az, el = inner.outline(6)
+    gx, gy = cgrid.pixels(az, el)
+    return np.stack([gx, gy], 1)
+
+
 def plan_scour(model: PtzModel, poly_ae: np.ndarray, zoom: float | None, overlap: float = 0.25) -> dict[str, Any]:
+    """Tiles that cover the area at this zoom. Tile centres are snapped to poses the head can really take (unit
+    steps, inside its range) BEFORE coverage is checked; where snapping merged two tiles or left a gap, tiles are
+    added on the gaps until the snapped tiles cover the area (planned coverage, with a margin per tile)."""
     ov = min(max(float(overlap), 0.1), 0.5)
     ppd = model.ppd(zoom)
     hf, vf = model.hfov(zoom), model.vfov(zoom)
@@ -130,44 +169,95 @@ def plan_scour(model: PtzModel, poly_ae: np.ndarray, zoom: float | None, overlap
     gx, gy = grid.pixels(poly_ae[:, 0], poly_ae[:, 1])
     mask = np.zeros((grid.height, grid.width), np.uint8)
     cv2.fillPoly(mask, [np.round(np.stack([gx, gy], 1) * 16).astype(np.int32)], 1, lineType=cv2.LINE_8, shift=4)
-    pr, tr = model.ranges["pan"], model.ranges["tilt"]
-    # a tile's footprint in az/el is not a rectangle (perspective): plan with 92 % of the field of view so the
-    # corners of the area are covered too
+    # coverage grid (coarse copy of the mosaic grid)
+    cs = min(1.0, math.sqrt(COVER_MAX_PX / max(float(grid.width * grid.height), 1.0)))
+    cgrid = Grid.around(az0, az1, el0, el1, ppd * cs)
+    cx, cy = cgrid.pixels(poly_ae[:, 0], poly_ae[:, 1])
+    cmask = np.zeros((cgrid.height, cgrid.width), np.uint8)
+    cv2.fillPoly(cmask, [np.round(np.stack([cx, cy], 1) * 16).astype(np.int32)], 1, lineType=cv2.LINE_8, shift=4)
+    if not cmask.any():
+        cmask[int(np.clip(np.mean(cy), 0, cgrid.height - 1)), int(np.clip(np.mean(cx), 0, cgrid.width - 1))] = 1
+    area = float(cmask.sum())
     rows = _centres(el1, el0, 0.92 * vf, (1 - ov) * vf)
-    tiles: list[dict[str, Any]] = []
-    clamped = skipped = 0
     tdir = -1 if model.tilt_deg_per_unit > 0 else 1                 # rows go down
+    poses: dict[tuple[float, float], dict[str, Any]] = {}
+    clamped = skipped = merged = 0
+    covered = np.zeros_like(cmask)
+
+    def add(pc: float, tc: float, az: float, el: float, pdir: int, why: str) -> bool:
+        nonlocal skipped
+        poly = _tile_poly(model, pc, tc, zoom, pdir, tdir, cgrid)
+        tile_mask = np.zeros_like(cmask)
+        cv2.fillPoly(tile_mask, [np.round(poly * 16).astype(np.int32)], 1, lineType=cv2.LINE_8, shift=4)
+        if not (tile_mask & cmask).any():
+            skipped += 1
+            return False
+        np.maximum(covered, tile_mask, out=covered)
+        poses[(pc, tc)] = {"pan": pc, "tilt": tc, "az": az, "el": el, "planned": why}
+        return True
+
     for ri, el in enumerate(rows):
-        band = mask[max(0, int((el1 - (el + vf / 2)) * ppd)):min(grid.height, int(math.ceil((el1 - (el - vf / 2)) * ppd)) + 1)]
-        cols_any = np.nonzero(band.any(axis=0))[0]
+        r0 = max(0, int((el1 - (el + vf / 2)) * ppd))
+        r1 = min(grid.height, int(math.ceil((el1 - (el - vf / 2)) * ppd)) + 1)
+        cols_any = np.nonzero(mask[r0:r1].any(axis=0))[0]
         if len(cols_any) == 0:
             continue
         a_lo = az0 + cols_any.min() / ppd
         a_hi = az0 + cols_any.max() / ppd
-        step_az = (1 - ov) * hf
-        cols = _centres(a_hi, a_lo, 0.92 * hf, step_az)[::-1]       # left to right
-        if ri % 2:
-            cols = cols[::-1]
+        cols = _centres(a_hi, a_lo, 0.92 * hf, (1 - ov) * hf)[::-1]       # left to right
         pdir = 1 if ri % 2 == 0 else -1
-        for ci, az in enumerate(cols):
-            pan, tilt = model.units(az, el, zoom, pdir, tdir)
-            pq = round(pan / pr["step"]) * pr["step"]
-            tq = round(tilt / tr["step"]) * tr["step"]
-            pc, tc = min(max(pq, pr["min"]), pr["max"]), min(max(tq, tr["min"]), tr["max"])
-            if (pc, tc) != (pq, tq):
-                clamped += 1
-            v = model.view(pc, tc, zoom, pdir, tdir)
-            box = footprint(v, grid, 0)
-            if box is None or not mask[box[1]:box[1] + box[3], box[0]:box[0] + box[2]].any():
-                skipped += 1
+        for az in cols:
+            pc, tc, cl = _snap(model, az, el, zoom, pdir, tdir)
+            clamped += int(cl)
+            if (pc, tc) in poses:
+                merged += 1                     # two planned centres round to the same pose: refilled below
                 continue
-            tiles.append({"row": ri, "col": ci, "pan": pc, "tilt": tc, "az": az, "el": el})
+            add(pc, tc, az, el, pdir, "grid")
+    # refill: centre extra tiles on what the snapped tiles leave uncovered (largest gap first)
+    added = 0
+    budget = max(8, 2 * len(poses) + 8)
+    while budget > 0 and area > 0:
+        budget -= 1
+        gap = (cmask > 0) & (covered == 0)
+        if gap.sum() <= max(1.0, (1.0 - COVER_GOAL) * area):
+            break
+        n, lab, stats, cents = cv2.connectedComponentsWithStats(gap.astype(np.uint8), connectivity=8)
+        k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        ys, xs = np.nonzero(lab == k)
+        # aim at the gap pixel nearest to the gap's centroid (a crescent's centroid may lie outside it)
+        j = int(np.argmin((xs - cents[k][0]) ** 2 + (ys - cents[k][1]) ** 2))
+        gaz, gel = cgrid.angles(float(xs[j]), float(ys[j]))
+        pdir = 1
+        pc, tc, cl = _snap(model, float(gaz), float(gel), zoom, pdir, tdir)
+        if (pc, tc) in poses:               # its nearest pose is taken: step one unit towards the gap
+            p_now, t_now = model.units(float(gaz), float(gel), zoom, pdir, tdir)
+            pr, tr = model.ranges["pan"], model.ranges["tilt"]
+            cand = [(pc + sp * pr["step"], tc + stp * tr["step"]) for sp in (-1, 0, 1) for stp in (-1, 0, 1) if sp or stp]
+            cand = [(p, t) for p, t in cand if pr["min"] <= p <= pr["max"] and tr["min"] <= t <= tr["max"]
+                    and (p, t) not in poses]
+            if not cand:
+                break
+            pc, tc = min(cand, key=lambda q: (q[0] - p_now) ** 2 + (q[1] - t_now) ** 2)
+        if add(pc, tc, float(gaz), float(gel), pdir, "refill"):
+            added += 1
+        else:
+            cmask[ys, xs] = 0               # unreachable gap: stop chasing it
+            area = float(cmask.sum()) or area
+    planned_cov = float(((covered > 0) & (cmask > 0)).sum() / max(area, 1.0))
+    # visiting order: rows top to bottom (by tilt), serpentine along pan
+    tv = sorted({t for _, t in poses}, reverse=tdir < 0)
+    tiles: list[dict[str, Any]] = []
+    for ri, t in enumerate(tv):
+        row = sorted((p for p in poses.values() if p["tilt"] == t), key=lambda p: p["pan"], reverse=bool(ri % 2))
+        for ci, p in enumerate(row):
+            tiles.append({"row": ri, "col": ci, **p})
     if len(tiles) > MAX_TILES:
         raise PtzError(f"That needs {len(tiles)} pictures (limit {MAX_TILES}): draw a smaller area or ask for less detail.")
     if not tiles:
         raise PtzError("The drawn area is outside what the camera can reach.")
     return {"tiles": tiles, "grid": grid, "mask": mask, "skipped": skipped, "clamped": clamped, "zoom": zoom,
-            "overlap": ov, "polygon_px": np.stack([gx, gy], 1)}
+            "overlap": ov, "polygon_px": np.stack([gx, gy], 1), "merged": merged, "added": added,
+            "planned_coverage": round(planned_cov, 4)}
 
 
 def estimate_seconds(model: PtzModel, plan: dict[str, Any], current: dict[str, Any] | None, focus: str) -> float:
@@ -270,7 +360,8 @@ def run_scour(ptz: FeaturePtz, model: PtzModel, meta: dict[str, Any], polygon: l
                 f2, s2, v2 = shoot(res.target)
                 if s2 > s:
                     frame, s, fval = f2, s2, v2
-            moved = off_target(ptz.pose(), {k: v for k, v in res.target.items() if k in ("pan", "tilt", "zoom")})
+            moved = off_target(ptz.pose(), {k: v for k, v in res.target.items() if k in ("pan", "tilt", "zoom")},
+                               getattr(ptz, "tolerance", None))
             if not moved:
                 break
             redone = True                       # someone moved the camera meanwhile: take it again

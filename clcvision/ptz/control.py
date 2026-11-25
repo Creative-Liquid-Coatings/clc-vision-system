@@ -47,6 +47,11 @@ GRAB_TIMEOUT_MS = 2000
 FOCUS_STABLE = 0.06          # two frames whose sharpness agrees this closely: focus has stopped moving
 NOISE_MARGIN = 1.7           # "still" = change below STILL_LEVEL or below this many times the quietest pair seen
 FOCUS_WAIT_S = 3.0           # longest wait for the focus read-back after a focus command
+# Coarse echo read-back (2026-11-25, lane PTZ2): some heads (the ValueHD over DirectShow) report Pan/Tilt as the last
+# command rounded to an internal grid (5/3 deg) instead of the live motor position, and only start moving 0.6-0.9 s
+# after the command. Such a read-back cannot confirm arrival: the picture must (frames taken after the measured delay).
+ECHO_TOL = 1.01              # pan/tilt units: the real echo of an integer command is at most 1 unit off (-21 -> -20)
+ECHO_DELAY_S = 0.9           # command-to-motion delay assumed for an echo head whose delay was not measured
 
 
 def thumbnail(img: np.ndarray) -> np.ndarray:
@@ -131,16 +136,78 @@ def usable(frame: Frame | None) -> bool:
 
 
 class FeaturePtz:
-    """PtzControl over a Backend."""
+    """PtzControl over a Backend.
+
+    Read-back mode (self.readback): "live" (the camera reports where its motors are: arrival is confirmed by the
+    read-back), "echo" (it reports the command, maybe rounded to a coarse grid: arrival is confirmed by the picture
+    only, using frames taken at least delay_s after the command) or None (not known yet: treated as live, and switched
+    to echo when the camera proves it - a read-back on target right after a long move, or a picture that is still with
+    a read-back a grid step off that a resend does not change). Calibration measures both (model.motion).
+    """
 
     def __init__(self, serial: str, backend: Backend, *, home: dict[str, Any] | None = None,
-                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.perf_counter) -> None:
+                 sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.perf_counter,
+                 motion: dict[str, Any] | None = None) -> None:
         self.serial = serial
         self.backend = backend
         self._home = dict(home or {})
         self._sleep = sleep
         self._clock = clock
         self._ranges: dict[str, Any] | None = None
+        self.readback: str | None = None
+        self.delay_s: float | None = None
+        self.last_pose: dict[str, Any] = {}
+        self._last_cmd: dict[str, float] = {}
+        self._cmd_wall = 0.0                 # wall time of the last command that should move something
+        self._moving_cmd = False             # the last command changed a target (a move is expected)
+        self.stats: dict[str, int] = {"moves": 0, "early_frames": 0, "echo_settles": 0, "resends": 0, "timeouts": 0}
+        if motion:
+            self.set_motion(motion)
+
+    # ------------------------------------------------------------------ motion behaviour (measured / known)
+    def set_motion(self, motion: dict[str, Any] | None) -> None:
+        """Apply a measured or known motion behaviour: {"readback": "live"|"echo", "delay_s": seconds}."""
+        motion = motion or {}
+        if motion.get("readback") in ("live", "echo"):
+            self.readback = str(motion["readback"])
+        if motion.get("delay_s") is not None:
+            try:
+                self.delay_s = max(0.0, min(5.0, float(motion["delay_s"])))
+            except (TypeError, ValueError):
+                pass
+
+    def motion(self) -> dict[str, Any]:
+        return {"readback": self.readback, "delay_s": self.delay_s, "min_wait_s": round(self.min_wait_s(), 3)}
+
+    def min_wait_s(self) -> float:
+        """How long after a command the picture may still show the old view (frames before that never count)."""
+        if self.delay_s is not None:
+            return self.delay_s
+        return ECHO_DELAY_S if self.readback == "echo" else 0.0
+
+    def tolerance(self, axis: str) -> float:
+        if self.readback == "echo" and axis in ("pan", "tilt"):
+            return max(TOLERANCE[axis], ECHO_TOL)
+        return TOLERANCE[axis]
+
+    def _learn_from_write(self, target: dict[str, Any], back: dict[str, Any], before: dict[str, float]) -> None:
+        """A read-back already on target right after a long pan/tilt command cannot be a live motor position."""
+        if self.readback is not None or not isinstance(back, dict):
+            return
+        for axis in ("pan", "tilt"):
+            if axis not in target or before.get(axis) is None:
+                continue
+            got = back.get(AXES[axis])
+            if isinstance(got, dict):
+                got = got.get("value")
+            try:
+                got_f = float(got)
+            except (TypeError, ValueError):
+                continue
+            if abs(float(target[axis]) - float(before[axis])) >= 3.0 and abs(got_f - float(target[axis])) <= ECHO_TOL:
+                self.readback = "echo"
+                log.info("camera %s: pan/tilt read-back is an echo of the command (settling by picture)", self.serial)
+                return
 
     # ------------------------------------------------------------------ state
     def ranges(self, refresh: bool = False) -> dict[str, Any]:
@@ -168,6 +235,7 @@ class FeaturePtz:
             out[axis] = float(c["value"]) if c.get("value") is not None else None
         f = ctl.get("Focus") or {}
         out["autofocus"] = bool(f.get("auto")) if f else None
+        self.last_pose = dict(out)
         return out
 
     def clamp(self, axis: str, value: float) -> float:
@@ -203,7 +271,24 @@ class FeaturePtz:
             feats.setdefault("FocusAuto", "Off")
             feats["Focus"] = int(v) if float(v).is_integer() else v
         if feats:
-            self.backend.write(feats)
+            before = dict(self._last_cmd)
+            if self.readback is None and any(a in target and a not in before for a in ("pan", "tilt")):
+                try:                    # first move: where the head says it is now (to learn the read-back kind)
+                    now = self.pose()
+                    before.update({a: float(now[a]) for a in ("pan", "tilt") if now.get(a) is not None
+                                   and a not in before})
+                except Exception:  # noqa: BLE001 - learning only
+                    pass
+            moving = any(a in target and before.get(a) != float(target[a]) for a in ("pan", "tilt", "zoom"))
+            t_wall = time.time()
+            back = self.backend.write(feats)
+            if moving:
+                self._cmd_wall = t_wall
+            self._moving_cmd = moving
+            self._learn_from_write(target, back, before)
+            for a in ("pan", "tilt", "zoom", "focus"):
+                if a in target:
+                    self._last_cmd[a] = float(target[a])
         return target
 
     def move(self, *, pan: float | None = None, tilt: float | None = None, zoom: float | None = None,
@@ -215,21 +300,49 @@ class FeaturePtz:
             return MoveResult(pose=self.pose(), target=target, settled=False, settle_ms=0.0, frames=0)
         return self.settle(target, timeout_s=timeout_s, t0=t0)
 
+    def frame_taken(self, frame: Frame) -> float:
+        """Wall-clock time a frame was taken: its timestamp (or now) minus the backend's known picture latency."""
+        lat = float(getattr(self.backend, "latency_s", 0.0) or 0.0)
+        meta = getattr(frame, "meta", None) or {}
+        split = meta.get("split") if isinstance(meta, dict) else None
+        if isinstance(split, dict) and split.get("taken_s") is not None:
+            return float(split["taken_s"])
+        now = time.time()
+        ts = float(getattr(frame, "timestamp_ns", 0) or 0) / 1e9
+        if ts and abs(ts - now) < 3600.0 and ts <= now + 1.0:
+            return ts - lat
+        return now - lat
+
     def settle(self, target: dict[str, Any], *, timeout_s: float = 10.0, t0: float | None = None) -> MoveResult:
-        """Wait until the picture is still and the camera reports the target position (bounded)."""
+        """Wait until the picture is still and the camera reports the target position (bounded).
+
+        Frames taken before the command-to-motion delay (min_wait_s) never count as still: a head that starts moving
+        late would otherwise look settled before it moved. With an echo read-back the position check accepts the
+        echo (within ECHO_TOL), so the picture decides."""
         t0 = self._clock() if t0 is None else t0
         deadline = t0 + max(0.1, float(timeout_s))
+        ready_at = self._cmd_wall + self.min_wait_s() if self._moving_cmd else 0.0
         prev: np.ndarray | None = None
         still = frames = resent = 0
         floor = float("inf")          # the quietest frame pair so far ~ the sensor noise once the camera stops
         last: Frame | None = None
         pose: dict[str, Any] = {}
+        before_resend: dict[str, Any] | None = None
+        self.stats["moves"] += 1
         while True:
             frame = self.backend.grab(GRAB_TIMEOUT_MS)
             frames += 1
             if usable(frame):
                 last = frame
                 th = thumbnail(frame.image)
+                if ready_at and self.frame_taken(frame) < ready_at:
+                    self.stats["early_frames"] += 1          # from before the head can have moved: not evidence
+                    prev, still = th, 0
+                    if self._clock() > deadline:
+                        pose = self.pose()
+                        self.stats["timeouts"] += 1
+                        return MoveResult(pose, target, False, (self._clock() - t0) * 1000.0, frames, resent, last)
+                    continue
                 if prev is not None:
                     c = change(th, prev)
                     floor = min(floor, c)
@@ -239,15 +352,31 @@ class FeaturePtz:
                 prev, still = None, 0
             if still >= STILL_FRAMES:
                 pose = self.pose()
-                missed = off_target(pose, target)
+                missed = off_target(pose, target, self.tolerance)
                 if not missed:
+                    if self.readback == "echo":
+                        self.stats["echo_settles"] += 1
+                    return MoveResult(pose, target, True, (self._clock() - t0) * 1000.0, frames, resent, last)
+                if (resent and before_resend is not None and self.readback != "live"
+                        and set(missed) <= {"pan", "tilt"}
+                        and all(abs(float(pose[a]) - float(target[a])) <= ECHO_TOL for a in missed)
+                        and all(pose.get(a) == before_resend.get(a) for a in missed)):
+                    # still picture, read-back a grid step off and unchanged by a resend: a coarse echo, not a stall
+                    self.readback = "echo"
+                    self.stats["echo_settles"] += 1
+                    log.info("camera %s: coarse pan/tilt read-back detected (%s)", self.serial, missed)
                     return MoveResult(pose, target, True, (self._clock() - t0) * 1000.0, frames, resent, last)
                 if resent == 0:            # stopped short (or another client moved it): send once more
                     resent += 1
+                    self.stats["resends"] += 1
+                    before_resend = dict(pose)
                     self.command(**{k: v for k, v in target.items() if k in ("pan", "tilt", "zoom", "focus")})
+                    if self._moving_cmd:
+                        ready_at = self._cmd_wall + self.min_wait_s()
                 still, prev = 0, None
             if self._clock() > deadline:
                 pose = pose or self.pose()
+                self.stats["timeouts"] += 1
                 return MoveResult(pose, target, False, (self._clock() - t0) * 1000.0, frames, resent, last)
 
     def home(self, *, wait: bool = True, timeout_s: float = 12.0) -> MoveResult:
@@ -341,7 +470,8 @@ class FeaturePtz:
         return best[0], best[1], best[2], curve
 
 
-def off_target(pose: dict[str, Any], target: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
+def off_target(pose: dict[str, Any], target: dict[str, Any],
+               tolerance: Callable[[str], float] | None = None) -> dict[str, tuple[Any, Any]]:
     out: dict[str, tuple[Any, Any]] = {}
     for axis, want in target.items():
         if axis not in TOLERANCE:
@@ -349,8 +479,9 @@ def off_target(pose: dict[str, Any], target: dict[str, Any]) -> dict[str, tuple[
         if axis == "focus" and target.get("autofocus"):
             continue
         got = pose.get(axis)
+        tol = tolerance(axis) if tolerance else TOLERANCE[axis]
         try:
-            if abs(float(got) - float(want)) > TOLERANCE[axis]:
+            if abs(float(got) - float(want)) > tol:
                 out[axis] = (want, got)
         except (TypeError, ValueError):
             out[axis] = (want, got)

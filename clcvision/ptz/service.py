@@ -114,6 +114,9 @@ class PtzService:
         if ctl is None:
             raise ServiceError("not-ptz", f"Camera {serial} cannot pan, tilt or zoom.",
                                "Inspect deeply still works: a fixed camera uses its full-resolution picture.")
+        saved = PtzModel.load(self.folder, serial)
+        if saved is not None and saved.motion:
+            ctl.set_motion(saved.motion)          # measured (calibration) or known: delay, echo read-back
         with self._lock:
             self._controls[serial] = ctl
         return ctl
@@ -226,6 +229,9 @@ class PtzService:
                 from .visca import PAN_DEG_PER_UNIT, TILT_DEG_PER_UNIT
                 m.pan_deg_per_unit, m.tilt_deg_per_unit = PAN_DEG_PER_UNIT, TILT_DEG_PER_UNIT
                 m.notes.append("VISCA units: 0.066 deg (pan) / 0.068 deg (tilt) per unit, from the original app.")
+                m.motion = {}
+            if m.motion:
+                ctl.set_motion(m.motion)
         with self._lock:
             self._models[serial] = m
         return m
@@ -235,6 +241,15 @@ class PtzService:
         with self._lock:
             self._models[m.serial] = m
             self._caps.pop(m.serial, None)
+            ctl = self._controls.get(m.serial)
+        if ctl is not None and m.motion:
+            ctl.set_motion(m.motion)
+        link = split.link_for(self.folder, m.serial)
+        delay = (m.motion or {}).get("delay_s")
+        if link and delay is not None and (m.motion or {}).get("measured"):
+            # a linked camera keeps its measured delay in ptz/links.json too (the split backend's fresh-frame rule)
+            split.save_link(self.folder, m.serial, {**link, "settle_s": round(float(delay), 3),
+                                                     "measured": (m.motion or {}).get("measured")})
 
     # ------------------------------------------------------------------ guards
     def bound_roles(self, serial: str) -> list[str]:
