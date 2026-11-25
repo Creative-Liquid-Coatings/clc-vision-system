@@ -47,7 +47,7 @@ def test_draft_from_inspect_opens_on_its_capture(made):
     client, ctx, cid, out = made
     data = client.get(f"/api/studio/programs/{out['number']}", headers=ENG).json()
     image_id = data["source_image_id"]
-    assert image_id
+    assert image_id and image_id == out["source_image_id"]      # copied (audited) by Make program (lane FIX2)
     meta = ctx.library.get(image_id)
     assert meta.get("collection", SOURCE_COLLECTION) == SOURCE_COLLECTION
     assert cid in (meta.get("filename") or image_id)
@@ -68,6 +68,9 @@ def test_resources_source_capture_is_the_contract_for_the_wizard(made):
     wizard.resources = {**(wizard.resources or {}), "source_capture": cid2}
     saved = ctx.programs.save_draft(wizard, "Eve")
     data = client.get(f"/api/studio/programs/{saved.number}", headers=ENG).json()
+    # lane FIX2 (QA3-B #9): the read names the capture but does not copy; Studio asks for the copy explicitly
+    assert data["source_capture_id"] == cid2 and data["source_image_id"] is None
+    data = client.post(f"/api/studio/programs/{saved.number}/source-image", headers=ENG).json()
     assert cid2 in ctx.library.get(data["source_image_id"]).get("filename", data["source_image_id"])
 
 

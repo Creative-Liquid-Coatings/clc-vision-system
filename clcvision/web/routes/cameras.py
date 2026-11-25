@@ -129,7 +129,16 @@ def overview(request: Request) -> dict[str, Any]:
 
 # ---------------------------------------------------------------------- one-click camera switcher (lane FIX item 11)
 _KIND = {"uvc": "usb", "gige": "gige", "pylon": "gige", "gentl": "gige", "netcam": "ip", "onvif": "ip",
-         "insight": "insight", "folder": "folder", "ptzsim": "usb", "synthetic": "test", "replay": "test"}
+         "insight": "insight", "folder": "folder", "ptzsim": "test", "synthetic": "test", "replay": "test"}
+
+
+def _lost_text(ctx: Any, serial: str) -> str | None:
+    """'lost - reconnecting' while the reconnect watch has this camera as lost (QA3-B #12: the chip stayed green)."""
+    try:
+        from ...fleet import reconnect
+        return "lost - reconnecting" if reconnect.lost_reason(ctx.fleet, serial) else None
+    except Exception:  # noqa: BLE001 - the chip still shows the binding
+        return None
 
 
 def _device_rows(ctx: Any) -> list[dict[str, Any]]:
@@ -146,8 +155,11 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
         held = c.get("held") if isinstance(c.get("held"), dict) else None
         details = c.get("details") or {}
         relay = isinstance(details.get("url"), str) and bool(usbbusy.relay_host(details["url"]))
+        lost = _lost_text(ctx, serial) if b else None
         if not present:
             status, text = "absent", "not connected"
+        elif lost:
+            status, text = "lost", f"used for {b.get('role')}; {lost}"
         elif held and not c.get("open"):
             status, text = "held", "in use by another program on this PC"
         elif b:
@@ -161,7 +173,7 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
                      "status_text": ("relay of a camera on this PC; " + text) if relay else text,
                      "role": b.get("role") if b else None, "size": c.get("last_size") or details.get("max_resolution"),
                      "strength": idn.get("strength")})
-    order = {"bound": 0, "ready": 0, "held": 1, "absent": 2}
+    order = {"bound": 0, "lost": 0, "ready": 0, "held": 1, "absent": 2}
     rows.sort(key=lambda r: (order.get(r["status"], 3), r["relay"], str(r["name"]).lower()))
     return rows
 

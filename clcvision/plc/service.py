@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any
 
 from ..runtime.services import ServiceError
@@ -135,31 +136,51 @@ class PlcServiceImpl:
             raise ServiceError("test-panel-production", "The PLC test panel works in Test mode only.",
                                "Switch the station to Test mode on the Run page, or let the line PLC drive the station.")
         v = self.virtual
+        message = ""
         if action == "start":
             v.start(threaded=True)
+            message = "PLC test panel running: it owns the PLC outputs and sends the PLC heartbeat."
         elif action == "stop":
             v.stop()
+            message = "PLC test panel stopped: the PLC outputs are released."
         elif action in ("heartbeat_on", "heartbeat_off"):
             v.heartbeat(action == "heartbeat_on")
+            message = "PLC heartbeat on." if action == "heartbeat_on" else \
+                "PLC heartbeat off: the station goes NOT READY (PLC heartbeat lost)."
         elif action == "load":
             if "number" not in kw:
-                raise ServiceError("bad-request", "load needs a program number.", "Enter the program number.")
+                raise ServiceError("bad-request", "Enter the program number to load.", "Type it in the Program box.")
             v.load(int(kw["number"]), kw.get("signature"))
+            message = self._wait_outcome("load", self._load_wait_s(),
+                                         f"Load of No.{int(kw['number']):03d} requested; the answer is in the "
+                                         "handshake trace.")
         elif action == "trigger":
-            v.trigger(kw.get("part_seq"), kw.get("variant"))
+            seq = v.trigger(kw.get("part_seq"), kw.get("variant"))
+            message = self._wait_outcome("trigger", 1.0, f"Part {seq} triggered; the result is in the handshake "
+                                                         "trace.")
         elif action == "ack":
             v.ack()
+            message = "Result acknowledged."
         elif action == "reset":
             v.reset()
+            message = "Power-up reset: every pending request is cleared."
         elif action == "fault_reset":
             v.fault_reset()
+            message = "Fault reset sent."
         elif action == "challenge":
             v.challenge(kw.get("part"), bool(kw.get("enable", True)))
+            message = (f"Challenge requested for {str(kw.get('part')).strip()}." if kw.get("enable", True)
+                       else "Challenge mode off.")
         elif action in ("inhibit", "release_inhibit"):
-            v.inhibit(action == "inhibit" and bool(kw.get("on", True)))
+            on = action == "inhibit" and bool(kw.get("on", True))
+            v.inhibit(on)
+            message = "Triggers inhibited (TriggerEnable off)." if on else "Triggers enabled."
         elif action in ("test_mode", "offline", "buffer"):
             flag = {"test_mode": "TestMode", "offline": "SetOffline", "buffer": "BufferResultsEnable"}[action]
-            v.set_flag(flag, bool(kw.get("on", True)))
+            on = bool(kw.get("on", True))
+            v.set_flag(flag, on)
+            message = {"TestMode": "PLC test mode", "SetOffline": "Set offline",
+                       "BufferResultsEnable": "Buffered results"}[flag] + (" on." if on else " off.")
         elif action == "auto_ack":
             v.set_auto_ack(bool(kw.get("on", True)))
         elif action == "command":
@@ -169,7 +190,29 @@ class PlcServiceImpl:
         else:
             raise ServiceError("unknown-action", f"Unknown PLC test panel action '{action}'.",
                                "Use one of: " + ", ".join(ACTIONS))
-        return v.state()
+        out = dict(v.state())
+        if message:
+            out["message"] = message
+        return out
+
+    def _load_wait_s(self) -> float:
+        return float(getattr(self.virtual, "_load_timeout", 1.0) or 1.0) + 0.5
+
+    def _wait_outcome(self, what: str, wait_s: float, fallback: str) -> str:
+        """The Load / Trigger outcome in words (QA3-B #17: failures showed only in the trace). Waits while the panel's
+        own scan thread finishes the handshake (bounded); without that thread the fallback text is returned."""
+        fn = getattr(self.virtual, "outcome", None)
+        if not callable(fn):
+            return fallback
+        threaded = getattr(self.virtual, "_thread", None) is not None
+        deadline = time.monotonic() + (max(0.0, wait_s) if threaded else 0.0)
+        while True:
+            got = fn(what)
+            if got.get("done"):
+                return str(got.get("text") or fallback)
+            if time.monotonic() >= deadline:
+                return fallback
+            time.sleep(0.02)
 
     def fault_table(self) -> list[dict[str, Any]]:
         return [f.to_dict() for f in m.FAULT_CODES]

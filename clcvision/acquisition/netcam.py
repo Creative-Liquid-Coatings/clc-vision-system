@@ -365,6 +365,12 @@ class NetCamDriver:
                 details[k] = redact(item[k]) if k == "snapshot_url" else item[k]
         reachable, status = False, "not-detected"
         t0 = time.monotonic()
+        own = _own_service(item["url"])
+        if own:
+            # this station's own web page or PLC (Modbus) port: never probed (an HTTP request on the Modbus port is
+            # logged as an ERROR by the Modbus server and turns Health yellow - QA3)
+            details["error"] = f"this address is {own}, not a camera"
+            return CameraInfo(identity=self._identity(item), reachable=False, status=status, details=details)
         try:
             img = self._probe_rtsp(item) if is_rtsp(item["url"]) else self._probe_http(item, details)
             if img is not None:
@@ -437,6 +443,14 @@ class NetCamDriver:
                               shown_url=redact(item["url"]))
         return NetCamHandle(self._identity(item), item["url"], item["name"], item["fps"], user=item.get("user", ""),
                             password=item.get("password", ""))
+
+
+def _own_service(url: str) -> str | None:
+    try:
+        from ..fleet.usbbusy import own_service
+    except ImportError:  # pragma: no cover - the fleet package is always there in the app
+        return None
+    return own_service(url)
 
 
 def _default_name(url: str) -> str:

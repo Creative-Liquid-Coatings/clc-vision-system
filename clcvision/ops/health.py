@@ -283,9 +283,10 @@ def collect(ctx: Any, ops: Any, app: Any = None, *, detail: bool = True) -> dict
         if c["state"] == "lost":
             since = c.get("lost_since")
             long_lost = since is not None and time.time() - float(since) > 60
+            why = reconnect_words(c.get("error"))
             problem("red" if long_lost else "yellow", "Camera",
-                    f"{c['name']} ({c['role']}) is not working: {c.get('error') or 'reconnecting'}",
-                    c.get("action") or "Check cable and power; the station reconnects by itself.")
+                    f"{c['name']} ({c['role']}) is not working: {why}.",
+                    c.get("action") or lost_action(c.get("error")))
     plc = _section(errors, "plc", lambda: plc_view(ctx.plc.snapshot()))
     out["plc"] = ({k: plc.get(k) for k in ("connection", "heartbeat", "owner", "fault", "online", "mode")}
                   if isinstance(plc, dict) else None)
@@ -326,10 +327,30 @@ def collect(ctx: Any, ops: Any, app: Any = None, *, detail: bool = True) -> dict
     return out
 
 
+def reconnect_words(error: Any) -> str:
+    from ..fleet.reconnect import plain_reason
+    return plain_reason(error) if error else "reconnecting"
+
+
+def lost_action(error: Any) -> str:
+    from ..fleet.reconnect import lost_action as action
+    return action(error)
+
+
+# "GET ", "POST", "HEAD", "PUT ", "OPTI" as the Modbus server prints them: a web client knocked on the PLC port
+_HTTP_ON_MODBUS = ("0x47 0x45 0x54 0x20", "0x50 0x4f 0x53 0x54", "0x48 0x45 0x41 0x44", "0x50 0x55 0x54 0x20",
+                   "0x4f 0x50 0x54 0x49")
+
+
 def _noise(e: dict[str, Any]) -> bool:
-    """Windows asyncio reports a browser that closed its connection as an ERROR; it is listed, not alarmed on."""
+    """Windows asyncio reports a browser that closed its connection as an ERROR; it is listed, not alarmed on.
+    The same for a web request that reached the station's Modbus (PLC) port: the Modbus server logs it as "Invalid
+    Modbus protocol id" with the HTTP bytes; it is not a PLC or station fault (QA3: Health turned yellow)."""
     msg = str(e.get("message") or "")
-    return e.get("logger") == "asyncio" and ("_call_connection_lost" in msg or "ConnectionResetError" in msg)
+    if e.get("logger") == "asyncio" and ("_call_connection_lost" in msg or "ConnectionResetError" in msg):
+        return True
+    low = msg.lower()
+    return "invalid modbus protocol id" in low and any(h in low for h in _HTTP_ON_MODBUS)
 
 
 def _level(problems: list[dict[str, str]]) -> str:

@@ -74,13 +74,24 @@ def default_features(info: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in features.items() if k not in drop}
 
 
+AUTOMATIC_SOURCES = {"bound": "taken from the camera when it was bound to this station",
+                     "first open": "taken from the camera when this station first opened it"}
+
+
 def default_view(entry: dict[str, Any] | None) -> dict[str, Any] | None:
-    """What the Cameras page shows about a station default (JSON-ready)."""
+    """What the Cameras page shows about a station default (JSON-ready). "made" tells how it came about: "automatic"
+    (taken from the camera when it was bound / first opened - nobody pressed Save) or "saved" (Save as station
+    default by a user); "how" is that in words (QA3-B #26: an automatic default was shown as "saved by CaseyB")."""
     if not isinstance(entry, dict):
         return None
     feats = dict(entry.get("features") or {})
-    return {"features": feats, "count": len(feats), "saved_at": entry.get("saved_at"), "by": entry.get("by"),
-            "source": entry.get("source"), "pending": bool(entry.get("pending")) and not feats}
+    source = entry.get("source")
+    automatic = source in AUTOMATIC_SOURCES
+    by = entry.get("by")
+    how = AUTOMATIC_SOURCES[source] if automatic else (f"saved by {by}" if by else "saved")
+    return {"features": feats, "count": len(feats), "saved_at": entry.get("saved_at"), "by": by,
+            "source": source, "made": "automatic" if automatic else "saved", "how": how,
+            "pending": bool(entry.get("pending")) and not feats}
 
 
 class StationDefaultsMixin:

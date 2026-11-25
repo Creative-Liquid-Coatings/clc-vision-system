@@ -116,7 +116,8 @@ def test_a_model_saved_before_the_usable_range_gets_it_from_its_camera_type():
 def test_panorama_around_the_current_view_is_about_three_pictures_wide_and_stays_usable():
     m = default_model("UVC-c21475e86b", RANGES, 1920, 1080, name="HD Camera")
     (pa, pb), (ta, tb) = around_view(m, {"pan": 20.0, "tilt": -40.0}, 0.0)
-    assert pa < 20.0 < pb and abs((pb - pa) - 3 * m.hfov(0.0)) < 1.0
+    # lane FIX2 (QA3-B #6): centres span two picture steps (3 pictures across, 30 % overlap): about 2.4 views wide
+    assert pa < 20.0 < pb and abs((pb - pa) - 2 * 0.7 * m.hfov(0.0)) < 1.0
     assert ta == -50.0 and tb > -40.0                                       # clamped at the camera's base
     assert len(plan_panorama(m, 0.0, (pa, pb), (ta, tb))) < len(plan_panorama(m, 0.0, None, None))
 

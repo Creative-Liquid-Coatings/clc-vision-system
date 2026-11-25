@@ -440,7 +440,9 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
   // program's exposure / size / gain never stays on the camera for the next one: real Cognex, 2026-11-25).
   const defNote = el("div", { class: "small muted live-default" }, "");
   const showDefault = (d) => {
-    defNote.textContent = d && d.count ? "Station default: " + d.count + " settings, saved " + (d.saved_at ? new Date(d.saved_at).toLocaleString(undefined, { hour12: false }) : "") + (d.by ? " by " + d.by : "") + "." :
+    // QA3-B #26: an automatic default (taken when the camera was bound) is not shown as "saved by <user>"
+    const when = d && d.saved_at ? " " + new Date(d.saved_at).toLocaleString(undefined, { hour12: false }) : "";
+    defNote.textContent = d && d.count ? "Station default: " + d.count + " settings, " + (d.how || (d.by ? "saved by " + d.by : "saved")) + when + "." :
       "No station default yet: programs without camera settings leave the camera as it is.";
   };
   api("GET", "/api/cameras/" + enc + "/station-default", undefined, { quiet: true }).then((x) => showDefault(x.station_default)).catch(() => showDefault(null));

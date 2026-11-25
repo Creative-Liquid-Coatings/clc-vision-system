@@ -528,6 +528,16 @@ class UVCStreamHandle:
         return {"pixel_format": fourcc, "width": int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
                 "height": int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), "fps": float(self._cap.get(cv2.CAP_PROP_FPS))}
 
+    def liveness(self) -> dict[str, Any]:
+        """What the stream says about itself, for the camera lost / back watch (fleet/reconnect.py prefers this public
+        method to reading the handle's private fields - lane OPS request 3)."""
+        with self._cond:
+            img_ns, error, reconnects = self._img_ns, self._error, self._reconnects
+        age = round(max(0.0, time.time() - img_ns / 1e9), 2) if img_ns > 0 else None
+        return {"fps": self.measured_fps(), "last_frame_age_s": age, "error": error or None,
+                "reconnects": reconnects, "streaming": not self._closed,
+                "control_lost": str(getattr(getattr(self, "camera", None), "control_lost", None) or "") or None}
+
     def measured_fps(self) -> float | None:
         with self._cond:
             arr = list(self._arrivals)

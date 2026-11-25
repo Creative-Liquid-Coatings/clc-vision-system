@@ -144,6 +144,12 @@ class CameraSourcesMixin:
                       extra: dict[str, Any] | None = None, event: str = "fleet.ipcam_added",
                       replace: bool = False) -> dict[str, Any]:
         driver = self._driver_or_fail("netcam", "IP camera")
+        from . import usbbusy
+        own = usbbusy.own_service(url)
+        if own:
+            raise ServiceError("own-address", f"This address is {own}, not a camera.",
+                               "Enter the camera's own address (its IP and port), for example "
+                               "rtsp://192.168.1.50:554/stream1.")
         if not replace:
             from ..acquisition.netcam import split_credentials
             clean = split_credentials(url)[0]
@@ -177,8 +183,13 @@ class CameraSourcesMixin:
                 raise ServiceError("onvif-login", "The camera refused the user name or password.",
                                    "Check the user name and password (an ONVIF user may have to be created on the "
                                    "camera's web page first).") from exc
-            raise ServiceError("onvif-failed", f"No ONVIF answer from {address}: {plain_error(exc)}",
-                               "Check the address and that ONVIF is switched on in the camera's web page.") from exc
+            why = plain_error(exc)
+            text = (why[:1].upper() + why[1:]) if why.lower().startswith("no onvif answer") else \
+                f"No ONVIF answer from {address}: {why}"
+            raise ServiceError("onvif-failed", text.rstrip(".") + ".",
+                               "Check the address and that ONVIF is switched on in the camera's web page. If the "
+                               "camera uses another port, enter the full address http://IP:PORT/onvif/device_service, "
+                               "or use Find cameras > Log in and add.") from exc
         profiles = desc["profiles"]
         chosen = next((p for p in profiles if p["token"] == profile), None) if profile else desc["best"]
         if chosen is None or not (chosen.get("stream_uri") or chosen.get("snapshot_uri")):
@@ -391,7 +402,9 @@ class CameraSourcesMixin:
             if fmt:
                 w, h = int(fmt.get("width") or 0), int(fmt.get("height") or 0)
                 fps = float(fmt.get("fps") or 0)
-                sub = str(fmt.get("subtype") or fmt.get("fourcc") or "").upper()
+                # the USB driver reports the mode as pixel_format: MJPG is compressed, so it is not counted as raw
+                # video (QA3-B #14: a webcam at 1920x1080 MJPG was told it needs a USB 3 port)
+                sub = str(fmt.get("pixel_format") or fmt.get("subtype") or fmt.get("fourcc") or "").upper()
                 mbps = w * h * fps * _BYTES_PER_PIXEL.get(sub, 2.0) / 1e6
                 c.append(_check("Mode", "ok", f"{w}x{h} @ {fps:g} fps {sub}".strip()))
                 verdict = "ok" if mbps < 30 else ("warn" if mbps < 300 else "bad")

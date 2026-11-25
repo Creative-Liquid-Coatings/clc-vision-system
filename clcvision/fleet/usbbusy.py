@@ -69,6 +69,36 @@ def relay_host(url: str) -> str | None:
     return f"{host}:{port}" if port else host
 
 
+def own_ports() -> dict[int, str]:
+    """The TCP ports this station itself listens on (its web server and its PLC / Modbus server): an IP camera address
+    on this PC with one of these ports is the station itself, never a camera, and is never probed (QA3: a probe of the
+    Modbus port logged "Invalid Modbus protocol id" as an ERROR and turned Health yellow)."""
+    import os
+    out: dict[int, str] = {}
+    for env, default, what in (("CLCV_PORT", "8780", "this station's own web page"),
+                               ("CLCV_MODBUS_PORT", "1502", "this station's own PLC (Modbus) port")):
+        try:
+            port = int(os.environ.get(env, default) or 0)
+        except ValueError:
+            continue
+        if port > 0:
+            out.setdefault(port, what)
+    return out
+
+
+def own_service(url: str) -> str | None:
+    """'this station's own web page' / '... PLC (Modbus) port' when the URL points at a port of this station on this
+    PC, else None."""
+    if not relay_host(url):
+        return None
+    try:
+        parts = urlsplit(str(url or ""))
+        port = parts.port or {"http": 80, "https": 443, "rtsp": 554}.get((parts.scheme or "").lower())
+    except ValueError:
+        return None
+    return own_ports().get(int(port)) if port else None
+
+
 def is_local_relay(driver_id: str | None, details: dict[str, Any] | None) -> str | None:
     if driver_id != "netcam":
         return None

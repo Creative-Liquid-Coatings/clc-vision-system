@@ -28,6 +28,20 @@ from .interface import InterfaceEngine
 OWNER = "virtual"
 
 
+def _fault_words(code: Any) -> str:
+    """The station's fault code in words ("" for none / unknown)."""
+    try:
+        n = int(code or 0)
+    except (TypeError, ValueError):
+        return ""
+    if not n:
+        return ""
+    try:
+        return f"{m.fault(n).text.rstrip('.')} (fault {n})"
+    except Exception:  # noqa: BLE001 - an unknown code is shown as a number
+        return f"fault {n}"
+
+
 class VirtualPLC:
     """CompactLogix + AOI simulation. Drive it with start(threaded=True) or call scan() yourself (tests)."""
 
@@ -59,6 +73,10 @@ class VirtualPLC:
         self._fr_rearm = 0                 # scans until FaultReset is raised again (0 = idle)
         self._last_toggle: bool | None = None
         self._results: deque[dict[str, Any]] = deque(maxlen=20)
+        # outcome of the last Load / Trigger in words, for the PLC test panel's message (QA3-B #17: failures showed
+        # only in the trace): {"seq": n, "done": bool, "ok": bool, "text": str}
+        self._last_load: dict[str, Any] = {"seq": 0, "done": True, "ok": True, "text": ""}
+        self._last_trigger: dict[str, Any] = {"seq": 0, "done": True, "ok": True, "text": ""}
         self._last_cmd: dict[str, Any] | None = None
         self._pulses: dict[str, int] = {}
         self._thread: threading.Thread | None = None
@@ -167,8 +185,14 @@ class VirtualPLC:
                 if self._pending:
                     self._pending.pop()
                 self._event("trigger refused", f"MissedTrigger after {waited} ms: part {self._part_seq} rejected")
+                why = _fault_words(inp.get("FaultCode"))
+                self._outcome(self._last_trigger, False,
+                              f"Part {self._part_seq} was not inspected: the station refused the trigger"
+                              + (f" ({why})" if why else " (is it ready, with a program loaded?)") + ".")
             else:
                 self._event("trigger acknowledged", f"TriggerAck after {waited} ms", self._part_seq)
+                self._outcome(self._last_trigger, True, f"Part {self._part_seq} triggered: the station took the "
+                                                        f"picture after {waited:g} ms.")
             self._trigger_t = None
         elif now - self._trigger_t > self._ack_timeout:
             self._v["Trigger"] = False
@@ -176,6 +200,9 @@ class VirtualPLC:
             if self._pending:
                 self._pending.pop()
             self._fault(1204, "TriggerAck not received within 200 ms: part rejected")
+            self._outcome(self._last_trigger, False, f"Part {self._part_seq} was not inspected: the station did not "
+                                                     "acknowledge the trigger within 200 ms (fault 1204). Press "
+                                                     "Fault reset, then trigger again.")
 
     def _scan_load(self, inp: dict[str, Any], now: float) -> None:
         if not self._v.get("ProgramLoadReq") or self._load_t is None:
@@ -186,25 +213,38 @@ class VirtualPLC:
             self._load_t = None
             echo_n, echo_sig = inp["ActiveProgramNumber"], inp["ActiveProgramSignature"]
             approved = self._approved.get(number)
+            no = f"No.{number:03d}"
             if echo_n != number:
                 self._fault(3001, f"requested program {number}, device reports {echo_n}")
+                self._outcome(self._last_load, False, f"{no} was not loaded: the station reports No.{echo_n:03d} "
+                                                      "(fault 3001).")
             elif approved is None:
                 self._approved[number] = echo_sig
                 self._event("signature learned", f"program {number}: {format_signature(echo_sig)} (teach-in)")
+                self._outcome(self._last_load, True, f"{no} rev {inp['ActiveProgramRevision']} loaded.")
             elif approved != echo_sig:
                 self._fault(3003, f"program {number}: echo {format_signature(echo_sig)} != approved "
                                   f"{format_signature(approved)}; triggers inhibited")
+                self._outcome(self._last_load, False, f"{no} loaded, but its signature is not the approved one "
+                                                      "(fault 3003): triggers are inhibited.")
             else:
                 self._event("program verified", f"program {number} rev {inp['ActiveProgramRevision']} "
                                                 f"{format_signature(echo_sig)}")
+                self._outcome(self._last_load, True, f"{no} rev {inp['ActiveProgramRevision']} loaded and verified.")
         elif inp["ProgramLoadFailed"]:
             self._v["ProgramLoadReq"] = False
             self._load_t = None
             self._event("program load failed", f"program {number}: FaultCode {inp['FaultCode']}")
+            why = _fault_words(inp.get("FaultCode"))
+            self._outcome(self._last_load, False, f"No.{number:03d} was not loaded"
+                          + (f": {why}" if why else ": the station refused it (does it have an approved revision?)")
+                          + ".")
         elif now - self._load_t > self._load_timeout:
             self._v["ProgramLoadReq"] = False
             self._load_t = None
             self._fault(3006, f"program {number}: no Done/Failed within {self._load_timeout:g} s")
+            self._outcome(self._last_load, False, f"No.{number:03d} was not loaded: the station did not answer "
+                                                  f"within {self._load_timeout:g} s (fault 3006).")
 
     def _scan_result(self, inp: dict[str, Any]) -> None:
         if self._v.get("ResultAck") and not inp["ResultValid"]:
@@ -234,6 +274,20 @@ class VirtualPLC:
         if self._auto_ack:
             self._v["ResultAck"] = True
 
+    @staticmethod
+    def _outcome(box: dict[str, Any], ok: bool, text: str) -> None:
+        box.update(done=True, ok=bool(ok), text=text)
+
+    @staticmethod
+    def _begin(box: dict[str, Any]) -> int:
+        box.update(seq=int(box.get("seq", 0)) + 1, done=False, ok=True, text="")
+        return int(box["seq"])
+
+    def outcome(self, what: str) -> dict[str, Any]:
+        """The last Load ("load") or Trigger ("trigger") outcome: {seq, done, ok, text}."""
+        with self._lock:
+            return dict(self._last_load if what == "load" else self._last_trigger)
+
     # ------------------------------------------------------------------ operator actions
     def heartbeat(self, on: bool) -> None:
         with self._lock:
@@ -247,6 +301,7 @@ class VirtualPLC:
                 self._approved[int(number)] = m.to_int32(signature)
             self._v.update(ProgramNumberReq=int(number), ProgramLoadReq=True)
             self._load_t = self._mono()
+            self._begin(self._last_load)
             self._event("load requested", f"program {number}", int(number))
             self._write()
 
@@ -263,6 +318,7 @@ class VirtualPLC:
             self._pending.append(self._part_seq)
             self._v.update(PartSeq=self._part_seq, Trigger=True)
             self._trigger_t = self._mono()
+            self._begin(self._last_trigger)
             self._event("trigger", f"part {self._part_seq}", self._part_seq)
             self._write()
             return self._part_seq
@@ -304,7 +360,11 @@ class VirtualPLC:
             self._require_running()
             number = part if isinstance(part, int) else part_number(str(part or ""))
             if enable and number is None:
-                raise ServiceError("bad-part", f"Challenge part {part!r} has no number.", "Use e.g. CH-101 or 101.")
+                if part is None or not str(part).strip():
+                    raise ServiceError("bad-part", "Enter the challenge part number (for example CH-101).",
+                                       "Type it in the Challenge part box, then press Request challenge.")
+                raise ServiceError("bad-part", f"\"{str(part).strip()}\" is not a challenge part number.",
+                                   "Enter it as CH-101 or 101.")
             self._v.update(ChallengeMode=bool(enable), ChallengePartID=int(number or 0))
             self._event("challenge mode", f"part {part}" if enable else "off", int(bool(enable)))
             self._write()

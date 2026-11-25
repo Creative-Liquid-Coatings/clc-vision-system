@@ -364,5 +364,9 @@ def make_program_route(body: MakeProgramBody, request: Request) -> dict[str, Any
            {"capture_id": body.capture_id, "number": num, "revision": rev, "tools": [t.id for t in prog.tools],
             "source_run": report["source_run"]["total"], "dropped": [d["id"] for d in report["dropped"]]})
     get_captures(ctx).update(body.capture_id, extra={"program": {"number": num, "revision": rev}})
+    # Studio works on library pictures: the source picture is copied now, in the open - labelled in the library and
+    # audited as studio.source_copied - instead of silently when the program is first opened (QA3-B #9)
+    from .studio import source_image_id
+    image_id = source_image_id(ctx, saved, user["name"], copy=True, cid=body.capture_id)
     return {"number": num, "revision": rev, "url": f"/programs/{num}/studio?rev={rev}", "state": "draft",
-            "report": report, "warnings": warnings}
+            "report": report, "warnings": warnings, "source_image_id": image_id}
