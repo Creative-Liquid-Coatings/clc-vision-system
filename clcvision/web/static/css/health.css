@@ -28,6 +28,13 @@
 .hl-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--muted); }
 .hl-form label.chk { flex-direction: row; align-items: center; gap: 8px; color: var(--text); }
 .hl-form input[type=number], .hl-form input[type=text], .hl-form input[type=time] { min-height: 36px; }
+/* FIX2: technicians see the settings as values, not as boxes they could type in (the inputs are disabled) */
+.hl-form.hl-ro input:disabled { background: transparent; border-color: transparent; padding-left: 0; color: var(--text); opacity: 1;
+  cursor: default; -webkit-text-fill-color: var(--text); font-variant-numeric: tabular-nums; }
+.hl-form.hl-ro input[type=checkbox]:disabled { opacity: .7; }
+.hl-form.hl-ro input[type=time]::-webkit-calendar-picker-indicator { display: none; }
+.hl-form.hl-ro input[type=number] { appearance: textfield; }
+.hl-form.hl-ro input::-webkit-inner-spin-button, .hl-form.hl-ro input::-webkit-outer-spin-button { display: none; }
 .hl-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .hl-err td.msg { white-space: normal; word-break: break-word; }
 .hl-changes { display: flex; flex-direction: column; gap: 8px; max-height: 52vh; overflow: auto; }

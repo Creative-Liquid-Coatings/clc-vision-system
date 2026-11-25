@@ -18,7 +18,7 @@ def _get(ctx: AppContext, number: int, revision: int | None) -> Program:
     try:
         return ctx.programs.get(number, revision)
     except (KeyError, LookupError) as exc:
-        raise not_found(f"Program {number} revision {revision} does not exist.") from exc
+        raise not_found(f"Program No.{number:03d} revision {revision} does not exist.") from exc
 
 
 @router.get("")
@@ -60,7 +60,7 @@ def revisions(number: int, request: Request) -> dict[str, Any]:
     try:
         revs = ctx.programs.revisions(number)
     except (KeyError, LookupError) as exc:
-        raise not_found(f"Program {number} does not exist.") from exc
+        raise not_found(f"Program No.{number:03d} does not exist.") from exc
     return {"items": [program_summary(p, active) for p in sorted(revs, key=lambda p: -p.revision)]}
 
 

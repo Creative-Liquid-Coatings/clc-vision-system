@@ -36,7 +36,7 @@ from ...runtime.services import ServiceError
 from ..deps import get_ctx, render
 from ._common import log, program_or_none, require_at_least, role_at_least, station_id
 from ._imaging import draw_overlays, encode_jpeg, read_image_file
-from ._views import result_view
+from ._views import jsonable, result_view
 
 THUMB_W = 360
 
@@ -161,7 +161,33 @@ def summary(request: Request, period: str = "this_shift", since: str | None = No
     svc, window, f = _resolve(request, period, since, until, program, revision, flag, camera)
     rep = svc.report(window, f)
     rep["options"] = svc.options(window)
+    names = camera_names(get_ctx(request))
+    for cam in rep["options"].get("cameras") or []:     # FIX2: the camera filter showed the serial only
+        if isinstance(cam, dict) and names.get(str(cam.get("serial"))):
+            cam["name"] = names[str(cam["serial"])]
     return rep
+
+
+def camera_names(ctx: Any) -> dict[str, str]:
+    """serial -> the name people know the camera by (device name, else the camera's own id, else its model)."""
+    out: dict[str, str] = {}
+    try:
+        cams = jsonable(ctx.fleet.cameras()) or []
+    except Exception:   # noqa: BLE001 - names are a nicety; the filter still works with serials
+        return out
+    for cam in cams:
+        if not isinstance(cam, dict):
+            continue
+        ident = cam.get("identity") or {}
+        serial = str(cam.get("serial") or ident.get("serial") or "")
+        if not serial:
+            continue
+        for name in (cam.get("name"), (cam.get("details") or {}).get("name"), ident.get("user_id"),
+                     cam.get("model"), ident.get("model")):
+            if name and str(name).strip() and str(name).strip() != serial:
+                out[serial] = str(name).strip()
+                break
+    return out
 
 
 @router.get("/api/reports/value")

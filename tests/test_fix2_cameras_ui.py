@@ -93,3 +93,21 @@ def test_moves_with_lists_only_cameras_that_move(app):
     r = client.get("/api/ptz/links")
     if r.status_code == 200:                              # the fake station may have no PTZ service
         assert all("ptz" in c for c in r.json()["cameras"])
+
+# ------------------------------------------------------------------ QA3-B #19, polish: mode switch and No.NNN texts
+def test_switching_to_production_names_the_trial_it_ends():
+    js = _js_run()
+    assert "This ends the trial of No." in js and 'confirmBox("Switch to Production mode"' in js
+    assert "!confirm(" not in js.split("async function setMode")[1].split("async function doTrigger")[0]
+
+
+def test_camera_and_make_program_errors_use_no_nnn():
+    from pathlib import Path as _P
+    routes = _P(__file__).resolve().parents[1] / "clcvision" / "web" / "routes"
+    for name in ("cameras.py", "inspect_map.py"):
+        assert 'f"Program {' not in (routes / name).read_text(encoding="utf-8"), name
+
+
+def _js_run() -> str:
+    return (JS / "page-run.js").read_text(encoding="utf-8")
+

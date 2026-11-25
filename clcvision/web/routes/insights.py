@@ -31,7 +31,7 @@ from ...runtime.services import ServiceError
 from ..deps import current_user, get_ctx, render
 from ._common import not_found, program_or_none, require_at_least, role_at_least
 from ._imaging import BytesLRU, read_image_file
-from .results import get_result
+from .results import get_result, missing_text
 
 router = APIRouter()
 
@@ -145,7 +145,7 @@ def api_failure_crop(inspection_id: int, tool_id: str, request: Request) -> Resp
         path = (result.evidence or {}).get(role) if role else None
         img = read_image_file(path) if path else None
         if img is None:
-            raise not_found(f"Evidence image of inspection {inspection_id} is missing or unreadable.")
+            raise not_found(missing_text(ctx, result, role or "main"))
         crop = crop_image(img, result, program, tool_id)
         if crop is None:
             raise not_found(f"Tool '{tool_id}' has no region on record in inspection {inspection_id}.")
@@ -161,7 +161,7 @@ def api_baselines(request: Request, program: int = Query(..., ge=0), revision: i
     ctx = get_ctx(request)
     prog = _program_for(ctx, program, revision)
     if prog is None:
-        raise not_found(f"Program {program} not found.")
+        raise not_found(f"Program No.{program:03d} not found.")
     return _strip(_baselines(ctx, prog, limit))
 
 
@@ -186,7 +186,7 @@ def api_program_report(request: Request, number: int = Query(..., ge=0), revisio
     ctx = get_ctx(request)
     prog = _program_for(ctx, number, revision)
     if prog is None:
-        raise not_found(f"Program {number} not found.")
+        raise not_found(f"Program No.{number:03d} not found.")
     return program_report(prog, load_results(ctx.station, number, limit=limit))
 
 
@@ -255,7 +255,7 @@ def api_identify(request: Request, body: dict[str, Any] = Body(default_factory=d
             if img is not None:
                 image[r] = img
         if not image:
-            raise not_found(f"Evidence image of inspection {result.inspection_id} is missing or unreadable.")
+            raise not_found(missing_text(ctx, result, role or roles[0]))
         source = {"result_id": result.inspection_id, "roles": sorted(image)}
     if role and not isinstance(image, dict):
         image = {role: image}
@@ -302,10 +302,34 @@ def why_latest_page(request: Request) -> HTMLResponse:
     return render(request, "why.html", page="results", title="Why it failed", inspection_id="latest")
 
 
+# FIX2: the page title fits the result (a CHALLENGE PASS page was titled "Why it failed"); page-why.js uses the same words
+WHY_TITLES = {"OK": "Why it passed", "CHALLENGE_PASS": "Challenge part caught: what was found",
+              "CHALLENGE_FAIL": "Why the challenge part was missed", "NOT_EVALUATED": "Why it was not judged",
+              "TIMEOUT": "Why it was not finished", "ABORTED": "Why it was not finished", "NONE": "Why no check ran",
+              "TEST": "Test result explained"}
+
+
+def why_title(total_name: str | None) -> str:
+    return WHY_TITLES.get(str(total_name or ""), "Why it failed")
+
+
 @router.get("/why/{inspection_id}", response_class=HTMLResponse, include_in_schema=False)
-def why_page(inspection_id: int, request: Request) -> HTMLResponse:
-    return render(request, "why.html", page="results", title=f"Why inspection {inspection_id} failed",
-                  inspection_id=inspection_id)
+def why_page(inspection_id: str, request: Request) -> HTMLResponse:
+    if not inspection_id.strip().isdigit():          # FIX2: /why/abc showed the raw 422 JSON
+        resp = render(request, "error.html", page="results", title="No such inspection", status=404,
+                      message=f"There is no inspection '{inspection_id[:40]}'. Inspection numbers are whole numbers, "
+                              "for example /why/10042: open it from Results.")
+        resp.status_code = 404
+        return resp
+    number = int(inspection_id)
+    total = None
+    try:
+        total = TotalStatus(get_ctx(request).station.result(number).total).name
+    except Exception:   # noqa: BLE001 - unknown id: the page itself says so
+        total = None
+    heading = why_title(total)
+    title = f"{heading} - inspection {number}" if total else f"Why inspection {number} failed"
+    return render(request, "why.html", page="results", title=title, heading=heading, inspection_id=number)
 
 
 @router.get("/insights", response_class=HTMLResponse, include_in_schema=False)

@@ -442,7 +442,7 @@ def auto_save(body: SaveBody, request: Request) -> dict[str, Any]:
     from .studio import _next_number, _revisions, program_problems
     number = body.number or _next_number(ctx)
     if body.number and _revisions(ctx, number):
-        raise ServiceError("program-exists", f"Program {number} already exists.",
+        raise ServiceError("program-exists", f"Program No.{int(number):03d} already exists.",
                            "Leave the number empty to take the next free one, or pick another number.")
     raw = {**raw, "number": int(number)}
     if body.name.strip():

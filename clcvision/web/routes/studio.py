@@ -392,12 +392,12 @@ def _load_program(ctx: AppContext, number: int, revision: int | None) -> Program
     if revision is None:
         revs = _revisions(ctx, number)
         if not revs:
-            raise ServiceError("not-found", f"Program {number} does not exist.",
+            raise ServiceError("not-found", f"Program No.{number:03d} does not exist.",
                                "Open the Programs page or create a new program.")
         return max(revs, key=lambda p: p.revision)
     found = _stored_or_none(ctx, number, revision)
     if found is None:
-        raise ServiceError("not-found", f"Program {number} revision {revision} does not exist.",
+        raise ServiceError("not-found", f"Program No.{number:03d} revision {revision} does not exist.",
                            "Pick an existing revision in the revision selector.")
     return found
 
@@ -799,7 +799,7 @@ def studio_save(request: Request, body: dict[str, Any] = Body(...)) -> JSONRespo
     else:
         stored = _stored_or_none(ctx, program.number, program.revision)
         if stored is None:
-            raise ServiceError("not-found", f"Program {program.number} revision {program.revision} does not exist.",
+            raise ServiceError("not-found", f"Program No.{program.number:03d} revision {program.revision} does not exist.",
                                "Use New program to create a program.")
         base = body.get("base_sha256")
         if stored.state == "draft" and isinstance(base, str) and base and stored.content_sha256() != base:
@@ -809,7 +809,7 @@ def studio_save(request: Request, body: dict[str, Any] = Body(...)) -> JSONRespo
             newer = [p for p in _revisions(ctx, program.number) if p.revision > stored.revision and p.state == "draft"]
             if newer:
                 raise ServiceError("draft-exists", f"Revision {newer[0].revision} is already an open draft of "
-                                                   f"program {program.number}.",
+                                                   f"program No.{program.number:03d}.",
                                    "Open that draft (revision selector) instead of editing an older revision.")
         program = program.model_copy(update={k: getattr(stored, k)
                                              for k in ("state", "author", "approved_by", "approved_at")})
@@ -981,7 +981,7 @@ def studio_approve(request: Request, number: int, revision: int) -> JSONResponse
     ctx = get_ctx(request)
     program = ctx.programs.get(number, revision)
     if _same_person(program.author, user["name"]):
-        raise ServiceError("self-approval", f"{user['name']} is the author of program {number} revision {revision} "
+        raise ServiceError("self-approval", f"{user['name']} is the author of program No.{number:03d} revision {revision} "
                                             "and cannot approve it.",
                            "Ask a different quality approver to review and approve it (separation of duties).")
     return _json(program_payload(ctx, user, ctx.programs.approve(number, revision, user["name"])))
@@ -1004,12 +1004,12 @@ def studio_diff(request: Request, number: int, a: int | None = None, b: int | No
     ctx = get_ctx(request)
     revs = sorted(p.revision for p in _revisions(ctx, number))
     if not revs:
-        raise ServiceError("not-found", f"Program {number} does not exist.", "Save the program first.")
+        raise ServiceError("not-found", f"Program No.{number:03d} does not exist.", "Save the program first.")
     b = revs[-1] if b is None else b
     if a is None:
         earlier = [r for r in revs if r < b]
         if not earlier:
-            raise ServiceError("no-previous-revision", f"Revision {b} is the first revision of program {number}.",
+            raise ServiceError("no-previous-revision", f"Revision {b} is the first revision of program No.{number:03d}.",
                                "There is nothing to compare yet.")
         a = earlier[-1]
     pa, pb = ctx.programs.get(number, a), ctx.programs.get(number, b)

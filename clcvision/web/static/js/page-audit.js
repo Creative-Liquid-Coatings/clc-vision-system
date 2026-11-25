@@ -4,6 +4,21 @@ import { can, empty, errorBox, mount, card, table, button, act } from "/static/j
 
 const root = document.getElementById("root");
 
+// Audit details in words: {"part":"CH-100","inspection_id":10050} -> "part CH-100, inspection 10050" (raw JSON stays in the tooltip).
+export function detailsText(d) {
+  if (d === null || d === undefined) return "";
+  if (typeof d !== "object") return String(d);
+  const word = (k) => String(k).replace(/_id$/, "").replace(/_/g, " ").trim();
+  const val = (v) => {
+    if (v === null || v === undefined || v === "") return "-";
+    if (typeof v === "boolean") return v ? "yes" : "no";
+    if (Array.isArray(v)) return v.length ? v.map(val).join(" / ") : "none";
+    if (typeof v === "object") return "(" + detailsText(v) + ")";
+    return String(v);
+  };
+  return Object.keys(d).map((k) => word(k) + " " + val(d[k])).join(", ");
+}
+
 function chainCard(c) {
   const ok = c.ok === true;
   return el("div", { class: "banner " + (ok ? "info" : "ng"), role: ok ? null : "alert" },
@@ -25,7 +40,7 @@ async function load() {
       { label: "Time", cls: "nowrap", render: (e) => fmtTime(e.at || e.ts) },
       { label: "Event", render: (e) => el("strong", {}, e.event) },
       { label: "User", render: (e) => e.user },
-      { label: "Details", cls: "wrap", render: (e) => el("code", {}, JSON.stringify(e.details || {})) },
+      { label: "Details", cls: "wrap", render: (e) => el("span", { class: "audit-details", title: JSON.stringify(e.details || {}) }, detailsText(e.details || {}) || "-") },
       { label: "Hash", render: (e) => el("span", { class: "hash", title: e.hash || "" }, (e.hash || "").slice(0, 12)) },
     ], res.events, { empty: empty("No audit events yet.") }))));
   } catch (err) { mount(root, errorBox(err, load)); }

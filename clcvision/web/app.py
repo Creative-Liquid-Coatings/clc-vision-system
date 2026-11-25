@@ -83,7 +83,11 @@ def create_app(ctx: AppContext, *, version: str = "") -> FastAPI:
 
     app.state.route_errors = _include_routers(app)
     _install_error_handlers(app)
-    app.include_router(_shell_router())
+    # GET /api/health belongs to routes/health.py (lane OPS); the shell only answers it when that module failed to
+    # import, so the watchdog and route_errors keep working without a second handler for the same path (lane FIX2,
+    # lane OPS request: "Duplicate Operation ID" warning).
+    has_health = ("GET", "/api/health") in app.state.route_paths
+    app.include_router(_shell_router(health_fallback=not has_health))
     return app
 
 
@@ -94,6 +98,8 @@ def _include_routers(app: FastAPI) -> list[dict[str, str]]:
     UI down: the Run screen must stay available when, say, a studio module has a bug.
     """
     errors: list[dict[str, str]] = []
+    paths: set[tuple[str, str]] = set()          # (method, path) of every mounted route (app.router wraps them lazily)
+    app.state.route_paths = paths
     for info in sorted(pkgutil.iter_modules(routes_pkg.__path__), key=lambda m: m.name):
         if info.name.startswith("_"):
             continue
@@ -107,6 +113,9 @@ def _include_routers(app: FastAPI) -> list[dict[str, str]]:
         router = getattr(module, "router", None)
         if isinstance(router, APIRouter):
             app.include_router(router)
+            for r in router.routes:
+                for method in getattr(r, "methods", None) or ():
+                    paths.add((method, str(router.prefix or "") + str(getattr(r, "path", ""))))
     return errors
 
 
@@ -150,19 +159,20 @@ def _install_error_handlers(app: FastAPI) -> None:
 
 
 # ---------------------------------------------------------------- shell endpoints
-def _shell_router() -> APIRouter:
+def _shell_router(health_fallback: bool = False) -> APIRouter:
     router = APIRouter()
 
     @router.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
         return RedirectResponse("/run", status_code=307)
 
-    @router.get("/api/health")
-    def health(request: Request) -> dict[str, Any]:
-        errors = list(request.app.state.route_errors)
-        return {"ok": not errors, "status": "degraded" if errors else "ok", "version": request.app.version,
-                "station_id": station_id(get_ctx(request)), "route_errors": errors,
-                "time": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+    if health_fallback:
+        @router.get("/api/health")
+        def health(request: Request) -> dict[str, Any]:
+            errors = list(request.app.state.route_errors)
+            return {"ok": not errors, "status": "degraded" if errors else "ok", "version": request.app.version,
+                    "station_id": station_id(get_ctx(request)), "route_errors": errors,
+                    "time": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
 
     @router.get("/api/me")
     def me(request: Request) -> dict[str, Any]:

@@ -6,6 +6,12 @@ import { empty, errorBox, mount, card, table } from "/static/js/ui.js";
 const root = document.getElementById("root");
 const id = root.dataset.inspectionId;
 
+// FIX2: the heading fits the result (a CHALLENGE PASS was titled "Why it failed"); same words as insights.py WHY_TITLES
+export const WHY_TITLES = { OK: "Why it passed", CHALLENGE_PASS: "Challenge part caught: what was found",
+  CHALLENGE_FAIL: "Why the challenge part was missed", NOT_EVALUATED: "Why it was not judged", TIMEOUT: "Why it was not finished",
+  ABORTED: "Why it was not finished", NONE: "Why no check ran", TEST: "Test result explained" };
+export function whyTitle(totalName) { return WHY_TITLES[totalName] || "Why it failed"; }
+
 function num(v, unit) { return v === null || v === undefined ? "-" : fmtNum(v) + (unit ? " " + unit : ""); }
 
 function limits(c) {
@@ -55,6 +61,9 @@ function failing(item) {
 function render(r) {
   const tile = { OK: "ok", CHALLENGE_PASS: "ok", NOT_EVALUATED: "ne", TEST: "warn", NONE: "nr" }[r.total_name] || "ng";
   const ident = r.identification;
+  const h1 = document.getElementById("why-title");
+  if (h1) h1.textContent = whyTitle(r.total_name);
+  document.title = whyTitle(r.total_name) + " - inspection " + r.id + " - Creative Liquid Coatings Vision System";
   mount(root, el("div", { class: "stack" },
     el("div", { class: "card" }, el("div", { class: "row wrap" },
       el("span", { class: "tile " + tile, style: { fontSize: "26px", padding: "8px 18px" } }, r.total_name.replaceAll("_", " ")),

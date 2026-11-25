@@ -24,6 +24,31 @@ export function localSpan(a, b) {
   return x.slice(0, 10) === y.slice(0, 10) && x.length > 10 ? x + " to " + y.slice(11) : x + " to " + y;
 }
 
+// FIX2: the camera filter showed the serial only ("UVC-c21475e86b (label, main, sticker)"): name first, then the serial
+export function cameraLabel(c) {
+  const roles = (c.roles || []).length ? " (" + c.roles.join(", ") + ")" : "";
+  return (c.name && c.name !== c.serial ? c.name + " - " + c.serial : c.serial) + roles;
+}
+
+// FIX2: a wrong custom range offered "Retry" and kept the old subtitle: say what is wrong before asking the station
+export function rangeProblem(since, until) {
+  if (!since && !until) return "Pick a From and a To time.";
+  if (!since) return "Pick a From time.";
+  if (!until) return "Pick a To time.";
+  const a = new Date(since), b = new Date(until);
+  if (isNaN(a) || isNaN(b)) return "From or To is not a date and time.";
+  if (b <= a) return "To (" + String(until).replace("T", " ") + ") is not after From (" + String(since).replace("T", " ") + "): pick a To time after the From time.";
+  if (b - a > 400 * 86400000) return "The range is longer than 400 days: pick a shorter range.";
+  return "";
+}
+
+function setSub(text, bad) {
+  const sub = document.getElementById("rp-sub");
+  if (!sub) return;
+  sub.textContent = text;
+  sub.classList.toggle("rp-sub-bad", !!bad);
+}
+
 function query(extra) {
   const p = new URLSearchParams();
   const q = state.q;
@@ -77,13 +102,20 @@ function filterBar(opts) {
   const progs = [["", "All programs"]].concat((opts.programs || []).map((p) => [p.program + ":" + p.revision, progRev(p.program, p.revision) + "  (" + p.count + ")"]));
   const progVal = q.program === "" ? "" : q.program + ":" + q.revision;
   if (progVal && !progs.some((p) => p[0] === progVal)) progs.push([progVal, progRev(q.program, q.revision === "" ? null : q.revision) + "  (0)"]);
-  const cams = [["", "All cameras"]].concat((opts.cameras || []).map((c) => [c.serial, c.serial + " (" + c.roles.join(", ") + ")"]));
+  const cams = [["", "All cameras"]].concat((opts.cameras || []).map((c) => [c.serial, cameraLabel(c)]));
   if (q.camera && !cams.some((c) => c[0] === q.camera)) cams.push([q.camera, q.camera]);
   const since = el("input", { type: "datetime-local", value: q.since, "aria-label": "From" });
   const until = el("input", { type: "datetime-local", value: q.until, "aria-label": "To" });
+  const rangeMsg = el("div", { class: "rp-range-err", role: "alert", hidden: true });
   const custom = el("div", { class: "rp-custom", hidden: q.period !== "custom" },
     el("label", { class: "f" }, "From", since), el("label", { class: "f" }, "To", until),
-    button("Show", () => { q.since = since.value; q.until = until.value; load(); }, { kind: "primary" }));
+    button("Show", () => {
+      const bad = rangeProblem(since.value, until.value);
+      rangeMsg.textContent = bad; rangeMsg.hidden = !bad;
+      [since, until].forEach((x) => x.setAttribute("aria-invalid", bad ? "true" : "false"));
+      if (bad) { setSub("Custom range not valid: " + bad, true); return; }
+      q.since = since.value; q.until = until.value; load();
+    }, { kind: "primary" }), rangeMsg);
   const exp = el("div", { class: "rp-exports" },
     el("a", { class: "btn", href: "/api/reports/results.csv?" + query(), download: "", title: "One row per result with every measured value" }, "Results CSV"),
     el("a", { class: "btn", href: "/api/reports/summary.csv?" + query(), download: "", title: "KPI, NG causes, Cp / Cpk table and hours" }, "Summary CSV"),
@@ -391,7 +423,7 @@ function render() {
   if (!r) return;
   const span = localSpan(r.period.start_local, r.period.end_local);
   const said = /\d\d:\d\d/.test(r.period.label) && r.period.label.includes(span.slice(11, 16));   // shift / custom labels carry their times
-  document.getElementById("rp-sub").textContent = r.period.label + "  |  " + (said ? "" : span + " ") + "(" + r.timezone + ")  |  " + r.filters.flag_label;
+  setSub(r.period.label + "  |  " + (said ? "" : span + " ") + "(" + r.timezone + ")  |  " + r.filters.flag_label, false);
   mount(root,
     filterBar(r.options || {}),
     kpis(r),
@@ -419,7 +451,15 @@ async function load() {
     render();
   } catch (err) {
     if (my !== state.seq) return;
-    mount(root, state.cfg ? filterBar((state.rep && state.rep.options) || {}) : null, errorBox(err, load));
+    const bar = state.cfg ? filterBar((state.rep && state.rep.options) || {}) : null;
+    if (err && err.code === "reports_bad_input") {   // a wrong period or filter: retrying the same request cannot help
+      setSub("No report: " + err.message, true);
+      mount(root, bar, el("div", { class: "err-box", role: "alert" }, el("strong", {}, err.message),
+        err.action ? el("span", { class: "action" }, err.action) : null));
+      return;
+    }
+    setSub("Report not loaded", true);
+    mount(root, bar, errorBox(err, load));
   } finally { root.removeAttribute("aria-busy"); }
 }
 

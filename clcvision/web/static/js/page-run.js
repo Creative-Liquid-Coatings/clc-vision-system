@@ -30,6 +30,7 @@ let progs = null;         // GET /api/programs (the program picker in the run ba
 let pickKey = "";         // the picker is rebuilt only when its content changes, so an open list is not closed
 let pickNode = null;
 let switching = false;    // a trial switch is being sent
+let modeBusy = false;     // FIX2: a mode change is being sent: no software trigger until the station answers
 let pickList = [];        // the choices the picker shows (number, revision, name, state)
 let asking = false;       // the "Put ... on trial?" question is open
 let view = "last";        // "last": follow the newest result; "live": camera image; "hist": a result picked in the filmstrip
@@ -887,10 +888,11 @@ function updateTrigger(st, busy) {
   const noProg = !st.active_program;
   const why = busy ? "An inspection is running."
     : !tech ? needRole("technician")
+    : modeBusy ? "Switching the mode..."
     : noProg ? "No program loaded yet: set up a part first."
     : st.mode !== "test" ? "The software trigger works in Test mode; in Production mode the PLC triggers."
     : "";
-  if (!changed("trigger", [busy, why].join("|"))) return;
+  if (!changed("trigger", [busy, why].join("|"))) return;   // why includes modeBusy
   b.querySelector(".tg-l").textContent = busy ? "Inspecting..." : "Trigger";
   b.classList.toggle("is-busy", busy);
   if (tech) b.disabled = !!why;
@@ -1061,6 +1063,19 @@ function liveWhy(st) {
   return "";
 }
 
+// Image toolbar time: a result of today shows the time only and an older one "11-24 16:50", so the date no longer
+// gives way (was cut to "11/25/2026, 16:..." at 1366); the full date and time stay in the tooltip.
+export function barTime(iso, now = new Date()) {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (isNaN(d)) return String(iso);
+  const p2 = (n) => String(n).padStart(2, "0");
+  const t = p2(d.getHours()) + ":" + p2(d.getMinutes()) + ":" + p2(d.getSeconds());
+  if (d.toDateString() === now.toDateString()) return t;
+  const day = p2(d.getMonth() + 1) + "-" + p2(d.getDate());
+  return (d.getFullYear() === now.getFullYear() ? day : d.getFullYear() + "-" + day) + " " + t.slice(0, 5);
+}
+
 function updateViewBar(st, r) {
   const imgs = (r && r.images) || [];
   const lw = liveWhy(st);
@@ -1071,7 +1086,7 @@ function updateViewBar(st, r) {
     info.push(el("span", { class: "rv-live" }, el("i", { class: "rec" }), "LIVE"), el("span", { class: "muted small", id: "rv-livemsg" }, "camera " + (role || "main")));
   } else if (r) {
     info.push(badge(r.total_name), el("a", { class: "rv-id tnum", href: "/results/" + r.id, title: "Evidence record" }, "#" + r.id),
-      el("span", { class: "muted small tnum rv-time" }, fmtTime(r.finished_at || r.started_at)), r.is_test ? badge("TEST") : null);
+      el("span", { class: "muted small tnum rv-time", title: fmtTime(r.finished_at || r.started_at) }, barTime(r.finished_at || r.started_at)), r.is_test ? Object.assign(badge("TEST"), { className: "badge " + statusClass("TEST") + " rv-test" }) : null);
     if (view === "hist") info.push(el("span", { class: "rv-histtag" + (holding ? " hold" : "") }, holding ? "NG HOLD" : "HISTORY"));
   } else {
     info.push(el("span", { class: "muted" }, "Last result"));
@@ -1207,10 +1222,17 @@ function updateFilm(recent) {
 // ------------------------------------------------------------------------------------------------ actions
 async function setMode(m, b) {
   if (m !== "production" && status.mode === "production" &&
-      !confirm("Switch to Test mode? The station leaves production: every result becomes a TEST result and never releases a part, and the PLC sees Not Ready for production.")) return;
-  if (m === "production" && status.mode !== "production" &&
-      !confirm("Switch to Production mode? Only the PLC triggers, and only an approved program on a verified industrial camera can pass parts.")) return;
-  const st = await act(b, () => api("POST", "/api/station/mode", { mode: m }), "Mode is now " + (m === "production" ? "Production" : "Test"));
+      !(await confirmBox("Switch to Test mode", "Switch to Test mode? The station leaves production: every result becomes a TEST result and never releases a part, and the PLC sees Not Ready for production.", "Switch to Test"))) return;
+  if (m === "production" && status.mode !== "production") {
+    // QA3-B #19: Production ends a running trial; say which one before it happens
+    const t = status.trial;
+    const trialNote = t ? " This ends the trial of No." + String(t.number).padStart(3, "0") + (t.revision != null ? " rev " + t.revision : "") + ": the station goes back to the production revision." : "";
+    if (!(await confirmBox("Switch to Production mode", "Switch to Production mode? Only the PLC triggers, and only an approved program on a verified industrial camera can pass parts." + trialNote, "Switch to Production"))) return;
+  }
+  modeBusy = true; render();                    // F5 during the switch must not reach the station in the old mode (409)
+  let st = null;
+  try { st = await act(b, () => api("POST", "/api/station/mode", { mode: m }), "Mode is now " + (m === "production" ? "Production" : "Test")); }
+  finally { modeBusy = false; if (!st) render(); }
   if (st) { status = st; data.status = st; window.dispatchEvent(new CustomEvent("clcv:station", { detail: st })); if (m === "production" && view === "live") backToLive(); render(); }
 }
 
@@ -1283,7 +1305,7 @@ async function load() {
 
 document.addEventListener("keydown", (e) => {
   if (e.key !== "F5") return;
-  if (running || (status && status.busy)) { e.preventDefault(); return; }   // never reload in the middle of an inspection
+  if (running || modeBusy || (status && status.busy)) { e.preventDefault(); return; }   // never reload in the middle of an inspection or a mode switch
   const b = document.getElementById("btn-trigger");
   if (b && !b.disabled) { e.preventDefault(); b.click(); }
 });

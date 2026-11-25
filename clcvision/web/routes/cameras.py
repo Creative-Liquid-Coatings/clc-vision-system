@@ -461,7 +461,7 @@ def apply_profile(body: ProfileBody, request: Request) -> dict[str, Any]:
         program = ctx.programs.get(number)
     cam = next((c for c in program.cameras if c.role == role), None)
     if cam is None:
-        raise ServiceError("role_not_in_program", f"Program {program.number} r{program.revision} has no camera role '{role}'.",
+        raise ServiceError("role_not_in_program", f"No.{int(program.number):03d} rev {program.revision} has no camera role '{role}'.",
                            "Pick a role used by the program, or add it in Program Studio.")
     profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
                             strobe=dict(cam.strobe))
@@ -557,7 +557,7 @@ def save_to_program(serial: str, body: SaveSettingsBody, request: Request) -> di
             features[name] = fmt[key]
     program = ctx.programs.get(int(body.program_number))
     if not any(c.role == role for c in program.cameras):
-        raise ServiceError("role_not_in_program", f"Program {program.number} has no camera role '{role}'.",
+        raise ServiceError("role_not_in_program", f"No.{int(program.number):03d} has no camera role '{role}'.",
                            "Add the role in Program Studio or pick another program.")
     cams = [c.model_copy(update={"features": dict(features)}) if c.role == role else c for c in program.cameras]
     saved = ctx.programs.save_draft(program.model_copy(update={"cameras": cams}), user["name"])

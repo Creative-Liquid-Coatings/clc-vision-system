@@ -254,12 +254,13 @@ function settingsCard(info) {
       inputs[k] = () => input.checked;
       return el("label", { class: "chk", for: "set-" + k }, input, labels[k] || k);
     }
-    input = el("input", { type: type, id: "set-" + k, value: s[k] === null || s[k] === undefined ? "" : String(s[k]), disabled: !edit, step: type === "number" ? "any" : null });
+    input = el("input", { type: type, id: "set-" + k, value: s[k] === null || s[k] === undefined ? "" : String(s[k]), disabled: !edit, readonly: edit ? null : "", step: type === "number" ? "any" : null });
     input.addEventListener("focus", () => { editing = true; });
     inputs[k] = () => (type === "number" ? Number(input.value) : input.value);
     return el("label", { for: "set-" + k }, labels[k] || k, input);
   };
-  const form = el("div", { class: "hl-form", id: "hl-settings" },
+  // FIX2: for technicians the disabled inputs still looked editable: read-only values (no box), see health.css .hl-ro
+  const form = el("div", { class: "hl-form" + (edit ? "" : " hl-ro"), id: "hl-settings", "aria-readonly": edit ? null : "true" },
     field("disk_warn_pct", "number"), field("disk_warn_gb", "number"), field("disk_crit_pct", "number"), field("disk_crit_gb", "number"),
     field("keep_ok_days", "number"), field("keep_ng_days", "number"), field("picture_cap_gb", "number"), field("protect_days", "number"),
     field("janitor_minutes", "number"), field("backup_daily", "bool"), field("backup_time", "time"), field("backup_keep", "number"),
@@ -269,7 +270,7 @@ function settingsCard(info) {
     for (const [k, get] of Object.entries(inputs)) changes[k] = get();
     const out = await act(b, () => api("POST", "/api/ops/settings", { changes }), "Settings saved");
     if (out) { editing = false; settingsCache = null; load(true); }
-  }, { kind: "primary" }) : el("span", { class: "muted small" }, "Changing these needs an engineer.");
+  }, { kind: "primary" }) : el("span", { class: "muted small hl-ro-note" }, "Read only: changing these needs an engineer (switch user, top right).");
   return card("Disk, retention and backup settings", form, el("div", { class: "hl-actions" }, save));
 }
 

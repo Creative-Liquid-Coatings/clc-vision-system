@@ -224,6 +224,9 @@ label.f .hint { color: var(--faint); font-size: 11px; }
   .st-step-n { width: 22px; height: 22px; font-size: 12px; }
   .st-edit .btn { padding: 4px 8px; }
 }
+/* FIX2: short step labels below 1500 px ("Position adj.", "Judge / output"); the full label stays in the step panel */
+.st-lbl-s { display: none; }
+@media (max-width: 1500px) { .st-lbl-l { display: none; } .st-lbl-s { display: inline; } }
 .tl-row[draggable="true"] .tl-no { cursor: grab; }
 .st-edit .btn { padding: 4px 10px; min-height: 40px; }
 

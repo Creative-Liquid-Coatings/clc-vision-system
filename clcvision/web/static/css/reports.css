@@ -7,6 +7,12 @@
 .rp-bar select, .rp-bar input { min-height: 36px; }
 .rp-bar .rp-custom { display: flex; gap: 6px; align-items: flex-end; }
 .rp-bar .rp-custom[hidden] { display: none; }
+/* FIX2: what is wrong with a custom range, under From / To; the page subtitle is marked while no report fits it */
+.rp-bar .rp-custom { flex-wrap: wrap; }
+.rp-bar .rp-range-err { flex: 1 0 100%; font-size: 13px; color: var(--ng); }
+.rp-bar .rp-range-err[hidden] { display: none; }
+.rp-bar .rp-custom input[aria-invalid="true"] { border-color: var(--ng); }
+#rp-sub.rp-sub-bad { color: var(--ng); }
 .rp-period-label { font-size: 13px; color: var(--muted); padding: 0 2px; }
 .rp-exports { display: flex; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 
