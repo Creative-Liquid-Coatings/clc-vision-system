@@ -13,6 +13,13 @@ The program (never approved or activated here):
     clip_N                compare.template round the clip (missing / unseated clip = large difference)
     mount_hole_N          presence.area inside the hole (blocked hole = the opening's grey is gone)
     label                 code.read with the expected content (code.find when no code reads on the good part)
+    label_text            text.read of the label's printed words (only when a text reader is installed), expected
+                          text taught from what was read on the good part (part number, else RH / LH, else a word)
+
+Fixed camera (no PTZ model, no shots): every enabled site whose overview picture scale is enough (detail_ok) gets the
+same check on the overview itself (role main, placed with the locator in part mm): clip_N compare.template,
+mount_hole_N presence.area, label code.read (+ label_text). Sites without enough detail are left out of the program
+and listed with the lens / distance advice of the plan (report "left_out_sites").
 
 Every tool is taught on the GOOD part's pictures, its limits set from the measured values with margins, then the
 program is run on the same pictures (verification); a tool that still fails there is left out and listed.
@@ -20,6 +27,7 @@ program is run on the same pictures (verification); a tool that still fails ther
 from __future__ import annotations
 
 import math
+import re
 from typing import Any
 
 import cv2
@@ -40,6 +48,35 @@ from ..scan.build import merge_resources
 from .autoprogram import code_pattern
 
 MAIN = "main"
+NO_TEXT_READER = "label text not checked: no text reader installed"
+HAND_RE = re.compile(r"(?<![A-Z0-9])(RH|LH)(?![A-Z0-9])")
+
+
+def text_reader_available() -> bool:
+    """Is the label text reader (text.read's OCR program) installed on this PC?"""
+    try:
+        from ..tools.text import find_tesseract
+    except ImportError:
+        return False
+    return find_tesseract() is not None
+
+
+def text_expectation(text: str, part_numbers: list[str]) -> tuple[str, str] | None:
+    """(regex, plain words) the label's printed text is checked against, from the text read on the good part: the
+    part number when it was read, else the hand word (RH / LH), else the longest word of 4+ letters / digits."""
+    up = (text or "").upper()
+    flat = re.sub(r"\s+", "", up)
+    for pn in part_numbers:
+        if pn and pn.upper() in flat:
+            return re.escape(pn.upper()), f"the part number {pn}"
+    hands = set(HAND_RE.findall(up))
+    if len(hands) == 1:
+        hand = hands.pop()
+        return f"(?<![A-Z0-9]){hand}(?![A-Z0-9])", f"the hand {hand}"
+    words = sorted({w for w in re.findall(r"[A-Z0-9]{4,}", up)}, key=lambda w: (-len(w), w))
+    if words:
+        return re.escape(words[0]), f"the word {words[0]}"
+    return None
 
 
 def surface_types() -> list[str]:
@@ -185,6 +222,14 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     bx0, by0, bx1, by1 = (float(v) for v in box)
     pad = 0.06 * max(bx1 - bx0, by1 - by0)
     bx0, by0, bx1, by1 = max(0.0, bx0 - pad), max(0.0, by0 - pad), min(w - 1.0, bx1 + pad), min(h - 1.0, by1 + pad)
+    area = (bx1 - bx0) * (by1 - by0)
+    if area > 0.85 * w * h:
+        # a part that fills the picture (a fixed camera close to the part): the locator's search area must stay
+        # below 90 % of the picture, so shrink the box about its centre to 85 %
+        k = math.sqrt(0.85 * w * h / area)
+        mx, my = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+        bx0, bx1 = mx - (mx - bx0) * k, mx + (bx1 - mx) * k
+        by0, by1 = my - (my - by0) * k, my + (by1 - my) * k
     parts = [pn] + ([twin] if twin else [])
     cad_res = {"library": str(cad_folder), "part_numbers": parts, "pose_hints": {pn: ident["pose"]}}
     for alt in ident.get("alternatives") or []:
@@ -259,7 +304,10 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                              "check": "On the visible face", "tool": tid}
     # aimed shots
     by_id = {st["id"]: st for st in sites}
-    ppd_pan, ppd_tilt = plan["overview_px_per_deg"]
+    ppd_pan, ppd_tilt = plan.get("overview_px_per_deg") or (1.0, 1.0)      # a fixed camera's plan has none
+    read_text = text_reader_available()
+    if not read_text:
+        notes.append(NO_TEXT_READER[0].upper() + NO_TEXT_READER[1:] + ".")
     home = plan.get("home") or {}
     over_m = ptz_model.scaled_to(w, h) if ptz_model is not None and (ptz_model.width, ptz_model.height) != (w, h)         else ptz_model
     placements: dict[str, Any] = {}
@@ -358,28 +406,157 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                 row.update({"tool": site_id, "inside_grey": round(gi, 1), "ring_grey": round(gr, 1), "mode": mode})
             else:
                 side_w, side_h = 110.0 * sppm, 70.0 * sppm
-                regex, why = code_pattern(label_content) if label_content else ("", "")
-                prog.tools.append(ToolSpec(
-                    id="label", type="code.read", camera_role=sid, name="Label code", fixture=at,
-                    roi=ROISpec(shape="rect", cx=rel[0], cy=rel[1], w=round(min(side_w, sw), 1),
-                                h=round(min(side_h, sh), 1)),
-                    params={"expected_regex": regex or None, "search": "anywhere"},
-                    reasons=[Reason(code=1, text="Label missing or unreadable", action="Check the label.")]))
-                row.update({"tool": "label", "expected": why})
+                roi = ROISpec(shape="rect", cx=rel[0], cy=rel[1], w=round(min(side_w, sw), 1),
+                              h=round(min(side_h, sh), 1))
+                _label_tools(prog, sid, at, roi, label_content, row, rows, read_text)
             rows[site_id] = row
+    # fixed camera: the per-site checks on the overview itself (no shots)
+    left_out: list[dict[str, Any]] = []
+    if not plan.get("shots") and ptz_model is None:
+        left_out = _fixed_sites(prog, overview, pose, sites, s, imgs, rows, notes, dropped, label_content, read_text)
     # first run: measured values -> limits; then drop what still fails on the good part
-    report = _settle(prog, imgs, notes, dropped, rows)
+    hands = {pn: ident.get("hand") or ""}
+    for alt in ident.get("alternatives") or []:
+        hands.setdefault(alt["part_number"], alt.get("hand") or "")
+    report = _settle(prog, imgs, notes, dropped, rows, part_numbers=parts)
     prog.max_cycle_ms = int(min(120000, max(5000, plan.get("estimate_s", 10) * 1600 + 4000)))
+    if plan.get("shots") or ptz_model is not None:
+        how = f"{len(plan.get('shots') or [])} aimed shots"
+    else:
+        on = sum(1 for st in sites if st.get("enabled", True)) - len(left_out)
+        how = f"fixed camera, {on} site checks on the overview" + (f", {len(left_out)} sites need more detail"
+                                                                    if left_out else "")
     prog.notes = (f"Built by 'Build a full program' from {source or 'an overview'}: {pn} {ident.get('hand') or ''} "
-                  f"seen from side {ident.get('side')}, {len(plan['shots'])} aimed shots. Draft: teach on more good "
+                  f"seen from side {ident.get('side')}, {how}. Draft: teach on more good "
                   "parts and check every limit before approval.")
+    label_texts = report.pop("label_texts", [])
     report.update({"notes": notes, "dropped": dropped, "rows": list(rows.values()), "placements": placements,
-                   "roles": [c.role for c in prog.cameras], "tools": [t.id for t in prog.tools]})
+                   "roles": [c.role for c in prog.cameras], "tools": [t.id for t in prog.tools],
+                   "left_out_sites": left_out, "label_texts": label_texts, "text_reader": read_text,
+                   "hand_check": hand_check(ident, label_texts, hands)})
+    if report["hand_check"].get("agrees") is False:
+        notes.append(report["hand_check"]["text"])
     return prog, report
 
 
+def hand_check(ident: dict[str, Any], texts: list[str], hands: dict[str, str]) -> dict[str, Any]:
+    """What the label read on the good part says about the identified part (identify's label evidence, after the
+    close-ups): {"texts", "says" (part number or None), "agrees" (None = the label names no part), "text"}."""
+    from .auto_cad import text_evidence
+    cands = [{"part_number": k, "hand": v} for k, v in hands.items()]
+    told = text_evidence(texts, cands) if texts and cands else {}
+    pn = ident.get("part_number")
+    if len(told) != 1:
+        return {"texts": texts, "says": None, "agrees": None,
+                "text": "The label read on the part names no part number or hand." if texts else
+                        "No label text was read."}
+    says, why = next(iter(told.items()))
+    if says == pn:
+        sure = "" if ident.get("confident") else " (the picture alone could not tell the hand)"
+        return {"texts": texts, "says": says, "agrees": True,
+                "text": f"{why[0].upper() + why[1:]}: it confirms {pn} {hands.get(pn, '')}{sure}.".replace(" :", ":")}
+    return {"texts": texts, "says": says, "agrees": False,
+            "text": f"{why[0].upper() + why[1:]}, but the part was identified as {pn} {hands.get(pn, '')}: check the "
+                    "part and its hand before saving."}
+
+
+def _label_tools(prog: Program, role: str, fixture: str, roi: ROISpec, label_content: str | None,
+                 row: dict[str, Any], rows: dict[str, dict[str, Any]], read_text: bool) -> None:
+    """The label's checks: code.read (expected content) and, with a text reader, text.read of the printed words
+    (expected text taught in _settle from what is read on the good part)."""
+    regex, why = code_pattern(label_content) if label_content else ("", "")
+    prog.tools.append(ToolSpec(
+        id="label", type="code.read", camera_role=role, name="Label code", fixture=fixture, roi=roi,
+        params={"expected_regex": regex or None, "search": "anywhere"},
+        reasons=[Reason(code=1, text="Label missing or unreadable", action="Check the label.")]))
+    row.update({"tool": "label", "expected": why})
+    if not read_text:
+        return
+    prog.tools.append(ToolSpec(
+        id="label_text", type="text.read", camera_role=role, name="Label text", fixture=fixture,
+        roi=roi.model_copy(deep=True),
+        params={"search": "labels", "orientation": "auto", "pattern": "any", "presence": "required",
+                "max_labels": 2},
+        reasons=[Reason(code=1, text="Label text missing or wrong", action="Check the label (right part, hand).")]))
+    rows["label_text"] = {"id": "label_text", "name": "Label text", "shot": row.get("shot"),
+                          "check": "Printed text as on the good part", "kind": "label", "tool": "label_text"}
+
+
+def _fixed_sites(prog: Program, overview: np.ndarray, pose: Any, sites: list[dict[str, Any]], s: float,
+                 imgs: dict[str, np.ndarray], rows: dict[str, dict[str, Any]], notes: list[str],
+                 dropped: list[dict[str, str]], label_content: str | None, read_text: bool) -> list[dict[str, Any]]:
+    """Fixed camera: per-site tools on the overview (role main, fixture locator, part mm) for every enabled site
+    with enough detail; returns the sites left out for lack of detail, with the plan's lens / distance advice."""
+    left_out: list[dict[str, Any]] = []
+    for st in sites:
+        if not st.get("enabled", True):
+            continue
+        gets, need = float(st.get("px_per_mm") or 0.0), float(st.get("need_px_per_mm") or 0.0)
+        ok = st.get("detail_ok")
+        if ok is None:
+            ok = gets >= need
+        if not ok:
+            k = need / max(gets, 1e-9)
+            advice = st.get("advice") or (f"needs {k:.1f}x more detail: a lens with {k:.1f}x the focal length or the "
+                                          f"camera {1 / k * 100:.0f} % of today's distance from the part")
+            left_out.append({"id": st["id"], "name": st["name"], "kind": st["kind"], "px_per_mm": round(gets, 3),
+                             "need_px_per_mm": round(need, 3), "advice": advice})
+            rows[st["id"]] = {"id": st["id"], "name": st["name"], "shot": "overview", "check": st.get("check", ""),
+                              "kind": st["kind"], "tool": None, "status": "left out", "advice": advice}
+            notes.append(f"{st['name']}: not checked, the overview has too little detail ({advice}).")
+            continue
+        r_px = float(st.get("radius_mm") or 10.0) * gets
+        x, y, found = float(st["x"]), float(st["y"]), False
+        if st["kind"] in ("clip", "hole"):
+            x, y, found = refine_site(overview, x, y, r_px, st["kind"])
+        (cx_mm, cy_mm), = pose.inverse_apply(np.array([[x, y]], np.float64))
+        cx_mm, cy_mm = round(float(cx_mm), 3), round(float(cy_mm), 3)
+        row = {"id": st["id"], "name": st["name"], "shot": "overview", "check": st.get("check", ""),
+               "kind": st["kind"], "overview_px": [round(x, 1), round(y, 1)], "found": bool(found),
+               "offset_px": round(math.hypot(x - float(st["x"]), y - float(st["y"])), 1), "px_per_mm": round(gets, 3)}
+        if st["kind"] == "clip":
+            side = 30.0 * gets
+            prog.tools.append(ToolSpec(
+                id=st["id"], type="compare.template", camera_role=MAIN, name=f"{st['name']} present and seated",
+                fixture="locator", roi=ROISpec(shape="rect", cx=cx_mm, cy=cy_mm, w=round(side / s, 3),
+                                               h=round(side / s, 3)),
+                params={"abs_threshold": 45.0, "var_threshold": 3.0, "segment_px": int(max(6, min(16, side / 5))),
+                        "normalize_mean": True, "min_defect_px": int(max(12, 0.02 * side * side))},
+                limits={"defect_area_px": Limits(hi=round(0.06 * side * side, 1))},
+                reasons=[Reason(code=1, text=f"{st['name']} missing or not seated", action="Fit the clip.")]))
+            if not _teach(prog, st["id"], imgs, notes):
+                _drop(prog, [st["id"]], dropped, "the clip template could not be taught")
+                continue
+            row["tool"] = st["id"]
+        elif st["kind"] == "hole":
+            g = cv2.GaussianBlur(_gray(overview), (0, 0), 1.0)
+            hh, ww = g.shape
+            yy, xx = np.ogrid[:hh, :ww]
+            d2 = (xx - x) ** 2 + (yy - y) ** 2
+            inside = g[d2 <= (0.5 * r_px) ** 2]
+            ring = g[(d2 >= (1.4 * r_px) ** 2) & (d2 <= (2.0 * r_px) ** 2)]
+            gi = float(np.median(inside)) if inside.size else 128.0
+            gr = float(np.median(ring)) if ring.size else 128.0
+            mode = "bright" if gi > gr else "dark"
+            prog.tools.append(ToolSpec(
+                id=st["id"], type="presence.area", camera_role=MAIN, name=f"{st['name']} open", fixture="locator",
+                roi=ROISpec(shape="circle", cx=cx_mm, cy=cy_mm, r=round(max(2.0, 0.55 * r_px) / s, 3)),
+                params={"mode": mode, "threshold": round((gi + gr) / 2.0, 1)},
+                limits={"area_pct": Limits(lo=50.0, unit="%")},
+                reasons=[Reason(code=1, text=f"{st['name']} blocked", action="Clear the hole (flash, plug).")]))
+            row.update({"tool": st["id"], "inside_grey": round(gi, 1), "ring_grey": round(gr, 1), "mode": mode})
+        else:
+            roi = ROISpec(shape="rect", cx=cx_mm, cy=cy_mm, w=round(110.0 * gets / s, 3), h=round(70.0 * gets / s, 3))
+            _label_tools(prog, MAIN, "locator", roi, label_content, row, rows, read_text)
+        rows[st["id"]] = row
+    return left_out
+
+
 def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], dropped: list[dict[str, str]],
-            rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
+            rows: dict[str, dict[str, Any]], part_numbers: list[str] | None = None) -> dict[str, Any]:
+    # ROI units per role: px on the aimed close-ups, mm on the overview (main has nominal_mm_per_px)
+    unit = {c.role: (1.0 / c.nominal_mm_per_px if c.nominal_mm_per_px else 1.0) for c in prog.cameras}
+    label_texts: list[str] = []
     ex = execute(prog, imgs)
     for r in ex.tools:
         t = prog.tool(r.tool_id)
@@ -389,7 +566,8 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
         if t.type == "presence.area" and isinstance(v.get("area_pct"), (int, float)):
             t.limits = {"area_pct": Limits(lo=round(max(5.0, 0.55 * float(v["area_pct"])), 2), unit="%")}
         elif t.type == "compare.template" and isinstance(v.get("defect_area_px"), (int, float)):
-            roi_area = float(t.roi.w * t.roi.h) if t.roi.shape == "rect" else 1000.0
+            px = unit.get(t.camera_role or MAIN, 1.0)
+            roi_area = float(t.roi.w * t.roi.h) * px * px if t.roi.shape == "rect" else 1000.0
             t.limits = {"defect_area_px": Limits(hi=round(max(float(v["defect_area_px"]) * 2.0 + 0.01 * roi_area,
                                                               0.04 * roi_area), 1))}
         elif t.type == "locate.pattern" and isinstance(v.get("score"), (int, float)):
@@ -397,6 +575,19 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
         elif t.type == "color.id" and all(isinstance(v.get(k), (int, float)) for k in ("L", "a", "b")):
             prog.resources["colors"] = [{"name": t.params["expected"], "L": round(float(v["L"]), 3),
                                          "a": round(float(v["a"]), 3), "b": round(float(v["b"]), 3)}]
+        elif t.type == "text.read" and t.params.get("pattern") == "any":
+            text = v.get("texts") or v.get("text")
+            want = text_expectation(text, part_numbers or []) if isinstance(text, str) and text.strip() else None
+            if isinstance(text, str) and text.strip():
+                label_texts.append(text.strip())
+            if want is not None:
+                t.params["pattern"], t.params["expected_regex"] = "regex", want[0]
+                if t.id in rows:
+                    rows[t.id]["expected"] = f"{want[1]} (read on the good part: {text.strip()[:60]})"
+            else:                                   # nothing worth checking was read (no text, or only marks)
+                _drop(prog, [t.id], dropped, "label text not checked: nothing readable on the good part at this "
+                                             "detail")
+                notes.append("Label text not checked: nothing readable on the good part at this detail.")
         elif t.type == "code.read" and r.status == ToolStatus.OK and not t.params.get("expected_regex"):
             text = v.get("text")
             if isinstance(text, str) and text:
@@ -423,6 +614,11 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
             if r.tool_id == "locator":
                 notes.append(f"The locator did not find the part on its own picture ({r.message}).")
                 continue
+            if t.type == "text.read":
+                _drop(prog, [t.id], dropped, "label text not checked: nothing readable on the good part at this "
+                                             "detail")
+                notes.append("Label text not checked: nothing readable on the good part at this detail.")
+                continue
             if t.type == "code.read":
                 # no readable code on the good part: keep a presence check of the label code instead
                 t.type, t.name = "code.find", "Label code present"
@@ -437,6 +633,9 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
             _drop(prog, ids, dropped, f"did not pass on the good part: {r.status.name} {r.message or ''}".strip())
     final = execute(prog, imgs)
     by = {r.tool_id: r for r in final.tools}
+    code = by.get("label")
+    if code is not None and isinstance((code.values or {}).get("text"), str) and code.values["text"]:
+        label_texts.append(str(code.values["text"]))         # the label's code content names the part too
     for tid, row in rows.items():
         r = by.get(row.get("tool") or tid)
         t = prog.tool(row.get("tool") or tid)
@@ -448,7 +647,8 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
                          if isinstance(x, (int, float, str))}
         row["limits"] = {k: {"lo": lim.lo, "hi": lim.hi} for k, lim in (t.limits or {}).items()}
         row["type"] = t.type
-    return {"verification": {"total": final.total.name, "ok": final.total == TotalStatus.OK,
+    return {"label_texts": label_texts,
+            "verification": {"total": final.total.name, "ok": final.total == TotalStatus.OK,
                              "tools": [{"id": r.tool_id, "status": r.status.name, "message": r.message,
                                         "time_ms": round(r.time_ms, 1)} for r in final.tools]}}
 

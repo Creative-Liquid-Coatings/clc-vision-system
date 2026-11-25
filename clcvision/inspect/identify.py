@@ -383,8 +383,9 @@ def score_entry(pm: dict[str, Any], entry: dict[str, Any]) -> tuple[float, list[
                               f"(silhouette overlap {iou:.2f})."))
         if twin_fit is not None and abs(twin_fit - own) > 0.03:
             lean = "the other hand's drawing" if twin_fit > own else f"drawing {', '.join(cps)}"
-            pos.append((0.0, f"The outline leans to {lean} ({max(own, twin_fit):.2f} against "
-                             f"{min(own, twin_fit):.2f}), but {OUTLINE_ONLY}: mirror twins have mirror outlines."))
+            note = (f"The outline leans to {lean} ({max(own, twin_fit):.2f} against {min(own, twin_fit):.2f}), but "
+                    f"{OUTLINE_ONLY}: mirror twins have mirror outlines.")
+            pos.append((0.0, note))
         if others and max(others) > iou + 0.03:
             neg.append((0.3, f"Another drawing fits the outline better ({max(others):.2f} against {iou:.2f})."))
     if entry.get("hole_count"):
