@@ -18,8 +18,14 @@ Options: kinds (subset of KINDS), sensitivity 0..1 (0.5), read_text (true), pain
 """
 from __future__ import annotations
 
+import copy
+import hashlib
+import json
 import math
+import os
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -79,6 +85,58 @@ def _region_polygon(region: Any, w: int, h: int) -> tuple[tuple[int, int, int, i
     return reg.box, None
 
 
+# ------------------------------------------------------------------------------------------------ stage-1 cache
+# lane SPEED3: the outline, codes and labels of a picture depend only on the picture, the area and the scale - not on
+# the sensitivity, the drawing's clip sites or the other options. The Inspect page maps the same capture again
+# (Identify re-runs the map with the drawing's clip sites, "Analyse" again): those runs reuse them. Deep copies in and
+# out (later steps change the features), keyed by a hash of the pixels. CLCV_PARTMAP_CACHE=0 (or CACHE = False) turns
+# it off; scripts/bench_partmap.py measures with it off.
+CACHE = os.environ.get("CLCV_PARTMAP_CACHE", "1") != "0"
+CACHE_SIZE = 6
+_CACHE: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+
+
+def _cache_key(image: np.ndarray, box: Any, polygon: Any, px_per_mm: float | None, flags: tuple[bool, ...]) -> tuple:
+    h = hashlib.blake2b(digest_size=20)
+    h.update(f"{image.shape}|{image.dtype.str}".encode())
+    h.update(memoryview(np.ascontiguousarray(image)).cast("B"))
+    return h.hexdigest(), tuple(int(v) for v in box), json.dumps(polygon), px_per_mm, flags
+
+
+def _cache_get(key: tuple) -> tuple[Any, ...] | None:
+    with _CACHE_LOCK:
+        got = _CACHE.get(key)
+        if got is None:
+            return None
+        _CACHE.move_to_end(key)
+    return copy.deepcopy(got)
+
+
+def _cache_put(key: tuple, value: tuple[Any, ...]) -> None:
+    value = copy.deepcopy(value)
+    with _CACHE_LOCK:
+        _CACHE[key] = value
+        _CACHE.move_to_end(key)
+        while len(_CACHE) > CACHE_SIZE:
+            _CACHE.popitem(last=False)
+
+
+def clear_cache() -> None:
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
+def _start_outline_jobs(pool: ThreadPoolExecutor, scene: Scene, kinds: set[str], futs: dict[str, Any],
+                        timings: dict[str, float], errors: list[str]) -> None:
+    """Tabs and straight edges read only the silhouette and the grey picture: they start right after the outline."""
+    if "outline" in kinds and scene.part_mask is not None:
+        futs["tabs"] = pool.submit(_timed, "tabs", lambda: outline.detect_tabs(scene, scene.part_mask), timings,
+                                   errors)
+    if "edges" in kinds:
+        futs["edges"] = pool.submit(_timed, "edges", lambda: outline.detect_edges(scene), timings, errors)
+
+
 def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = None,
             options: dict[str, Any] | None = None, capture_id: str | None = None,
             progress: Callable[[float, str], None] | None = None) -> dict[str, Any]:
@@ -102,53 +160,76 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
     _progress(progress, 0.1, "Looking at the part: outline, codes, labels")
     label_clips: list[dict[str, Any]] = []
     need_mask = bool(kinds & {"outline", "holes", "clips", "colors", "defects", "edges"})
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="partmap") as pool:
-        f_seg = pool.submit(_timed, "outline", lambda: outline.segment(scene), timings, errors) if need_mask else None
-        f_codes = pool.submit(_timed, "codes", lambda: codes.detect_codes(scene), timings, errors) \
-            if kinds & {"codes", "labels", "text", "holes", "clips", "colors", "defects"} else None
-        seg = f_seg.result() if f_seg else None
+    results: dict[str, list[dict[str, Any]]] = {}
+    futs: dict[str, Any] = {}
+    # lane SPEED3: one pool for the whole map, each detector starts as soon as what it reads is there: outline and
+    # codes first; tabs and straight edges (they read only the silhouette and the grey picture) right after the
+    # outline, alongside the labels; text, holes, clips, colours and surface marks once labels and codes are known.
+    # A new pool per map, so the outline's GrabCut runs on a fresh thread as before (OpenCV's random generator is
+    # per thread and GrabCut's k-means start uses it: a fresh thread gives the same outline every time).
+    run_codes = bool(kinds & {"codes", "labels", "text", "holes", "clips", "colors", "defects"})
+    run_labels = bool(kinds & {"labels", "text", "holes", "clips", "colors", "defects"})
+    run_label_codes = bool(kinds & {"codes", "labels"})
+    key = _cache_key(image, box, polygon, px_per_mm, (need_mask, run_codes, run_labels, run_label_codes)) \
+        if CACHE else None
+    hit = _cache_get(key) if key is not None else None
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="partmap") as pool:
         through = None
         outline_poly = None
-        if seg is not None:
-            part_mask, through, note = seg
-            scene.part_mask = part_mask
+        if hit is not None:                       # the same picture and area mapped before: outline, codes, labels
+            t = time.perf_counter()
+            scene.part_mask, through, note, outline_poly, scene.codes, scene.labels, label_clips = hit
             scene.through = through
             if note:
                 scene.notes.append(note)
-            if part_mask is not None:
-                outline_poly = outline.outline_of(scene, part_mask)
-        if kinds & {"labels", "text", "holes", "clips", "colors", "defects"}:     # labels need the silhouette
-            found = _timed("labels", lambda: labels.detect_labels(scene), timings, errors) or []
-            scene.labels = [f for f in found if f["type"] == "label"]
-            label_clips = [f for f in found if f["type"] == "clip"]
-        scene.codes = (f_codes.result() if f_codes else None) or []
-    labels.label_codes(scene.labels, scene.codes)
-    if scene.labels and kinds & {"codes", "labels"}:
-        t = time.perf_counter()
-        extra = codes.read_on_labels(scene)       # label codes the picture-wide search missed (big mosaics)
-        if extra:
-            scene.codes[:] = [c for c in scene.codes if c["content"] or not any(_overlaps(c, e) for e in extra)] + extra
+            timings["stage1_cached"] = round((time.perf_counter() - t) * 1000.0, 1)
+            _start_outline_jobs(pool, scene, kinds, futs, timings, errors)
+        else:
+            f_seg = pool.submit(_timed, "outline", lambda: outline.segment(scene), timings, errors) \
+                if need_mask else None
+            f_codes = pool.submit(_timed, "codes", lambda: codes.detect_codes(scene), timings, errors) \
+                if run_codes else None
+            seg = f_seg.result() if f_seg else None
+            note = ""
+            if seg is not None:
+                part_mask, through, note = seg
+                scene.part_mask = part_mask
+                scene.through = through
+                if note:
+                    scene.notes.append(note)
+                if part_mask is not None:
+                    outline_poly = outline.outline_of(scene, part_mask)
+            _start_outline_jobs(pool, scene, kinds, futs, timings, errors)
+            if run_labels:                                          # labels need the silhouette
+                found = _timed("labels", lambda: labels.detect_labels(scene), timings, errors) or []
+                scene.labels = [f for f in found if f["type"] == "label"]
+                label_clips = [f for f in found if f["type"] == "clip"]
+            scene.codes = (f_codes.result() if f_codes else None) or []
             labels.label_codes(scene.labels, scene.codes)
-        timings["label_codes"] = round((time.perf_counter() - t) * 1000.0, 1)
-    _progress(progress, 0.45, "Looking for clips, holes, colours, text and surface marks")
-    jobs: dict[str, Callable[[], Any]] = {}
-    if "text" in kinds and scene.labels:
-        jobs["text"] = lambda: labels.detect_text(scene)
-    if "holes" in kinds:
-        jobs["holes"] = lambda: blobs.detect_holes(scene, through)
-    if "clips" in kinds:
-        jobs["clips"] = lambda: clips.detect_clips(scene)
-    if "outline" in kinds and scene.part_mask is not None:
-        jobs["tabs"] = lambda: outline.detect_tabs(scene, scene.part_mask)
-    if "colors" in kinds:
-        jobs["colors"] = lambda: colors.detect_colors(scene)
-    if "edges" in kinds:
-        jobs["edges"] = lambda: outline.detect_edges(scene)
-    if "defects" in kinds:
-        jobs["defects"] = lambda: defects.detect_defects(scene)
-    results: dict[str, list[dict[str, Any]]] = {}
-    with ThreadPoolExecutor(max_workers=max(1, min(6, len(jobs))), thread_name_prefix="partmap") as pool:
-        futs = {name: pool.submit(_timed, name, fn, timings, errors) for name, fn in jobs.items()}
+            if scene.labels and run_label_codes:
+                t = time.perf_counter()
+                extra = codes.read_on_labels(scene)       # label codes the picture-wide search missed (big mosaics)
+                if extra:
+                    scene.codes[:] = [c for c in scene.codes
+                                      if c["content"] or not any(_overlaps(c, e) for e in extra)] + extra
+                    labels.label_codes(scene.labels, scene.codes)
+                timings["label_codes"] = round((time.perf_counter() - t) * 1000.0, 1)
+            if key is not None and not any(e.split(":")[0] in ("outline", "codes", "labels") for e in errors):
+                _cache_put(key, (scene.part_mask, through, note, outline_poly, scene.codes, scene.labels, label_clips))
+        _progress(progress, 0.45, "Looking for clips, holes, colours, text and surface marks")
+        jobs: dict[str, Callable[[], Any]] = {}
+        if "text" in kinds and scene.labels:
+            jobs["text"] = lambda: labels.detect_text(scene)
+        if "holes" in kinds:
+            jobs["holes"] = lambda: blobs.detect_holes(scene, through)
+        if "clips" in kinds:
+            jobs["clips"] = lambda: clips.detect_clips(scene)
+        if "colors" in kinds:
+            jobs["colors"] = lambda: colors.detect_colors(scene)
+        if "defects" in kinds:
+            jobs["defects"] = lambda: defects.detect_defects(scene)
+        for name, fn in jobs.items():
+            futs[name] = pool.submit(_timed, name, fn, timings, errors)
         for name, fut in futs.items():
             results[name] = fut.result() or []
     if label_clips:

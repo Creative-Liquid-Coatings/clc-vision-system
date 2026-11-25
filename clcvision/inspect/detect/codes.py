@@ -15,6 +15,7 @@ import numpy as np
 import zxingcpp
 
 from ...tools import code as C
+from ...tools.parallel import pmap
 from .base import Scene, box_polygon, feature
 
 FORMAT_NAMES = ("DataMatrix,QRCode,MicroQRCode,Aztec,PDF417,Code128,Code39,Code93,Codabar,EAN13,EAN8,UPCA,UPCE,ITF,"
@@ -108,15 +109,51 @@ def _gs1(t: str) -> dict[str, str]:
     return fields if len(fields) >= 1 and i >= len(t) - 1 else {}
 
 
+def _whole_count(gray: np.ndarray) -> int:
+    return 3 if gray.size <= WHOLE_2X_MAX_PX else 2
+
+
+def _whole_view(gray: np.ndarray, i: int) -> list[tuple[Any, np.ndarray]]:
+    """Whole-area pass i (0 plain, 1 CLAHE, 2 the 2x upscale): (codes found, in gray px)."""
+    if i == 0:
+        view, scale = gray, 1.0
+    elif i == 1:
+        view, scale = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray), 1.0
+    else:
+        view, scale = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC), 2.0
+    found = [b for b in zxingcpp.read_barcodes(view, formats=FORMATS, try_invert=True) if b.valid]
+    return [(b, (C._corners(b) + 0.5) / scale - 0.5) for b in found]
+
+
 def _whole_passes(gray: np.ndarray) -> list[tuple[Any, np.ndarray]]:
-    views = [(gray, 1.0), (cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray), 1.0)]
-    if gray.size <= WHOLE_2X_MAX_PX:
-        views.append((cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC), 2.0))
-    for view, scale in views:
-        found = [b for b in zxingcpp.read_barcodes(view, formats=FORMATS, try_invert=True) if b.valid]
+    """The whole-area passes one after the other: the first pass that reads anything wins."""
+    for i in range(_whole_count(gray)):
+        found = _whole_view(gray, i)
         if found:
-            return [(b, (C._corners(b) + 0.5) / scale - 0.5) for b in found]
+            return found
     return []
+
+
+def _first_found(results: list[list[tuple[Any, np.ndarray]]]) -> list[tuple[Any, np.ndarray]]:
+    return next((r for r in results if r), [])
+
+
+def _search(gray: np.ndarray, cands: list[tuple[str, tuple[int, int, int, int]]],
+            allow_3x: bool) -> tuple[list[tuple[Any, np.ndarray]], str]:
+    """tools.code.search_codes on given candidates (the same decodes, merged in the same order): the part map
+    finds its candidates once and uses them for the unread spots too."""
+    decoded: list[tuple[Any, np.ndarray]] = []
+    used = ""
+    crops = pmap(lambda c: C._decode_crop(gray[c[1][1]:c[1][3], c[1][0]:c[1][2]], FORMATS, allow_3x), cands)
+    for (kind, (bx0, by0, _x1, _y1)), (found, scale, how) in zip(cands, crops, strict=True):
+        for b in found:
+            corners = (C._corners(b) + 0.5) / scale - 0.5 + np.array([bx0, by0], np.float64)
+            centre, size = corners.mean(axis=0), float(np.linalg.norm(corners[2] - corners[0]))
+            if any(o.text == b.text and np.linalg.norm(c.mean(axis=0) - centre) < 0.5 * size for o, c in decoded):
+                continue
+            decoded.append((b, corners))
+            used = used or kind + how
+    return decoded, used
 
 
 def detect_codes(scene: Scene) -> list[dict[str, Any]]:
@@ -126,16 +163,27 @@ def detect_codes(scene: Scene) -> list[dict[str, Any]]:
     # full-resolution label crops (read_on_labels), small loose codes need the full picture's detail anyway
     k = min(1.0, (SEARCH_MAX_PX / float(gray.size)) ** 0.5)
     view = gray if k >= 1.0 else cv2.resize(gray, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-    # the candidate search and the whole-area passes run side by side (zxing-cpp releases the GIL): the whole-area
-    # result is used only when no candidate decodes, so the wall time is the slower of the two, not their sum
-    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="codes") as pool:
-        f_whole = pool.submit(_whole_passes, view)
-        decoded, how = C.search_codes(view, FORMATS, max_candidates=16, allow_3x=True)
+    # lane SPEED3: the candidate search and every whole-area pass run side by side (zxing-cpp and OpenCV release the
+    # GIL); the whole-area result is used only when no candidate decodes, the first pass in the old order that reads
+    # anything wins. A big view (mosaic) starts its whole-area passes only when the search read nothing (two 6 MP
+    # passes were waited for although the label candidate had read the code). The code candidates are found once
+    # (24, the search takes the first 16 - the same list) and reused for the unread spots on a picture searched at
+    # full size; on a reduced view the full-size candidates for the unread spots are found alongside.
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="codes")
+    try:
+        early = view.size <= WHOLE_2X_MAX_PX
+        whole = [pool.submit(_whole_view, view, i) for i in range(_whole_count(view))] if early else []
+        f_blobs = pool.submit(C.code_blobs, gray, 24) if view is not gray else None
+        blobs = C.code_blobs(view, 24)
+        decoded, how = _search(view, [(kind, crop) for kind, _, crop in blobs[:16]], True)
         if not decoded:
-            decoded = f_whole.result()
+            if not early:
+                whole = [pool.submit(_whole_view, view, i) for i in range(_whole_count(view))]
+            decoded = _first_found([f.result() for f in whole])
             how = "whole area" if decoded else ""
-        else:
-            f_whole.cancel()
+        unread_blobs = blobs if f_blobs is None else f_blobs.result()
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)   # a whole-area pass still running is not needed any more
     if k < 1.0:
         decoded = [(b, (corners + 0.5) / k - 0.5) for b, corners in decoded]
     rmask = scene.region_mask
@@ -155,7 +203,7 @@ def detect_codes(scene: Scene) -> list[dict[str, Any]]:
                                "4 px per module or more.")
         out.append(feature(scene, "code", corners + np.array([x0, y0]), subtype=fmt, content=b.text,
                            confidence=0.99 if not module or module >= 3.0 else 0.85, details=details))
-    out += _unread(scene, gray, decoded)
+    out += _unread(scene, gray, decoded, unread_blobs)
     return out
 
 
@@ -166,6 +214,7 @@ def read_on_labels(scene: Scene) -> list[dict[str, Any]]:
     x0, y0 = scene.box[0], scene.box[1]
     H, W = gray.shape
     out: list[dict[str, Any]] = []
+    boxes = []
     for lab in scene.labels[:6]:
         poly = np.asarray(lab["polygon"], np.float64)
         if poly.shape[0] < 3 or any(c["content"] and _inside_poly(c["center"], poly) for c in scene.codes):
@@ -176,7 +225,13 @@ def read_on_labels(scene: Scene) -> list[dict[str, Any]]:
         bx1, by1 = (int(min(m, v)) for v, m in zip(hi + pad - (x0, y0), (W, H), strict=True))
         if bx1 - bx0 < 16 or by1 - by0 < 16:
             continue
-        for b, corners in _whole_passes(gray[by0:by1, bx0:bx1]):
+        boxes.append((bx0, by0, bx1, by1))
+    # every pass of every label crop side by side (lane SPEED3); per label the first pass that reads wins, as before
+    tasks = [(i, j) for i, (bx0, by0, bx1, by1) in enumerate(boxes)
+             for j in range(_whole_count(gray[by0:by1, bx0:bx1]))]
+    got = pmap(lambda t: _whole_view(gray[boxes[t[0]][1]:boxes[t[0]][3], boxes[t[0]][0]:boxes[t[0]][2]], t[1]), tasks)
+    for i, (bx0, by0, _bx1, _by1) in enumerate(boxes):
+        for b, corners in _first_found([r for (li, _), r in zip(tasks, got, strict=True) if li == i]):
             corners = corners + (bx0, by0)
             fmt = C._format_name(b.format)
             module = C.module_size(b, corners, gray)
@@ -191,12 +246,13 @@ def _inside_poly(pt: Any, poly: np.ndarray) -> bool:
     return cv2.pointPolygonTest(poly.astype(np.float32), (float(pt[0]), float(pt[1])), False) >= 0
 
 
-def _unread(scene: Scene, gray: np.ndarray, decoded: list[tuple[Any, np.ndarray]]) -> list[dict[str, Any]]:
-    """Square, busy spots that look like a 2-D code but did not decode."""
+def _unread(scene: Scene, gray: np.ndarray, decoded: list[tuple[Any, np.ndarray]],
+            blobs: list[Any] | None = None) -> list[dict[str, Any]]:
+    """Square, busy spots that look like a 2-D code but did not decode (blobs: C.code_blobs(gray, 24) if known)."""
     x0, y0 = scene.box[0], scene.box[1]
     out: list[dict[str, Any]] = []
     centres = [c.mean(axis=0) for _, c in decoded]
-    for kind, (bx0, by0, bx1, by1), _ in C.code_blobs(gray, max_candidates=24):
+    for kind, (bx0, by0, bx1, by1), _ in (C.code_blobs(gray, max_candidates=24) if blobs is None else blobs):
         if kind != "texture":
             continue
         w, h = bx1 - bx0, by1 - by0

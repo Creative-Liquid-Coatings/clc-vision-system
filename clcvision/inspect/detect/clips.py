@@ -30,7 +30,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .base import Scene, contour_polygon, feature, noise_sigma, odd
+from .base import Scene, contour_polygon, feature, morph_ellipse, noise_sigma, odd
 
 PATCH = 24
 MAX_CANDIDATES = 40
@@ -43,8 +43,7 @@ def _surface_tophat(gray: np.ndarray, k: int) -> np.ndarray:
     """Brightness above the local surface (opening with an ellipse of size k), computed at half size for big k."""
     if k >= 31 and min(gray.shape) >= 64:
         small = cv2.resize(gray, (gray.shape[1] // 2, gray.shape[0] // 2), interpolation=cv2.INTER_AREA)
-        se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (odd(k / 2), odd(k / 2)))
-        base = cv2.morphologyEx(small, cv2.MORPH_OPEN, se)
+        base = morph_ellipse(small, odd(k / 2), cv2.MORPH_OPEN)
         base = cv2.resize(base, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR)
     else:
         se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
