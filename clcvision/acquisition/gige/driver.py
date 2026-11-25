@@ -127,6 +127,22 @@ class GigEHandle:
             return view
 
     def grab(self, timeout_ms: int = 1000) -> Frame:
+        """One frame. A software-triggered frame that lost packets is taken once more with a new trigger when the
+        time allows: the camera of record (Cognex CIC, 12 MP, 8755 packets) never answers packet resends, and the
+        first frame after opening lost 133-2440 packets in 2 of 4 real opens (2026-11-25). The retry is a new
+        exposure, never a repaired old one; meta["retried"] keeps the first failure for the evidence."""
+        t0 = time.monotonic()
+        frame = self._grab_once(timeout_ms)
+        if frame.status == FrameStatus.INCOMPLETE and frame.meta.get("code") == "incomplete" \
+                and frame.meta.get("mode") in ("software", "single") and not self.closed:
+            left_ms = timeout_ms - (time.monotonic() - t0) * 1000.0
+            if left_ms >= max(200.0, float(frame.meta.get("grab_ms") or 0.0)):
+                second = self._grab_once(int(left_ms))
+                second.meta["retried"] = {"error": frame.meta.get("error"), "grab_ms": frame.meta.get("grab_ms")}
+                return second
+        return frame
+
+    def _grab_once(self, timeout_ms: int) -> Frame:
         with self._lock:
             self._check_open()
             serial = self.identity.serial

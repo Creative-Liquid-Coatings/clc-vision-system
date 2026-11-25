@@ -157,3 +157,28 @@ def test_mtu_hint_names_the_packet_size_problem():
     assert "9000" in hint and "MTU 1500" in hint and "1440" in hint
     Cam.packet_size = 1440
     assert h._mtu_hint() == ""
+
+
+def test_incomplete_software_frame_is_taken_once_more_with_a_new_trigger():
+    from clcvision.acquisition.base import Frame, FrameStatus
+    from clcvision.acquisition.common import failed_frame
+    from clcvision.acquisition.gige import driver as drv
+
+    good = Frame(np.zeros((4, 4), np.uint8), 2, 0, "SER", FrameStatus.OK, None, {"mode": "software", "grab_ms": 110.0})
+    bad = failed_frame("SER", FrameStatus.INCOMPLETE, "incomplete frame 1: 2440 of 8755 packets missing",
+                       code="incomplete", mode="software", grab_ms=120.0)
+    h = drv.GigEHandle.__new__(drv.GigEHandle)
+    h._closed = False
+    h.camera = type("C", (), {"closed": False})()
+    calls = iter([bad, good])
+    h._grab_once = lambda timeout_ms: next(calls)
+    f = h.grab(3000)
+    assert f.status == FrameStatus.OK and "2440" in f.meta["retried"]["error"]
+    # hardware trigger: no new exposure can be made by the PC -> the failure is reported as is
+    hw = failed_frame("SER", FrameStatus.INCOMPLETE, "incomplete", code="incomplete", mode="hardware", grab_ms=1.0)
+    h._grab_once = lambda timeout_ms: hw
+    assert h.grab(3000) is hw
+    # not enough time left for a second frame
+    calls = iter([bad, good])
+    h._grab_once = lambda timeout_ms: next(calls)
+    assert h.grab(150).status == FrameStatus.INCOMPLETE
