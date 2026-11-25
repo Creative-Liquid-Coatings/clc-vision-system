@@ -168,6 +168,7 @@ def structure_score(image: np.ndarray, r: Render) -> float:
     return float((a * b).sum() / den) if den > 1e-9 else 0.0
 
 
+OUTLINE_ONLY = "the hand cannot be told from the outline alone"
 HAND_WORD = re.compile(r"(?<![A-Z0-9])(RH|LH)(?![A-Z0-9])")
 
 
@@ -199,7 +200,8 @@ def side_and_hand(image: np.ndarray, candidates: list[dict[str, Any]], mask: np.
 
     candidates: [{"part_number", "hand", "model": CadModel, "pose": CameraPose, "iou": silhouette overlap}, ...].
     Decision: a part number / RH / LH read on the label wins; else the inside structure (creases) decides when it
-    separates the candidates by at least 'margin'; else the silhouette overlap when it differs by 0.03; else unsure.
+    separates the candidates by at least 'margin'; else unsure. A silhouette overlap that differs by 0.03 or more
+    picks the working guess (decided_by "outline") but is never confident: mirror twins have mirror outlines.
     'mask' is accepted for API symmetry (the structure test uses each candidate's own silhouette).
     """
     del mask
@@ -232,9 +234,12 @@ def side_and_hand(image: np.ndarray, candidates: list[dict[str, Any]], mask: np.
         else:
             by_iou = sorted(scored, key=lambda d: -d["iou"])
             if by_iou[0]["iou"] - by_iou[1]["iou"] >= 0.03:
-                best, confident, how = by_iou[0], True, "outline"
-                evidence.append(f"The outline fits {best['part_number']} {best['hand']} better "
-                                f"(overlap {by_iou[0]['iou']:.2f} against {by_iou[1]['iou']:.2f}).")
+                # mirror twins have mirror outlines (RH from its B side = LH from its A side): the better outline is
+                # kept as the working guess, but it never counts as a confident hand (lead decision, RUNTIME2)
+                best, confident, how = by_iou[0], False, "outline"
+                evidence.append(f"The outline leans to {best['part_number']} {best['hand']} "
+                                f"(overlap {by_iou[0]['iou']:.2f} against {by_iou[1]['iou']:.2f}), but {OUTLINE_ONLY}: "
+                                "mirror twins have mirror outlines. Zoom in on the label or check the hand by eye.")
             else:
                 evidence.append(f"{scored[0]['hand'] or scored[0]['part_number']} or "
                                 f"{scored[1]['hand'] or scored[1]['part_number']} cannot be told from this view: "
