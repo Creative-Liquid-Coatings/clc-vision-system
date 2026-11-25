@@ -262,8 +262,8 @@ def teach_compare(session: TeachSession) -> TeachOutcome:
     new_spec = spec.model_copy(update={"limits": limits})
     warnings = []
     if len(patches) < 5:
-        warnings.append(f"Reference built from {len(patches)} OK image(s); HALCON and Keyence recommend many more "
-                        "(at least 5, ideally 20-30) so the std image captures normal variation.")
+        warnings.append(f"Reference built from {len(patches)} good picture(s); use at least 5, ideally 20-30, so the "
+                        "reference captures the normal variation between good parts.")
     report = build_report(session, new_spec, verify(session, new_spec, resources), {}, warnings, min_ok=1,
                           grid=[int(shape[1]), int(shape[0])],
                           note="OK verification is in-sample (the OK images built the reference).")
