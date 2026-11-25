@@ -20,6 +20,7 @@ from .common import (R_NOT_TAUGHT, BaseTool, FrameImage, ParamError, ParamSpec, 
                      ValueSpec, binarize, local_frame, region_from_polygon, register_tool, roi_polygon,
                      short_label)
 from .matching import PatternModel
+from .options import fast_locator
 from .resources import LruCache, digest, png_b64_decode
 
 _MODELS = LruCache(16)
@@ -68,8 +69,10 @@ def _decode_template(entry: dict[str, Any]) -> TemplateResource:
     return TemplateResource(template, mask, ref, scale, key)
 
 
-def pattern_model(res: TemplateResource, px_per_mm: float, angle_range: float, levels: int | None) -> PatternModel:
-    """Cached prepared model; the template is resampled when the station scale differs by > 1 %."""
+def pattern_model(res: TemplateResource, px_per_mm: float, angle_range: float, levels: int | None,
+                  fast: bool = False) -> PatternModel:
+    """Cached prepared model; the template is resampled when the station scale differs by > 1 %.
+    fast: the program option fast_locator (clcvision.engine.options) - big templates refine on a reduced level."""
     ratio = px_per_mm / res.px_per_mm
     if abs(ratio - 1.0) <= 0.01:
         ratio = 1.0
@@ -82,9 +85,10 @@ def pattern_model(res: TemplateResource, px_per_mm: float, angle_range: float, l
             templ = cv2.resize(templ, size, interpolation=interp)
             mask = None if mask is None else cv2.resize(mask, size, interpolation=cv2.INTER_NEAREST)
             ref = ((ref[0] + 0.5) * ratio - 0.5, (ref[1] + 0.5) * ratio - 0.5)
-        return PatternModel(templ, mask, ref, angle_range, levels)
+        return PatternModel(templ, mask, ref, angle_range, levels, fast=fast)
 
-    key = digest(res.key, round(ratio, 4), angle_range, levels)
+    key = digest(res.key, round(ratio, 4), angle_range, levels) if not fast else \
+        digest(res.key, round(ratio, 4), angle_range, levels, "fast")
     try:
         return _MODELS.get_or_create(key, build)
     except ValueError as exc:
@@ -145,7 +149,8 @@ class PatternLocate(BaseTool):
 
     def evaluate(self, ctx: ToolContext, img: FrameImage, params: dict[str, Any], out: ResultBuilder) -> None:
         res = template_resource(ctx.resources, self.spec.id)
-        model = pattern_model(res, ctx.px_per_mm, params["angle_range_deg"], params["pyramid_levels"])
+        model = pattern_model(res, ctx.px_per_mm, params["angle_range_deg"], params["pyramid_levels"],
+                              fast=fast_locator(ctx.resources))
         box = (0, 0, img.width, img.height)
         if params["search_area"] == "roi":
             frame = local_frame(self.spec.roi)

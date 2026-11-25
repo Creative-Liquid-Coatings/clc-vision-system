@@ -40,6 +40,7 @@ from ..model.geometry import Pose2D
 from ..model.program import CameraRole, Limits, Program, Reason, ROISpec, ToolSpec
 from ..model.status import ToolStatus, TotalStatus
 from ..scan.build import _relax_quality, _run, merge_resources, quality_gate
+from ..tools.options import with_new_program_options
 from ..tools.text import find_labels
 from . import readability as R
 
@@ -519,7 +520,7 @@ def propose(frames: list[np.ndarray], *, name: str = "", number: int = 1, region
         f"RH arch liner - {facts['paint'] or 'paint from label'}{' (' + code + ')' if code else ''} - fixed camera"
     cam = CameraRole(role=ROLE, features=dict(camera_features or {}))
     program = Program(number=int(number), name=title[:120], part_numbers=[p for p in part_numbers if p][:20],
-                      cameras=[cam], tools=tools, max_cycle_ms=10000, author="",
+                      cameras=[cam], tools=tools, max_cycle_ms=10000, author="", resources=with_new_program_options(),
                       notes=f"Quick setup (arch liner recipe) from {len(frames)} master picture(s), fixed camera, "
                             f"{base.shape[1]} x {base.shape[0]}.")
     report: dict[str, Any] = {"warnings": warnings}

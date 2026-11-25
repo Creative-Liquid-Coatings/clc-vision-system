@@ -319,6 +319,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--threads", type=int, default=None, help="cv2.setNumThreads before the runs")
     ap.add_argument("--ab", action="store_true", help="interleaved seq/par runs per picture set (fair under load)")
     ap.add_argument("--station", action="store_true", help="aimed programs: phase 1 + phase 2 with reuse")
+    ap.add_argument("--fast-locator", action="store_true",
+                    help="switch the program option fast_locator on for every program (lane SPEED2)")
     args = ap.parse_args(argv)
     if args.threads is not None:
         cv2.setNumThreads(args.threads)
@@ -326,6 +328,11 @@ def main(argv: list[str] | None = None) -> int:
     STATION = args.station
     wanted = {int(x) for x in args.programs.split(",") if x.strip()} or None
     cases = (cases_from_data(args.data, wanted) if args.data else []) + cases_from_sets(args.set)
+    if args.fast_locator:
+        for c in cases:
+            res = dict(c["program"].resources)
+            res["options"] = {**(res.get("options") or {}), "fast_locator": True}
+            c["program"] = c["program"].model_copy(update={"resources": res})
     if args.limit:
         seen: dict[int, int] = {}
         kept = []

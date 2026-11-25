@@ -83,6 +83,7 @@ export async function settingsDialog() {
     cycle: el("input", { type: "number", min: 1, step: 1, value: String(p.max_cycle_ms), disabled: dis }),
     revnote: el("input", { type: "text", value: p.revision_note || "", placeholder: "What changed in this revision and why", disabled: dis }),
     notes: el("textarea", { rows: 2, disabled: dis }, p.notes || ""),
+    fast: el("input", { type: "checkbox", checked: !!(p.resources && p.resources.options && p.resources.options.fast_locator === true), disabled: dis }),
   };
   const errBox = el("div", { class: "banner ng", hidden: true });
 
@@ -162,7 +163,7 @@ export async function settingsDialog() {
     }
     result = { number, name, cycle, cameras, parts, renames,
       part_numbers: f.parts.value.split(",").map((s) => s.trim()).filter(Boolean),
-      revision_note: f.revnote.value.trim(), notes: f.notes.value };
+      revision_note: f.revnote.value.trim(), notes: f.notes.value, fast: f.fast.checked };
     return true;
   };
 
@@ -174,6 +175,7 @@ export async function settingsDialog() {
       field("Name", f.name),
       field("Part numbers", f.parts, "comma separated", true),
       field("Max cycle time (ms)", f.cycle, "results slower than this are flagged"),
+      field("Fast locator", f.fast, "Big locator patterns are found on a reduced picture, then placed to 0.1 px on the full picture: several times faster on 4K cameras."),
       field("Revision note", f.revnote, null, true),
       field("Notes", f.notes, null, true)),
     el("h3", {}, "Camera roles"),
@@ -200,6 +202,10 @@ export async function settingsDialog() {
     prog.notes = res.notes;
     prog.cameras = res.cameras;
     prog.challenge_parts = res.parts;
+    const opts = { ...((prog.resources && prog.resources.options) || {}) };
+    if (res.fast) opts.fast_locator = true; else delete opts.fast_locator;
+    prog.resources = { ...(prog.resources || {}) };
+    if (Object.keys(opts).length) prog.resources.options = opts; else delete prog.resources.options;
     for (const t of prog.tools) if (res.renames[t.camera_role]) t.camera_role = res.renames[t.camera_role];
   });
   for (const [a, b] of Object.entries(res.renames)) if (S.images[a]) { S.images[b] = S.images[a]; delete S.images[a]; }
