@@ -26,6 +26,7 @@ def test_find_producers_reads_dirs_and_files(tmp_path):
 
 def test_no_producer_is_not_ready_and_discovers_nothing(monkeypatch, tmp_path):
     monkeypatch.setenv(ENV_VAR, str(tmp_path))
+    monkeypatch.setenv("CLCV_GENTL_SEARCH", "0")        # not the producers installed on this PC
     driver = GenTLDriver()
     info = driver.info()
     assert info.installed and not info.ready and "Balluff Impact Acquire" in info.notes and "Cognex CIC" in info.notes

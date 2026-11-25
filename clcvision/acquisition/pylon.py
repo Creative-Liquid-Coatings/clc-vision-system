@@ -25,7 +25,7 @@ import numpy as np
 from ..model.camera import CameraIdentity, CameraInfo, CameraProfile, DriverInfo, IdentityStrength
 from .base import AppliedSettings, Frame, FrameStatus
 from .common import CameraNotFoundError, CameraUnavailableError, failed_frame
-from .genicam_profile import apply_features
+from .genicam_profile import apply_features, controls_view
 
 _NA = {"", "N/A", "n/a", "NA"}
 _EMULATION_CLASS = "BaslerCamEmu"
@@ -137,6 +137,20 @@ class _PylonNodes:
         return None
 
 
+    def limits(self, name: str) -> tuple[float, float] | None:
+        try:
+            node = self._node(name)
+            return float(node.GetMin()), float(node.GetMax())
+        except Exception:  # noqa: BLE001
+            return None
+
+    def entries(self, name: str) -> list[str]:
+        try:
+            return [str(s) for s in self._node(name).GetSymbolics()]
+        except Exception:  # noqa: BLE001
+            return []
+
+
 class PylonHandle:
     """An opened pylon camera. Thread-safe; close() always releases the device."""
 
@@ -188,6 +202,13 @@ class PylonHandle:
             finally:
                 if result is not None:
                     result.Release()
+
+    def controls(self) -> dict[str, Any]:
+        """Settings this camera supports (live view panel)."""
+        with self._lock:
+            self._check_open()
+            return controls_view(_PylonNodes(self._cam.GetNodeMap(), self._genicam), device=self.identity.model,
+                                 path=self.identity.interface or "")
 
     def close(self) -> None:
         with self._lock:

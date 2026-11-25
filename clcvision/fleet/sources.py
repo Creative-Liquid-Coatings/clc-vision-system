@@ -1,0 +1,410 @@
+"""Adding cameras of every kind, fixing GigE addresses and per-camera diagnostics (mixed into FleetServiceImpl).
+
+Manual add (each answers with the camera's card, never with a password):
+* IP camera: HTTP snapshot, MJPEG or RTSP URL, optional user/password (kept in network_cameras.json next to the URL,
+  like netcam has always kept its URLs; never in the URL, the serial, the audit trail or an API answer).
+* ONVIF camera: address + user/password; the camera itself tells us its stream and snapshot addresses.
+* Cognex In-Sight: IP + user/password; one login proves the address and password and reads the serial number.
+* GigE Vision by IP: unicast discovery of one address (remembered in gige_ips.json for the next Find).
+* Watch folder: folder path + file pattern.
+
+Fix IP (GigE Vision on the wrong subnet): checks the new address against the PC's network card, audits BEFORE the
+change (refused audit = nothing sent), sends the temporary FORCEIP through the gige package and looks again.
+
+Diagnostics: one panel per kind with plain checks (ok / warn / bad / unknown) built from the record, the open
+handle's counters and the driver's own diagnose() when it has one (bounded by a timeout).
+"""
+from __future__ import annotations
+
+import ipaddress
+import re
+import threading
+from typing import Any
+
+from ..acquisition import gige_adapter
+from ..runtime.services import ServiceError
+from . import finder
+
+DIAGNOSE_TIMEOUT_S = 6.0
+_BYTES_PER_PIXEL = {"YUY2": 2.0, "YUYV": 2.0, "UYVY": 2.0, "NV12": 1.5, "I420": 1.5, "RGB24": 3.0, "BGR": 3.0,
+                    "RGB32": 4.0, "GRAY": 1.0, "Y800": 1.0, "MJPG": 0.25, "H264": 0.05}
+
+
+def _timed(fn: Any, timeout_s: float) -> tuple[Any, str]:
+    box: dict[str, Any] = {}
+
+    def work() -> None:
+        try:
+            box["value"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = f"{type(exc).__name__}: {exc}"
+
+    t = threading.Thread(target=work, daemon=True, name="clcv-diagnose")
+    t.start()
+    t.join(timeout_s)
+    if t.is_alive():
+        return None, f"no answer within {timeout_s:g} s"
+    return box.get("value"), box.get("error", "")
+
+
+def _check(label: str, verdict: str, text: str) -> dict[str, str]:
+    return {"label": label, "verdict": verdict, "text": text}
+
+
+class CameraSourcesMixin:
+    """Methods for the Cameras page's Add camera flow. Uses FleetServiceImpl internals (same package)."""
+
+    find_options: dict[str, Any] | None = None
+    """Find cameras options (tests, demo server): {"onvif": False} or {"onvif_target": (host, port)}, {"usb": False}."""
+
+    # ------------------------------------------------------------------ find
+    def find_cameras(self, station: str) -> dict[str, Any]:
+        result = finder.find(self, station)
+        self._gige_seen = {str(c.get("mac") or "").lower(): c for c in result["cards"]
+                           if c["kind"] == "gige" and c.get("mac")}
+        return result
+
+    def producers(self) -> list[dict[str, Any]]:
+        from ..acquisition.gentl import producer_report
+        return producer_report()
+
+    def _driver_or_fail(self, driver_id: str, what: str) -> Any:
+        driver = self._registry.driver(driver_id)
+        if driver is None or not hasattr(driver, "add"):
+            raise ServiceError(f"{driver_id}-unavailable", f"The {what} driver is not available in this build.",
+                               "Check the Drivers list on the Cameras page and the station log.")
+        return driver
+
+    def _card_for(self, driver_id: str, serial: str, station: str) -> dict[str, Any] | None:
+        found = self._registry.discover_driver(driver_id)
+        report = next((r for r in self._registry.reports() if r.driver_id == driver_id), None)
+        if report is None or report.ok:
+            self._seen_driver(driver_id, found)
+        hit = next((c for c in found if c.identity.serial == serial), None)
+        if hit is None:
+            return None
+        labels = {i.driver_id: i.label for i in self._registry.infos()}
+        return finder.camera_card(self, hit, station, finder._bindings(self), labels)
+
+    # ------------------------------------------------------------------ manual add
+    def add_ip_camera(self, url: str, name: str, fps: float, user: str, *, station: str = "", cam_user: str = "",
+                      password: str | None = None, transport: str = "tcp", settle_ms: float = 0.0,
+                      extra: dict[str, Any] | None = None, event: str = "fleet.ipcam_added") -> dict[str, Any]:
+        driver = self._driver_or_fail("netcam", "IP camera")
+        try:
+            entry = driver.add(url, name, fps, user=cam_user, password=password, transport=transport,
+                               settle_ms=settle_ms, extra=extra)
+        except ValueError as exc:
+            raise ServiceError("bad-url", str(exc), "Examples: http://192.168.1.50/snapshot.jpg, "
+                               "rtsp://192.168.1.50:554/stream1") from exc
+        self._audit(event, user, {"serial": entry["serial"], "url": entry["url"], "name": entry["name"],
+                                  "kind": entry.get("kind"), "login": bool(entry.get("user"))}, required=False)
+        card = self._card_for("netcam", entry["serial"], station)
+        return {"camera": entry, "card": card, "reachable": bool(card and card["present"]),
+                "error": (card or {}).get("status_text") if card and not card["present"] else ""}
+
+    def add_onvif_camera(self, address: str, cam_user: str, password: str, name: str, user: str, *,
+                         station: str = "", profile: str | None = None) -> dict[str, Any]:
+        from ..acquisition.onvif import OnvifClient, OnvifError
+        address = address.strip()
+        if not address:
+            raise ServiceError("bad-address", "Enter the camera's IP address or ONVIF address.",
+                               "Example: 192.168.1.64 or http://192.168.1.64/onvif/device_service")
+        try:
+            desc = OnvifClient(address, cam_user, password).describe()
+        except OnvifError as exc:
+            if exc.auth:
+                raise ServiceError("onvif-login", f"The camera refused the login: {exc}",
+                                   "Check the user name and password (an ONVIF user may have to be created on the "
+                                   "camera's web page first).") from exc
+            raise ServiceError("onvif-failed", str(exc), "Check the address and that ONVIF is switched on in the "
+                               "camera's web page.") from exc
+        profiles = desc["profiles"]
+        chosen = next((p for p in profiles if p["token"] == profile), None) if profile else desc["best"]
+        if chosen is None or not (chosen.get("stream_uri") or chosen.get("snapshot_uri")):
+            raise ServiceError("onvif-no-stream", "The camera reported no stream or snapshot address.",
+                               "Open the camera's web page and enable an RTSP stream or snapshots.")
+        url = chosen.get("stream_uri") or chosen["snapshot_uri"]
+        dev = desc["device"]
+        extra = {"source": "onvif", "onvif": {"manufacturer": dev.get("manufacturer"), "model": dev.get("model"),
+                                              "serial": dev.get("serial"), "firmware": dev.get("firmware"),
+                                              "xaddr": desc["xaddr"], "profile": chosen["token"],
+                                              "profile_name": chosen.get("name"), "encoding": chosen.get("encoding"),
+                                              "size": f"{chosen.get('width')}x{chosen.get('height')}"}}
+        if chosen.get("snapshot_uri"):
+            extra["snapshot_url"] = chosen["snapshot_uri"]
+        label = name.strip() or " ".join(x for x in (dev.get("manufacturer"), dev.get("model")) if x) or address
+        out = self.add_ip_camera(url, label, 5.0, user, station=station, cam_user=cam_user, password=password,
+                                 extra=extra, event="fleet.onvif_added")
+        from ..acquisition.rtsp import redact
+        out["profiles"] = [{k: (redact(v) if k.endswith("_uri") else v) for k, v in p.items()} for p in profiles]
+        out["device"] = dev
+        return out
+
+    def add_insight_camera(self, host: str, cam_user: str, password: str | None, name: str, user: str, *,
+                           station: str = "", port: int = 23, trigger: str = "sw8") -> dict[str, Any]:
+        from ..acquisition.insight import NativeModeError
+        driver = self._driver_or_fail("insight", "Cognex In-Sight")
+        try:
+            entry = driver.add(host, cam_user or "admin", password, name, port=int(port or 23), trigger=trigger)
+        except ValueError as exc:
+            raise ServiceError("bad-address", str(exc), "Example: 192.168.10.30") from exc
+        except NativeModeError as exc:
+            if exc.login:
+                raise ServiceError("insight-login", str(exc), "Check the user name and password (default: admin "
+                                   "with an empty password).") from exc
+            raise ServiceError("insight-failed", str(exc), "Check the IP address, the cable and that Telnet / "
+                               "Native Mode (port 23) is enabled on the camera.") from exc
+        self._audit("fleet.insight_added", user, {"serial": entry["serial"], "host": entry["host"],
+                                                  "model": entry.get("model"), "user": entry.get("user")},
+                    required=False)
+        card = self._card_for("insight", entry["serial"], station)
+        return {"camera": entry, "card": card, "reachable": bool(card and card["present"])}
+
+    def add_gige_by_ip(self, ip: str, user: str, *, station: str = "") -> dict[str, Any]:
+        try:
+            ipaddress.IPv4Address(ip.strip())
+        except ValueError as exc:
+            raise ServiceError("bad-address", f"{ip!r} is not an IPv4 address.", "Example: 192.168.10.20") from exc
+        ip = ip.strip()
+        ok, reason = gige_adapter.available()
+        if not ok:
+            raise ServiceError("gige-unavailable", reason, "Use pylon or a GenTL producer for now, or update this app.")
+        dev = gige_adapter.scan_ip(ip, 1.0)
+        if dev is None:
+            raise ServiceError("gige-no-answer", f"No GigE Vision camera answered at {ip}.",
+                               "Check the address, the cable and that the camera is powered; a firewall may block "
+                               "UDP port 3956 answers.")
+        finder.save_gige_ip(self._data_dir, ip)
+        self._audit("fleet.gige_ip_added", user, {"ip": ip, "mac": dev.get("mac"), "serial": dev.get("serial"),
+                                                  "model": dev.get("model")}, required=False)
+        card = self._card_for("gige", str(dev.get("serial") or ""), station) if self._registry.driver("gige") else None
+        return {"device": dev, "card": card or finder._gige_card(dev, ok, reason), "reachable": bool(dev.get("reachable"))}
+
+    def add_watch_folder(self, path: str, pattern: str, name: str, user: str, *, station: str = "",
+                         wait_ms: int = 5000) -> dict[str, Any]:
+        driver = self._driver_or_fail("folder", "watch folder")
+        try:
+            entry = driver.add(path, pattern, name, wait_ms=wait_ms)
+        except ValueError as exc:
+            raise ServiceError("bad-folder", str(exc), "Use a folder this PC can read, e.g. D:\\vision\\cam1 or "
+                               "\\\\server\\share\\cam1.") from exc
+        self._audit("fleet.folder_added", user, {"serial": entry["serial"], "path": entry["path"],
+                                                 "pattern": entry["pattern"]}, required=False)
+        card = self._card_for("folder", entry["serial"], station)
+        return {"camera": entry, "card": card, "reachable": bool(card and card["present"])}
+
+    def remove_source(self, serial: str, user: str) -> bool:
+        """Remove an added IP camera, In-Sight or watch folder (never a bound one)."""
+        with self._lock:
+            record = self._state.cameras.get(serial)
+            if any(b.serial == serial for b in self._state.bindings.values()):
+                raise ServiceError("camera-bound", f"Camera {serial} is bound to a station role.",
+                                   "Unbind it (or replace it) before removing it.")
+        driver_ids = [record.identity.driver_id] if record and record.identity else list(finder.CONFIGURED_DRIVERS)
+        for driver_id in driver_ids:
+            if driver_id not in finder.CONFIGURED_DRIVERS:
+                raise ServiceError("not-removable", f"Camera {serial} was found, not added by hand.",
+                                   "Unplug it; use Remove from list for cameras that are gone.")
+            driver = self._registry.driver(driver_id)
+            self._release_if_unbound(serial)
+            if driver is not None and hasattr(driver, "remove") and driver.remove(serial):
+                self._audit("fleet.source_removed", user, {"serial": serial, "driver_id": driver_id}, required=False)
+                self.forget(serial, user)
+                return True
+        return False
+
+    # ------------------------------------------------------------------ fix IP
+    def force_gige_ip(self, mac: str, ip: str, subnet: str, user: str, *, gateway: str = "0.0.0.0") -> dict[str, Any]:
+        mac = mac.strip().lower().replace("-", ":")
+        if not gige_adapter.MAC_RE.match(mac):
+            raise ServiceError("bad-mac", f"{mac!r} is not a MAC address.", "Use Find cameras and the Fix IP button.")
+        ok, reason = gige_adapter.available()
+        if not ok:
+            raise ServiceError("gige-unavailable", reason, "Set the address with the maker's tool for now.")
+        devices = gige_adapter.scan(finder.GIGE_SCAN_S)
+        dev = next((d for d in devices if str(d.get("mac") or "").lower() == mac), None)
+        if dev is None:
+            raise ServiceError("gige-not-found", f"The camera {mac} did not answer the discovery just now.",
+                               "Check the cable and power, then Find cameras again.")
+        taken = {str(d.get("ip")) for d in devices if str(d.get("mac") or "").lower() != mac}
+        problems = gige_adapter.check_new_ip(ip.strip(), subnet.strip(), dev.get("interface_ip"),
+                                             dev.get("interface_mask"), taken)
+        if problems:
+            hint = dev.get("suggested_ip") or "an unused address in the network card subnet"
+            raise ServiceError("bad-ip", " ".join(problems), f"Suggested: {hint} / {dev.get('interface_mask') or subnet}.")
+        details = {"mac": mac, "serial": dev.get("serial"), "model": dev.get("model"), "vendor": dev.get("vendor"),
+                   "old_ip": dev.get("ip"), "old_subnet": dev.get("subnet"), "new_ip": ip.strip(),
+                   "new_subnet": subnet.strip(), "gateway": gateway, "interface_ip": dev.get("interface_ip"),
+                   "temporary": True}
+        self._audit("fleet.gige_force_ip", user, details, required=True)       # refused audit = nothing sent
+        try:
+            sent = gige_adapter.force_ip(mac, ip.strip(), subnet.strip(), gateway or "0.0.0.0",
+                                         interface_ip=dev.get("interface_ip"))
+        except Exception as exc:  # noqa: BLE001
+            self._audit("fleet.gige_force_ip_result", user, {**details, "ok": False, "error": str(exc)}, required=False)
+            raise ServiceError("force-ip-failed", f"The camera did not take the new address: {exc}",
+                               "Retry; if it repeats use the maker's IP tool.") from exc
+        after = gige_adapter.scan_ip(ip.strip(), 1.0) if sent else None
+        good = bool(sent and after is not None and after.get("reachable", True))
+        self._audit("fleet.gige_force_ip_result", user, {**details, "ok": good}, required=False)
+        if not sent:
+            raise ServiceError("force-ip-failed", "The camera did not acknowledge the new address.",
+                               "Another program may control it; close it and retry.")
+        return {"ok": good, "device": after, "temporary": True,
+                "note": "This address lasts until the camera restarts. To keep it, set a persistent IP address "
+                        "(camera web page or the maker's IP tool) - the camera settings page will offer it later."}
+
+    # ------------------------------------------------------------------ diagnostics
+    def diagnostics(self, serial: str) -> dict[str, Any]:
+        with self._lock:
+            record = self._require_record(serial)
+            ident = record.identity
+            details = dict(record.details or {})
+            handle = self._handles.get(serial)
+            binds = [{"station": b.station, "role": b.role, "state": b.state.value}
+                     for b in self._state.bindings.values() if b.serial == serial]
+        driver_id = ident.driver_id
+        kind = finder.kind_of(driver_id, details)
+        live: dict[str, Any] = {}
+        fn = getattr(handle, "diagnostics", None) if handle is not None else None
+        if callable(fn):
+            value, err = _timed(fn, DIAGNOSE_TIMEOUT_S)
+            live = dict(value or {}) if not err else {"error": err}
+        drv: dict[str, Any] = {}
+        driver = self._registry.driver(driver_id)
+        dfn = getattr(driver, "diagnose", None)
+        if callable(dfn) and (not live or driver_id == "gige"):
+            value, err = _timed(lambda: dfn(serial), DIAGNOSE_TIMEOUT_S)
+            drv = dict(value or {}) if not err else {"error": err}
+        checks = self._checks(kind, driver_id, details, live, drv, handle)
+        present = self._presence(serial, ident)
+        checks.insert(0, _check("Found", "ok" if present else ("bad" if present is False else "unknown"),
+                                "Answered the last discovery" if present else ("Not found at the last discovery"
+                                if present is False else "Not looked for yet: press Find cameras")))
+        return {"serial": serial, "kind": kind, "kind_label": finder.KIND_LABEL.get(kind, kind), "driver_id": driver_id,
+                "model": ident.model, "vendor": ident.vendor, "open": handle is not None, "bindings": binds,
+                "checks": checks, "live": _clean(live), "driver": _clean(drv), "details": _clean(details)}
+
+    def _checks(self, kind: str, driver_id: str, details: dict[str, Any], live: dict[str, Any],
+                drv: dict[str, Any], handle: Any) -> list[dict[str, str]]:
+        c: list[dict[str, str]] = []
+        if kind == "gige":
+            ip, iface, mask = details.get("ip") or drv.get("ip"), drv.get("interface_ip") or details.get("interface_ip"), \
+                drv.get("interface_mask") or details.get("interface_mask")
+            if ip and iface and mask:
+                same = ipaddress.IPv4Address(ip) in ipaddress.IPv4Network(f"{iface}/{mask}", strict=False)
+                c.append(_check("Subnet", "ok" if same else "bad", f"camera {ip}, network card {iface}/{mask}" +
+                                ("" if same else " - use Fix IP")))
+            else:
+                c.append(_check("Subnet", "unknown", "Not reported by the driver"))
+            for key, label in (("firewall", "Firewall"), ("packet_loss", "Packet loss"), ("packet_size", "Packet size"),
+                               ("jumbo", "Jumbo frames"), ("link", "Link"), ("fps", "Frame rate")):
+                value = drv.get(key) if key in drv else drv.get(f"{key}_pct") if f"{key}_pct" in drv else None
+                if value is None:
+                    c.append(_check(label, "unknown", "Not reported (needs the built-in GigE driver's diagnose)"))
+                    continue
+                verdict = "ok"
+                if key == "packet_loss" and float(value or 0) > 0.1:
+                    verdict = "warn" if float(value) < 2 else "bad"
+                if key == "firewall" and isinstance(value, str) and \
+                        not value.lower().startswith(("ok", "open", "allowed", "pass")):
+                    verdict = "warn"
+                if key == "packet_size" and isinstance(value, (int, float)) and value < 8000:
+                    verdict = "warn" if kind == "gige" else "ok"
+                c.append(_check(label, verdict, str(value)))
+        elif kind == "usb":
+            info: dict[str, Any] = {}
+            ctl = getattr(handle, "controls", None) if handle is not None else None
+            if callable(ctl):
+                value, _ = _timed(ctl, 3.0)
+                info = dict(value or {})
+            fmt = info.get("format") or details.get("open_mode") or details.get("best_mode") or {}
+            if fmt:
+                w, h = int(fmt.get("width") or 0), int(fmt.get("height") or 0)
+                fps = float(fmt.get("fps") or 0)
+                sub = str(fmt.get("subtype") or fmt.get("fourcc") or "").upper()
+                mbps = w * h * fps * _BYTES_PER_PIXEL.get(sub, 2.0) / 1e6
+                c.append(_check("Mode", "ok", f"{w}x{h} @ {fps:g} fps {sub}".strip()))
+                verdict = "ok" if mbps < 30 else ("warn" if mbps < 300 else "bad")
+                c.append(_check("USB bandwidth", verdict, f"about {mbps:.0f} MB/s" + (
+                    " - needs a USB 3 port (blue), no hub" if mbps >= 30 else "")))
+            else:
+                c.append(_check("Mode", "unknown", "Open the live view to see the active mode"))
+            timing = info.get("timing") or {}
+            if timing.get("fps"):
+                c.append(_check("Measured frame rate", "ok", f"{timing['fps']} fps"))
+        elif kind in ("ip", "onvif"):
+            src = live or drv
+            if src.get("error"):
+                c.append(_check("Connection", "bad", str(src["error"])))
+            elif live:
+                c.append(_check("Connection", "ok", "streaming" if live.get("connected", True) else "reconnecting"))
+            elif drv:
+                c.append(_check("Connection", "ok" if drv.get("reachable") else "bad",
+                                f"probe answered in {drv.get('probe_ms')} ms" if drv.get("reachable") else
+                                "no picture from the address"))
+            if src.get("latency_ms") is not None:
+                lat = src["latency_ms"]
+                c.append(_check("Latency (one picture)", "ok" if lat < 300 else "warn", f"{lat} ms"))
+            connect = src.get("open_ms") if live else src.get("probe_ms")
+            if connect is not None:
+                c.append(_check("Connect + first picture", "ok" if connect < 3000 else "warn", f"{connect} ms"))
+            age = src.get("last_frame_age_ms")
+            if age is not None:
+                c.append(_check("Frame age", "ok" if age < 1000 else ("warn" if age < 5000 else "bad"), f"{age:.0f} ms"))
+            rec = src.get("reconnects")
+            if rec is not None:
+                c.append(_check("Reconnects", "ok" if not rec else "warn", str(rec)))
+            if src.get("trigger_to_frame_avg_ms") is not None:
+                c.append(_check("Trigger to frame", "ok", f"avg {src['trigger_to_frame_avg_ms']} ms, max "
+                                f"{src.get('trigger_to_frame_max_ms')} ms"))
+            c.append(_check("Identity", "warn", "Weak (URL): Test mode only"))
+        elif kind == "insight":
+            src = live or drv
+            c.append(_check("Login", "ok" if (live.get("logged_in") or drv.get("reachable")) else "bad",
+                            str(src.get("last_error") or src.get("error") or "logged in")))
+            online = src.get("online")
+            c.append(_check("Online", "ok" if online else ("bad" if online is False else "unknown"),
+                            "Online" if online else ("Offline: SW8 triggers are refused" if online is False
+                                                     else "unknown")))
+            if src.get("trigger_ms") is not None:
+                c.append(_check("Trigger (SW8)", "ok", f"{src['trigger_ms']} ms"))
+            if src.get("read_ms") is not None:
+                c.append(_check("Picture transfer (RB)", "ok" if src["read_ms"] < 1500 else "warn",
+                                f"{src['read_ms']} ms"))
+            if src.get("checksum"):
+                c.append(_check("Checksum", "ok" if src["checksum"] == "ok" else "bad", src["checksum"]))
+            c.append(_check("Proven", "ok" if src.get("proven") else "warn",
+                            "proven on a real In-Sight" if src.get("proven") else "not yet proven on a real In-Sight"))
+        elif kind == "folder":
+            src = live or drv
+            c.append(_check("Folder", "ok" if src.get("exists") else "bad", str(src.get("path") or details.get("path"))
+                            + ("" if src.get("exists") else " - not found")))
+            age = src.get("last_file_age_s")
+            c.append(_check("Last file", "unknown" if age is None else ("ok" if age < 3600 else "warn"),
+                            "no picture yet" if age is None else f"{src.get('newest_file')} ({age:g} s old)"))
+            c.append(_check("Pictures in folder", "ok" if src.get("files") else "warn", str(src.get("files", 0))))
+            last = (live.get("last_grab") or {}) if live else {}
+            if last.get("waited_ms") is not None:
+                c.append(_check("Last trigger", "ok" if last.get("file") else "bad",
+                                f"{last.get('file') or 'no new picture'} after {last['waited_ms']} ms"))
+        elif kind in ("usb3", "grabber", "genicam"):
+            for key, value in sorted(drv.items()):
+                c.append(_check(key.replace("_", " ").capitalize(), "ok", str(value)))
+            if details.get("tl_type"):
+                c.append(_check("Transport layer", "ok", str(details["tl_type"])))
+        if not c:
+            c.append(_check("Diagnostics", "unknown", "No diagnostics for this kind of camera yet"))
+        return c
+
+
+def _clean(d: dict[str, Any]) -> dict[str, Any]:
+    """No secrets in diagnostics (defence in depth: drivers never put them there)."""
+    out = {}
+    for k, v in d.items():
+        if re.search(r"pass(word)?|secret|token", str(k), re.I):
+            continue
+        out[k] = v if isinstance(v, (str, int, float, bool, type(None), list, dict)) else str(v)
+    return out
+
