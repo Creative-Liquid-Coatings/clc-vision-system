@@ -64,6 +64,11 @@ const SHAPES = {
   colour: [["path", { d: "M10 2.5c3 4 5 6.6 5 9a5 5 0 0 1-10 0c0-2.4 2-5 5-9z" }]],
   quality: [["circle", { cx: 10, cy: 10, r: 3.2 }], ["path", { d: "M10 2v2.5M10 15.5V18M2 10h2.5M15.5 10H18M4.3 4.3l1.8 1.8M13.9 13.9l1.8 1.8M4.3 15.7l1.8-1.8M13.9 6.1l1.8-1.8" }]],
   defect: [["rect", { x: 2.5, y: 4, width: 7, height: 12, rx: 1 }], ["rect", { x: 10.5, y: 4, width: 7, height: 12, rx: 1 }], ["path", { d: "M13 8.5l2.5 3M15.5 8.5l-2.5 3" }]],
+  // QA2: the defect tools used to share the compare icon; one picture per check so the palette can be scanned
+  scratch: [["rect", { x: 2.5, y: 2.5, width: 15, height: 15, rx: 1.5 }], ["path", { d: "M5.5 14.5l9-9M8 15l6-6" }]],
+  spots: [["rect", { x: 2.5, y: 2.5, width: 15, height: 15, rx: 1.5 }], ["circle", { cx: 7, cy: 7.5, r: 1.6 }], ["circle", { cx: 12.5, cy: 11, r: 2.2 }], ["circle", { cx: 7.5, cy: 13.5, r: 0.9 }]],
+  variation: [["rect", { x: 2.5, y: 2.5, width: 15, height: 15, rx: 1.5 }], ["path", { d: "M4.5 8c2-2 3.5 2 5.5 0s3.5 2 5.5 0M4.5 12.5c2-2 3.5 2 5.5 0" }], ["circle", { cx: 14, cy: 13, r: 1.6 }]],
+  silhouette: [["path", { d: "M4 15V6l4-2.5h4.5L16 7v8z" }], ["path", { d: "M2.5 16.5V5l5-3.5h6L17.5 6v10.5z", "stroke-dasharray": "1.6 1.6" }]],
   other: [["rect", { x: 3.5, y: 3.5, width: 13, height: 13, rx: 2 }], ["path", { d: "M7 10h6M10 7v6" }]],
 };
 
@@ -76,6 +81,10 @@ function shapeKey(type, category) {
   if (t === "measure.circle") return "circle";
   if (t.startsWith("code.")) return "code";
   if (t.startsWith("text.")) return "text";
+  if (t === "surface.scratch") return "scratch";
+  if (t === "surface.spots") return "spots";
+  if (t === "surface.variation") return "variation";
+  if (t === "inspect.silhouette") return "silhouette";
   const g = groupOf(category);
   return { position: "locate", presence: "presence", measure: "measure", read: "code", colour: "colour", quality: "quality", defect: "defect" }[g && g.key] || "other";
 }

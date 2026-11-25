@@ -84,7 +84,7 @@ def _pairs(text: str) -> Iterator[tuple[int, str]]:
         try:
             code = int(raw)
         except ValueError as exc:
-            raise DrawingError(f"Not a DXF file (line {k + 1} should be a group code, found {raw[:20]!r}).") from exc
+            raise DrawingError(f"This file is not a readable DXF drawing (line {k + 1} is not DXF: {raw[:20]!r}).") from exc
         yield code, lines[k + 1].strip() if code not in (1, 3) else lines[k + 1].rstrip("\r\n")
 
 
