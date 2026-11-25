@@ -38,7 +38,7 @@
 .ap-tile { border: 1px solid var(--line, #333); border-radius: 6px; overflow: hidden; background: #000; }
 .ap-tile img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; display: block; }
 .ap-tile .cap { padding: 4px 6px; font-size: .78rem; background: var(--panel, #1a1d22); }
-.ap-tile.wait img { opacity: .25; }
+.ap-tile .ph { aspect-ratio: 16 / 9; background: repeating-linear-gradient(135deg, #111 0 8px, #181818 8px 16px); }
 .ap-job { display: grid; gap: 6px; }
 .ap-bar { height: 8px; background: var(--line, #333); border-radius: 4px; overflow: hidden; }
 .ap-bar > span { display: block; height: 100%; width: 0; background: var(--accent, #3b82f6); transition: width .3s; }

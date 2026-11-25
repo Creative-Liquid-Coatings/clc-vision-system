@@ -49,6 +49,10 @@ function isDone(key) {
 }
 
 function go(step) {
+  if (step !== "camera" && S.panel) {           // stop the PTZ panel's live polling (the camera is busy in a job)
+    try { S.panel.destroy(); } catch { /* gone */ }
+    S.panel = null;
+  }
   S.step = step;
   S.drawing = false;
   renderSteps();
@@ -339,7 +343,7 @@ function paintTiles() {
   t.replaceChildren(...shots.map((s) => {
     const got = S.tiles.find((x) => x.shot === s.id);
     return el("figure", { class: "ap-tile" + (got ? "" : " wait"), style: "margin:0" },
-      got ? el("img", { src: prev(got.capture_id, 480), alt: "Close-up " + s.order }) : el("img", { alt: "", src: "data:image/gif;base64,R0lGODlhAQABAAAAACw=" }),
+      got ? el("img", { src: prev(got.capture_id, 480), alt: "Close-up " + s.order }) : el("div", { class: "ph", "aria-hidden": "true" }),
       el("figcaption", { class: "cap" }, el("strong", {}, String(s.order) + " "), (s.names || []).join(", "),
         got ? el("div", { class: "muted" }, "settled " + Math.round(got.settle_ms) + " ms" + (got.sharpness ? ", sharpness " + Math.round(got.sharpness) : "")) : el("div", { class: "muted" }, "zoom " + s.zoom)));
   }));
