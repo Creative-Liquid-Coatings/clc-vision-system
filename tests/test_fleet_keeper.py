@@ -37,7 +37,7 @@ def bare(bindings: list, opener) -> FleetServiceImpl:
     f._lock = threading.RLock()
     f._handles = {}
     f._serial_locks = {}
-    f._state = SimpleNamespace(bindings={b.key: b for b in bindings})
+    f._state = SimpleNamespace(bindings={b.key: b for b in bindings}, cameras={})
     f.events = []
     f._audit = lambda event, user, details, required=False: f.events.append((event, details))
     f.opens = []
