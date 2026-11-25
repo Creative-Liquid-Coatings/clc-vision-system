@@ -31,6 +31,8 @@ const root = document.getElementById("root");
 const $ = (id) => document.getElementById(id);
 const cssVar = (v) => getComputedStyle(document.body).getPropertyValue(v).trim() || "#888";
 const colourOf = (t) => cssVar(TYPE_VAR[t] || "--idle");
+// QA3: pictures saved before the rename keep the internal word in their stored title ("Scour of ...")
+const capTitle = (c) => String((c && (c.title || c.id)) || "").replace(/^Scour of /, "Deep inspect of ");
 const prevUrl = (id, w) => "/api/inspect/captures/" + encodeURIComponent(id) + "/preview.jpg?w=" + w;
 const short = (s, n) => { s = String(s || ""); return s.length > n ? s.slice(0, n - 1) + "..." : s; };
 
@@ -87,9 +89,9 @@ function renderLeft() {
   } });
   const up = button("Upload picture", () => file.click(), { disabled: !can("technician") });
   const caps = el("div", { class: "ins-caps" }, S.caps.length ? S.caps.map((c) => el("button", { class: "ins-cap" + (S.cap && S.cap.id === c.id ? " sel" : ""),
-    title: (c.title || c.id) + " - " + c.width + " x " + c.height, onclick: () => openCapture(c.id) },
+    title: capTitle(c) + " - " + c.width + " x " + c.height, onclick: () => openCapture(c.id) },
     el("img", { src: prevUrl(c.id, 200), alt: "", loading: "lazy" }), el("span", { class: "ins-cap-k" }, c.kind),
-    el("span", { class: "ins-cap-t" }, c.title || c.id))) : el("div", { class: "ins-note" }, "No pictures yet."));
+    el("span", { class: "ins-cap-t" }, capTitle(c)))) : el("div", { class: "ins-note" }, "No pictures yet."));
   const hist = S.history.slice(0, 8).map((r) => {
     const id = r.inspection_id || r.id;
     return button((r.program_number || r.program ? progNo(r.program_number || r.program) : "No.?") + " - " + short(r.total_name || r.total_status || (typeof r.total === "string" ? r.total : ""), 10) + " #" + id, (e) => act(e.currentTarget, async () => {
@@ -244,7 +246,7 @@ function renderTools() {
     button("Whole picture", () => { S.poly = []; S.closed = false; setMode("pan"); draw(); }, { kind: "sm" }),
     button("Fit", () => { fit(); draw(); }, { kind: "sm" }),
     el("span", { class: "grow" }),
-    el("span", { class: "muted small" }, (S.cap.title || S.cap.id) + " - " + S.cap.width + " x " + S.cap.height + (S.cap.px_per_mm ? " - " + fmtNum(S.cap.px_per_mm, 2) + " px/mm" : "")),
+    el("span", { class: "muted small" }, capTitle(S.cap) + " - " + S.cap.width + " x " + S.cap.height + (S.cap.px_per_mm ? " - " + fmtNum(S.cap.px_per_mm, 2) + " px/mm" : "")),
     button(S.pm ? "Analyse again" : "Analyse", (e) => analyse(e.currentTarget), { kind: "primary", disabled: !can("technician") || !!S.job, title: can("technician") ? "" : needRole("technician") }));
 }
 
@@ -583,7 +585,7 @@ function programTab() {
   if (!S.plan) return el("div", { class: "ins-note" }, "Working out the tools...");
   const best = S.ident && !S.ident.unknown && S.ident.candidates[0];
   const name = el("input", { type: "text", id: "pname", placeholder: "Program name", value: (S.pm.summary.part_numbers || [])[0] ? "Part " + S.pm.summary.part_numbers[0]
-    : "Draft from " + short((S.cap && (S.cap.title || S.cap.id)) || "picture", 40) });
+    : "Draft from " + short((S.cap && capTitle(S.cap)) || "picture", 40) });
   const num = el("input", { type: "number", id: "pnum", min: 1, placeholder: "next free" });
   const rows = S.plan.map((r) => el("label", {}, el("input", { type: "checkbox", checked: r.fixed || (r.feature_id && S.planSel.has(r.feature_id)), disabled: r.fixed,
     onchange: (e) => { if (e.target.checked) S.planSel.add(r.feature_id); else S.planSel.delete(r.feature_id); } }),

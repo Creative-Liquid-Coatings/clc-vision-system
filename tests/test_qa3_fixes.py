@@ -281,3 +281,9 @@ def test_ptz_live_picture_does_not_poll_a_locked_page_and_backs_off():
 def test_fast_locator_field_reads_as_a_switch():
     js = src("studio/dialogs.js")
     assert '"Find big position patterns faster"' in js and "0.1 px" not in js
+
+
+def test_old_scour_titles_are_shown_as_deep_inspect():
+    ins = src("js/page-inspect.js")
+    assert 'replace(/^Scour of /, "Deep inspect of ")' in ins
+    assert "c.title || c.id))) :" not in ins and "capTitle(S.cap) + \" - \" + S.cap.width" in ins
