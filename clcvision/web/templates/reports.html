@@ -1,0 +1,11 @@
+{% extends "shell.html" %}
+{% block title %}Reports{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/reports.css">{% endblock %}
+{% block content %}
+<div class="page-head rp-noprint">
+  <div><h1 id="rp-title">Reports</h1><div class="muted small" id="rp-sub">Shift and period statistics: parts, NG causes, Cp / Cpk of the measured values, trends. Export as CSV or PDF.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-reports" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-reports.js"></script>{% endblock %}

@@ -172,7 +172,7 @@ def test_navigation_has_icons_and_collapses(client: TestClient) -> None:
     html = client.get("/programs").text
     nav = between(html, '<nav class="nav"', "</nav>")
     links = re.findall(r"<a href=\"(/[a-z]+)\"[^>]*><svg class=\"ni\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"[^\"]+\"/></svg>([^<]+)</a>", nav)
-    assert [x[1] for x in links] == ["Run", "Programs", "New part", "Inspect", "Cameras", "Results", "Insights", "Challenge",
+    assert [x[1] for x in links] == ["Run", "Programs", "New part", "Inspect", "Cameras", "Results", "Insights", "Reports", "Challenge",
                                      "PLC / IO", "Diagnostics", "Library", "Drawings", "Audit"]
     assert 'class="active" aria-current="page"><svg' in nav and 'id="nav-collapse"' in nav
     assert 's.getItem("clcv_nav") === "collapsed"' in html
