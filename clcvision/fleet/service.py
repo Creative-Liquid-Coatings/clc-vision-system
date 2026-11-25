@@ -40,6 +40,7 @@ from ..model.camera import (Binding, BindingState, CameraIdentity, CameraInfo, C
                             HealthBaseline, HealthSample, IdentityStrength)
 from ..runtime.services import ServiceError
 from .health import evaluate, image_metrics
+from .sources import CameraSourcesMixin
 from .store import CameraRecord, FleetStore, baseline_to_dict, binding_to_dict, identity_to_dict, utc_now
 
 log = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ def _is_weak(identity: CameraIdentity) -> bool:
     return identity.strength == IdentityStrength.WEAK
 
 
-class FleetServiceImpl:
+class FleetServiceImpl(CameraSourcesMixin):
     """FleetService backed by a DriverRegistry and <data_dir>/fleet/fleet.json."""
 
     SNAPSHOT_TIMEOUT_MS = 2000

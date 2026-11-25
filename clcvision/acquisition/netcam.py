@@ -1,16 +1,21 @@
-"""Network cameras over HTTP: snapshot URLs (one JPEG/PNG per GET) and MJPEG streams (multipart/x-mixed-replace).
+"""IP cameras: HTTP snapshot URLs (one JPEG/PNG per GET), MJPEG streams (multipart/x-mixed-replace) and RTSP streams.
 
-Why: many IP cameras, phone apps and other vision programs publish their picture as an HTTP snapshot or MJPEG stream.
-It also lets this app borrow the live view of a program that is holding a USB camera (Windows lets only one
-program stream from a USB camera), for example the old app's /api/live-relay/frame, so setup can start before that
-program is closed.
+Why: many IP cameras, phone apps and other vision programs publish their picture as an HTTP snapshot, an MJPEG stream
+or an RTSP (H.264/H.265/MJPEG) stream. It also lets this app borrow the live view of a program that is holding a USB
+camera (Windows lets only one program stream from a USB camera), for example the old app's /api/live-relay/frame, so
+setup can start before that program is closed. ONVIF cameras (onvif.py) end up here too: ONVIF only tells us the
+stream and snapshot addresses.
 
 Development and trials only: the identity is the URL (serial "NET-" + 10 hex digits of its SHA-1, WEAK), nothing
 proves which physical camera answers, latency depends on the network and the other program, and there are no
 camera controls. production_allowed is False and frames are NON_PRODUCTION (accepted in Test mode).
 
-Configured cameras: <data_dir>/fleet/network_cameras.json ([{"url", "name", "fps"}]) plus CLCV_NETCAMS
-(URLs separated by ";"). An opened camera runs a reader thread; grab() returns a frame fetched after the call.
+Configured cameras: <data_dir>/fleet/network_cameras.json ([{"url", "name", "fps", "user", "password", "transport",
+"settle_ms", "source", "onvif"}]) plus CLCV_NETCAMS (URLs separated by ";"). User name and password are kept in that
+file next to the URL (never inside it, never in the serial, never returned by the API or written to logs or the audit
+trail): public() is the only view that leaves this module. A URL typed with user:password@ is split on add.
+An opened HTTP camera runs a reader thread; grab() returns a frame fetched after the call. rtsp:// URLs open an
+RtspHandle (rtsp.py: newest-frame reader, reconnect with backoff, TCP transport by default).
 """
 from __future__ import annotations
 
@@ -21,9 +26,10 @@ import os
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 import cv2
 import numpy as np
@@ -31,14 +37,47 @@ import numpy as np
 from ..model.camera import CameraIdentity, CameraInfo, CameraProfile, DriverInfo, IdentityStrength
 from .base import AppliedSettings, Frame, FrameStatus
 from .common import CameraNotFoundError, failed_frame, normalise_image, settings_digest
+from .rtsp import RtspHandle, is_rtsp, open_ffmpeg, redact, with_credentials
 
 log = logging.getLogger(__name__)
 DEFAULT_FPS = 5.0
 PROBE_TIMEOUT_S = 2.5
+SCHEMES = ("http", "https", "rtsp", "rtsps")
+_SECRET_KEYS = ("password",)
 
 
 def serial_for_url(url: str) -> str:
     return "NET-" + hashlib.sha1(url.strip().encode("utf-8")).hexdigest()[:10]
+
+
+def split_credentials(url: str) -> tuple[str, str, str | None]:
+    """(clean url, user, password or None) - user:password@ moved out of the URL."""
+    u = urlparse(url.strip())
+    if "@" not in (u.netloc or ""):
+        return url.strip(), "", None
+    host = u.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    clean = urlunparse(u._replace(netloc=host + (f":{u.port}" if u.port else "")))
+    return clean, unquote(u.username or ""), (unquote(u.password) if u.password is not None else None)
+
+
+def kind_of(url: str, content_type: str = "") -> str:
+    if is_rtsp(url):
+        return "rtsp"
+    if "multipart" in (content_type or "").lower():
+        return "mjpeg"
+    return "snapshot" if content_type else "http"
+
+
+def http_opener(url: str, user: str = "", password: str = "") -> urllib.request.OpenerDirector:
+    """urllib opener answering Basic and Digest challenges (most IP cameras protect their snapshot URL)."""
+    if not user:
+        return urllib.request.build_opener()
+    mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+    mgr.add_password(None, url, user, password or "")
+    return urllib.request.build_opener(urllib.request.HTTPBasicAuthHandler(mgr),
+                                       urllib.request.HTTPDigestAuthHandler(mgr))
 
 
 def _decode(data: bytes) -> np.ndarray | None:
@@ -48,13 +87,25 @@ def _decode(data: bytes) -> np.ndarray | None:
     return img if img is not None and img.size else None
 
 
-class NetCamHandle:
-    """An opened network camera: a reader thread keeps the newest frame."""
+def public(item: dict[str, Any]) -> dict[str, Any]:
+    """A configured camera without its secrets (the only view that leaves this module)."""
+    out = {k: v for k, v in item.items() if k not in _SECRET_KEYS}
+    out["url"] = redact(str(item.get("url", "")))
+    out["has_password"] = bool(item.get("password"))
+    if "snapshot_url" in out:
+        out["snapshot_url"] = redact(str(out["snapshot_url"]))
+    return out
 
-    def __init__(self, identity: CameraIdentity, url: str, name: str, fps: float = DEFAULT_FPS) -> None:
+
+class NetCamHandle:
+    """An opened HTTP camera: a reader thread keeps the newest frame."""
+
+    def __init__(self, identity: CameraIdentity, url: str, name: str, fps: float = DEFAULT_FPS, *, user: str = "",
+                 password: str = "") -> None:
         self.identity = identity
         self._url = url
         self._name = name
+        self._opener = http_opener(url, user, password)
         self._period = 1.0 / max(0.2, min(float(fps or DEFAULT_FPS), 30.0))
         self._cond = threading.Condition()
         self._img: np.ndarray | None = None
@@ -63,6 +114,9 @@ class NetCamHandle:
         self._starts = 0            # images begun (GETs started / MJPEG frames begun): see _begin()
         self._img_start = 0         # start index of the newest image
         self._error = ""
+        self._errors = 0
+        self._streams = 0           # MJPEG connections opened (more than one = reconnects)
+        self._latency_ms: float | None = None
         self._closed = False
         self._content_type = ""
         self._applied: AppliedSettings | None = None
@@ -94,18 +148,22 @@ class NetCamHandle:
             idx = self._begin()
             t0 = time.monotonic()
             try:
-                with urllib.request.urlopen(self._url, timeout=5) as resp:
+                with self._opener.open(self._url, timeout=5) as resp:
                     self._content_type = resp.headers.get("Content-Type", "")
                     if "multipart" in self._content_type.lower():
+                        with self._cond:
+                            self._streams += 1
                         self._read_mjpeg(resp)
                         continue
                     img = _decode(resp.read())
                 if img is None:
                     raise ValueError("response is not an image")
+                self._latency_ms = round((time.monotonic() - t0) * 1000.0, 1)
                 self._publish(img, started, idx)
             except Exception as exc:  # noqa: BLE001 - keep trying; grab() reports the error
                 with self._cond:
                     self._error = f"{type(exc).__name__}: {exc}"
+                    self._errors += 1
                 time.sleep(1.0)
                 continue
             time.sleep(max(0.0, self._period - (time.monotonic() - t0)))
@@ -138,7 +196,8 @@ class NetCamHandle:
         return Frame(image=normalise_image(self._img.copy()), frame_id=self._seq, timestamp_ns=self._start_ns,
                      camera_serial=self.identity.serial, status=FrameStatus.NON_PRODUCTION,
                      settings_hash=self._applied.settings_sha256 if self._applied else None,
-                     meta={"source": f"netcam:{self._name}", "url": self._url, "size": f"{w}x{h}", "defect": None})
+                     meta={"source": f"netcam:{self._name}", "url": redact(self._url), "size": f"{w}x{h}",
+                           "defect": None})
 
     def grab(self, timeout_ms: int = 1000) -> Frame:
         if self._closed:
@@ -164,12 +223,23 @@ class NetCamHandle:
                 self._cond.wait(0.05)
             return self._frame() if self._img is not None else None
 
+    def diagnostics(self) -> dict[str, Any]:
+        with self._cond:
+            age = (time.time_ns() - self._start_ns) / 1e6 if self._img is not None else None
+            mjpeg = "multipart" in self._content_type.lower()
+            return {"url": redact(self._url), "kind": "mjpeg" if mjpeg else "snapshot", "frames": self._seq,
+                    "error": self._error, "errors": self._errors, "latency_ms": self._latency_ms,
+                    "reconnects": max(0, self._streams - 1) if mjpeg else None,
+                    "last_frame_age_ms": round(age, 1) if age is not None else None,
+                    "size": None if self._img is None else f"{self._img.shape[1]}x{self._img.shape[0]}",
+                    "content_type": self._content_type}
+
     def controls(self) -> dict[str, Any]:
         with self._cond:
             age = (time.time_ns() - self._start_ns) / 1e6 if self._img is not None else None
             size = None if self._img is None else {"width": int(self._img.shape[1]), "height": int(self._img.shape[0])}
-            return {"device": self._name, "path": self._url, "modes": [], "format": size or {}, "controls": {},
-                    "error": self._error, "frames": self._seq, "content_type": self._content_type,
+            return {"device": self._name, "path": redact(self._url), "modes": [], "format": size or {},
+                    "controls": {}, "error": self._error, "frames": self._seq, "content_type": self._content_type,
                     "last_frame_age_ms": round(age, 1) if age is not None else None,
                     "note": "Network cameras have no adjustable settings here; set exposure on the camera itself."}
 
@@ -190,12 +260,14 @@ class NetCamHandle:
 class NetCamDriver:
     driver_id = "netcam"
 
-    def __init__(self, config_path: Path | None = None) -> None:
+    def __init__(self, config_path: Path | None = None, *, rtsp_factory: Any = None) -> None:
         self._path = config_path
         self._lock = threading.Lock()
+        self._rtsp_factory = rtsp_factory           # tests: a fake capture factory for rtsp:// URLs
 
     # ------------------------------------------------------------------ configuration
     def configured(self) -> list[dict[str, Any]]:
+        """Configured cameras INCLUDING their passwords: for this module and the fleet only. Use public()."""
         items: list[dict[str, Any]] = []
         if self._path is not None and self._path.is_file():
             try:
@@ -208,22 +280,45 @@ class NetCamDriver:
         for i in items:
             i.setdefault("name", _default_name(i["url"]))
             i.setdefault("fps", DEFAULT_FPS)
+            i.setdefault("kind", kind_of(i["url"]))
             i["serial"] = serial_for_url(i["url"])
         return items
 
-    def add(self, url: str, name: str = "", fps: float = DEFAULT_FPS) -> dict[str, Any]:
-        u = urlparse(url.strip())
-        if u.scheme not in ("http", "https") or not u.netloc:
-            raise ValueError("Enter a full http:// or https:// URL")
+    def public_list(self) -> list[dict[str, Any]]:
+        return [public(i) for i in self.configured()]
+
+    def add(self, url: str, name: str = "", fps: float = DEFAULT_FPS, *, user: str = "", password: str | None = None,
+            transport: str = "tcp", settle_ms: float = 0.0, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Add or update a camera. password None keeps the stored one (editing the name must not wipe it).
+        Returns the public view (no password)."""
+        clean, url_user, url_password = split_credentials(url)
+        u = urlparse(clean)
+        if u.scheme.lower() not in SCHEMES or not u.netloc:
+            raise ValueError("Enter a full http://, https:// or rtsp:// address")
         if self._path is None:
             raise ValueError("no configuration file for network cameras")
+        user = (user or url_user or "").strip()
+        if password is None and url_password is not None:
+            password = url_password
         with self._lock:
-            items = [i for i in self.configured() if i["url"] != url.strip()]
-            entry = {"url": url.strip(), "name": name.strip() or _default_name(url), "fps": float(fps or DEFAULT_FPS)}
+            items = self.configured()
+            old = next((i for i in items if i["url"] == clean), {})
+            items = [i for i in items if i["url"] != clean]
+            entry: dict[str, Any] = {"url": clean, "name": (name or "").strip() or old.get("name") or _default_name(clean),
+                                     "fps": float(fps or DEFAULT_FPS), "kind": kind_of(clean)}
+            if user:
+                entry["user"] = user
+                entry["password"] = old.get("password", "") if password is None else password
+            if is_rtsp(clean):
+                entry["transport"] = "udp" if transport == "udp" else "tcp"
+                entry["settle_ms"] = max(0.0, min(float(settle_ms or 0.0), 2000.0))
+            for k, v in (extra or {}).items():
+                if k not in ("url", "serial", "password", "user"):
+                    entry[k] = v
             items.append(entry)
             self._save(items)
         entry["serial"] = serial_for_url(entry["url"])
-        return entry
+        return public(entry)
 
     def remove(self, serial: str) -> bool:
         with self._lock:
@@ -237,7 +332,7 @@ class NetCamDriver:
     def _save(self, items: list[dict[str, Any]]) -> None:
         assert self._path is not None
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        clean = [{"url": i["url"], "name": i.get("name", ""), "fps": i.get("fps", DEFAULT_FPS)} for i in items]
+        clean = [{k: v for k, v in i.items() if k != "serial"} for i in items]
         tmp = self._path.with_suffix(".tmp")
         tmp.write_text(json.dumps(clean, indent=1), encoding="utf-8")
         tmp.replace(self._path)
@@ -245,51 +340,106 @@ class NetCamDriver:
     # ------------------------------------------------------------------ driver contract
     def info(self) -> DriverInfo:
         n = len(self.configured())
-        return DriverInfo(driver_id=self.driver_id, label="Network cameras (HTTP snapshot / MJPEG)", installed=True,
-                          ready=True, version="HTTP", production=False,
+        return DriverInfo(driver_id=self.driver_id, label="IP cameras (HTTP snapshot / MJPEG / RTSP)", installed=True,
+                          ready=True, version="HTTP + RTSP (FFMPEG)", production=False,
                           notes=f"{n} configured. Identity = URL (WEAK): development and trials only; frames are "
-                                "NON_PRODUCTION. Add one on the Cameras page (Add network camera).")
+                                "NON_PRODUCTION. Add one on the Cameras page (Add camera > IP camera or ONVIF).")
 
     def _identity(self, item: dict[str, Any]) -> CameraIdentity:
-        host = urlparse(item["url"]).netloc
-        return CameraIdentity(serial=serial_for_url(item["url"]), vendor=f"Network ({host})", model=item["name"],
-                              driver_id=self.driver_id, interface=item["url"], ip=host.split(":")[0],
+        u = urlparse(item["url"])
+        host = u.netloc
+        onvif = item.get("onvif") or {}
+        vendor = onvif.get("manufacturer") or f"Network ({host})"
+        model = item["name"] if not onvif.get("model") else f"{onvif.get('model')} ({item['name']})"
+        return CameraIdentity(serial=serial_for_url(item["url"]), vendor=vendor, model=model,
+                              driver_id=self.driver_id, interface=redact(item["url"]), ip=(u.hostname or ""),
+                              firmware=onvif.get("firmware") or None,
                               strength=IdentityStrength.WEAK, production_allowed=False)
 
-    def discover(self) -> list[CameraInfo]:
-        out: list[CameraInfo] = []
-        for item in self.configured():
-            details: dict[str, Any] = {"url": item["url"], "name": item["name"], "fps": item["fps"]}
-            reachable, status = False, "not-detected"
-            try:
-                with urllib.request.urlopen(item["url"], timeout=PROBE_TIMEOUT_S) as resp:
-                    ctype = resp.headers.get("Content-Type", "")
-                    details["content_type"] = ctype
-                    data = resp.read(4_000_000) if "multipart" not in ctype.lower() else resp.read(400_000)
-                if "multipart" in ctype.lower():
-                    a = data.find(b"\xff\xd8")
-                    b = data.find(b"\xff\xd9", a + 2)
-                    data = data[a:b + 2] if a >= 0 and b > a else b""
-                img = _decode(data)
-                if img is not None:
-                    reachable, status = True, "weak-identity"
-                    details["max_resolution"] = f"{img.shape[1]}x{img.shape[0]}"
-                    details["megapixels"] = round(img.shape[0] * img.shape[1] / 1e6, 2)
-                else:
-                    details["error"] = "the URL did not return an image"
-            except Exception as exc:  # noqa: BLE001
-                details["error"] = f"{type(exc).__name__}: {exc}"
-            out.append(CameraInfo(identity=self._identity(item), reachable=reachable, status=status, details=details))
-        return out
+    def _probe(self, item: dict[str, Any]) -> CameraInfo:
+        details: dict[str, Any] = {"url": redact(item["url"]), "name": item["name"], "fps": item["fps"],
+                                   "kind": item.get("kind") or kind_of(item["url"]),
+                                   "has_password": bool(item.get("password")), "source": item.get("source", "url")}
+        for k in ("transport", "settle_ms", "onvif", "snapshot_url"):
+            if k in item:
+                details[k] = redact(item[k]) if k == "snapshot_url" else item[k]
+        reachable, status = False, "not-detected"
+        t0 = time.monotonic()
+        try:
+            img = self._probe_rtsp(item) if is_rtsp(item["url"]) else self._probe_http(item, details)
+            if img is not None:
+                reachable, status = True, "weak-identity"
+                details["max_resolution"] = f"{img.shape[1]}x{img.shape[0]}"
+                details["megapixels"] = round(img.shape[0] * img.shape[1] / 1e6, 2)
+                details["probe_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+            else:
+                details["error"] = "the address did not return an image"
+        except Exception as exc:  # noqa: BLE001
+            details["error"] = f"{type(exc).__name__}: {exc}".replace(item["url"], redact(item["url"]))
+            if "401" in details["error"]:
+                details["error"] += " - check the user name and password"
+        return CameraInfo(identity=self._identity(item), reachable=reachable, status=status, details=details)
 
-    def open(self, serial: str) -> NetCamHandle:
+    def _probe_http(self, item: dict[str, Any], details: dict[str, Any]) -> np.ndarray | None:
+        opener = http_opener(item["url"], item.get("user", ""), item.get("password", ""))
+        with opener.open(item["url"], timeout=PROBE_TIMEOUT_S) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            details["content_type"] = ctype
+            data = resp.read(4_000_000) if "multipart" not in ctype.lower() else resp.read(400_000)
+        details["kind"] = kind_of(item["url"], ctype)
+        if "multipart" in ctype.lower():
+            a = data.find(b"\xff\xd8")
+            b = data.find(b"\xff\xd9", a + 2)
+            data = data[a:b + 2] if a >= 0 and b > a else b""
+        return _decode(data)
+
+    def _probe_rtsp(self, item: dict[str, Any]) -> np.ndarray | None:
+        url = with_credentials(item["url"], item.get("user", ""), item.get("password", ""))
+        transport = item.get("transport", "tcp")
+        if self._rtsp_factory is not None:
+            cap = self._rtsp_factory(url, transport)
+        else:
+            cap = open_ffmpeg(url, transport, open_timeout_ms=int(PROBE_TIMEOUT_S * 1000),
+                              read_timeout_ms=int(PROBE_TIMEOUT_S * 1000))
+        try:
+            if cap is None or not cap.isOpened():
+                raise ConnectionError("the RTSP stream did not open (address, path, user or password?)")
+            ok, img = cap.read()
+            return img if ok and img is not None and img.size else None
+        finally:
+            if cap is not None:
+                cap.release()
+
+    def discover(self) -> list[CameraInfo]:
+        items = self.configured()
+        if not items:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, len(items)), thread_name_prefix="clcv-netprobe") as pool:
+            return list(pool.map(self._probe, items))
+
+    def diagnose(self, serial: str) -> dict[str, Any]:
+        """One probe of a configured camera (used when it is not open): reachable, kind, probe time, error."""
         item = next((i for i in self.configured() if i["serial"] == serial), None)
         if item is None:
             raise CameraNotFoundError(f"network camera {serial} is not configured")
-        return NetCamHandle(self._identity(item), item["url"], item["name"], item["fps"])
+        info = self._probe(item)
+        return {"reachable": info.reachable, **info.details}
+
+    def open(self, serial: str) -> NetCamHandle | RtspHandle:
+        item = next((i for i in self.configured() if i["serial"] == serial), None)
+        if item is None:
+            raise CameraNotFoundError(f"network camera {serial} is not configured")
+        if is_rtsp(item["url"]):
+            return RtspHandle(self._identity(item), with_credentials(item["url"], item.get("user", ""),
+                                                                     item.get("password", "")),
+                              item["name"], transport=item.get("transport", "tcp"),
+                              settle_ms=float(item.get("settle_ms") or 0.0), capture_factory=self._rtsp_factory,
+                              shown_url=redact(item["url"]))
+        return NetCamHandle(self._identity(item), item["url"], item["name"], item["fps"], user=item.get("user", ""),
+                            password=item.get("password", ""))
 
 
 def _default_name(url: str) -> str:
     u = urlparse(url)
     tail = u.path.rstrip("/").split("/")[-1] or "camera"
-    return f"{u.netloc} {tail}"
+    return f"{u.hostname or u.netloc} {tail}"

@@ -173,3 +173,68 @@ def _read(nodes: NodeAccess, s: Setting) -> Any:
         return nodes.read(s.name)
     except Exception:  # noqa: BLE001 - unreadable counts as a mismatch
         return None
+
+
+# ---------------------------------------------------------------------- settings panel (what the camera supports)
+CONTROL_FEATURES: tuple[tuple[str, str, str], ...] = (
+    ("ExposureTime", "camera", "us"), ("Gain", "camera", "dB"), ("BlackLevel", "image", ""), ("Gamma", "image", ""),
+    ("BalanceWhiteAuto", "colour", ""), ("PixelFormat", "format", ""), ("Width", "format", "px"),
+    ("Height", "format", "px"), ("BinningHorizontal", "format", ""), ("AcquisitionFrameRate", "format", "fps"),
+    ("TriggerMode", "trigger", ""), ("TriggerSource", "trigger", ""), ("TriggerActivation", "trigger", ""),
+    ("TriggerDelay", "trigger", "us"), ("GevSCPSPacketSize", "network", "bytes"),
+    ("GevSCPD", "network", "ticks"), ("DeviceLinkThroughputLimit", "network", "B/s"),
+)
+"""Features shown in the live view's settings panel, in this order, when the camera has them."""
+_AUTO_OF = {"ExposureTime": "ExposureAuto", "Gain": "GainAuto"}
+
+
+def describe_controls(nodes: NodeAccess) -> dict[str, dict[str, Any]]:
+    """Settings panel entries for the features this camera supports (missing ones are simply not listed).
+
+    Numbers: {kind, value, min, max, step, unit, writable}; enumerations: {kind "enum", value, entries}; auto pairs
+    (ExposureAuto / GainAuto) become auto_capable / auto flags on their value feature. limits() and entries() are
+    optional NodeAccess extensions; without them a number is shown read-only."""
+    out: dict[str, dict[str, Any]] = {}
+    _select(nodes, ("TriggerSelector", "FrameStart"))
+    for name, group, unit in CONTROL_FEATURES:
+        try:
+            if not nodes.available(name):
+                continue
+            kind = nodes.kind(name)
+            value = nodes.read(name)
+        except Exception:  # noqa: BLE001 - an unreadable feature is left out
+            continue
+        entry: dict[str, Any] = {"kind": kind, "value": value, "group": group, "unit": unit,
+                                 "writable": bool(nodes.writable(name)), "default": value}
+        if kind in ("int", "float"):
+            limits = getattr(nodes, "limits", None)
+            lo_hi = limits(name) if callable(limits) else None
+            if lo_hi is None:
+                entry["writable"] = False
+                lo_hi = (value, value)
+            entry["min"], entry["max"] = lo_hi
+            entry["step"] = nodes.increment(name) or (1 if kind == "int" else None)
+        elif kind == "enum":
+            entries = getattr(nodes, "entries", None)
+            entry["entries"] = list(entries(name)) if callable(entries) else [value]
+        else:
+            continue
+        auto = _AUTO_OF.get(name)
+        if auto and nodes.available(auto):
+            try:
+                entry["auto_capable"] = True
+                entry["auto"] = str(nodes.read(auto)) != "Off"
+            except Exception:  # noqa: BLE001
+                entry["auto_capable"] = False
+        out[name] = entry
+    return out
+
+
+def controls_view(nodes: NodeAccess, *, device: str = "", path: str = "") -> dict[str, Any]:
+    """The controls() answer of a GenICam handle (same shape as the USB and network handles)."""
+    ctl = describe_controls(nodes)
+    fmt = {k: ctl[n]["value"] for k, n in (("width", "Width"), ("height", "Height"), ("pixel_format", "PixelFormat"))
+           if n in ctl}
+    return {"device": device, "path": path, "modes": [], "format": fmt, "controls": ctl, "genicam": True,
+            "note": "Only the settings this camera reports are shown. Changes are written now and read back; "
+                    "use Save settings to program to keep them."}

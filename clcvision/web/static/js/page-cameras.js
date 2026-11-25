@@ -3,7 +3,8 @@
 // and imaging health against the commissioning baseline.
 import { el, api, badge, fmtNum, statusClass, toast } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, stateBadge, button, act, dialog, fmtAge, loading, confirmBox } from "/static/js/ui.js";
-import { openLive, addNetworkCamera, modeText } from "/static/js/page-cameras-live.js";
+import { openLive, addNetworkCamera, modeText, openDiagnostics } from "/static/js/page-cameras-live.js";
+import { addCameraCard } from "/static/js/page-cameras-add.js";
 
 const root = document.getElementById("root");
 const plugRoot = document.getElementById("plug");
@@ -14,6 +15,9 @@ let ov = null;
 let discovered = null;
 let health = [];
 const TECH = () => can("technician");
+const SOURCES = ["netcam", "insight", "folder"];       // cameras added by hand: removing them deletes their address
+// "Add a camera" (Find cameras for every kind, manual add, Fix IP) on top of the page; it keeps its own state.
+const addHost = addCameraCard(() => ({ bindings: (ov && ov.bindings) || [], required_roles: (ov && ov.required_roles) || [], station: ov && ov.station }), () => load());
 const CAM_STATUS = { ok: ["OK", "ok"], "wrong-subnet": ["WARNING", "wrong subnet"], "in-use": ["BUSY", "in use"], "not-detected": ["FAULT", "not detected"], "weak-identity": ["WARNING", "weak identity"] };
 
 function camStatus(s) {
@@ -117,11 +121,15 @@ async function notThis(c, btn) {
   if (await act(btn, () => api("POST", "/api/cameras/" + encodeURIComponent(c.serial) + "/ignore"), "It will not be offered again")) watchNow(true);
 }
 
+let plugAll = false;
+const PLUG_MAX = 2;          // more unused cameras than this: one line points to the Add a camera cards instead
 function renderPlug() {
   if (!plugRoot) return;
   const p = plug || {};
   const rows = [];
-  for (const c of p.new_cameras || []) {
+  const fresh = p.new_cameras || [];
+  const shown = plugAll || fresh.length <= PLUG_MAX + 1 ? fresh : fresh.slice(0, PLUG_MAX);
+  for (const c of shown) {
     rows.push(el("div", { class: "cam-new", role: "status" },
       el("span", { class: "cam-dot" + (c.just_plugged ? " pulse" : ""), "aria-hidden": "true" }),
       el("div", { class: "grow" }, el("div", { class: "cam-title" }, c.title),
@@ -130,6 +138,12 @@ function renderPlug() {
       button("Use for this station", (e, b) => useForStation(c, b), { kind: "primary big", disabled: !can("engineer"), why: needRole("engineer") }),
       button("Live view", () => { const cam = camOf(c.serial); if (cam) openLive(cam, { bindings: ov.bindings, onChange: load }); }, { disabled: !TECH() || !camOf(c.serial), why: !TECH() ? needRole("technician") : "Press Discover first.", explain: true }),
       button("Not this camera", (e, b) => notThis(c, b), { disabled: !TECH(), why: needRole("technician") })));
+  }
+  if (shown.length < fresh.length) {
+    rows.push(el("div", { class: "cam-new cam-more", role: "status" },
+      el("div", { class: "grow" }, el("div", { class: "cam-sub" }, (fresh.length - shown.length) + " more connected camera(s) not used yet: " +
+        fresh.slice(shown.length).map((c) => c.title.replace(/^New camera found:\s*/, "").replace(/,.*$/, "")).join(", ") + ". Their cards are under Add a camera.")),
+      button("Show all", () => { plugAll = true; renderPlug(); })));
   }
   for (const r of (p.roles || []).filter((x) => x.missing)) {
     rows.push(el("div", { class: "cam-missing", role: "alert" },
@@ -177,10 +191,10 @@ function bindingsCard() {
 }
 
 async function forget(c, btn) {
-  const net = c.identity.driver_id === "netcam";
+  const net = SOURCES.includes(c.identity.driver_id);
   if (!confirm("Remove " + (c.identity.model || c.identity.serial) + " (" + c.identity.serial + ") from the camera list?\n" +
     (net ? "Its network address is deleted too." : "If it is still connected it comes back at the next Discover."))) return;
-  const path = (net ? "/api/cameras/network/" : "/api/cameras/") + encodeURIComponent(c.identity.serial);
+  const path = (net ? "/api/cameras/source/" : "/api/cameras/") + encodeURIComponent(c.identity.serial);
   if (await act(btn, () => api("DELETE", path), "Camera removed from the list")) { discovered = discovered ? discovered.filter((x) => x.identity.serial !== c.identity.serial) : discovered; load(); }
 }
 
@@ -188,6 +202,8 @@ function connection(c) {
   const d = c.details || {};
   if (c.identity.driver_id === "uvc") return "USB" + (d.vid ? " " + d.vid + ":" + d.pid : "") + (d.index !== undefined ? "  (index " + d.index + ")" : "");
   if (c.identity.driver_id === "netcam") return d.url || c.identity.interface || "-";
+  if (c.identity.driver_id === "folder") return d.path || c.identity.interface || "-";
+  if (c.identity.driver_id === "insight") return (c.identity.ip || d.host || "-") + " (Native Mode)";
   return (c.identity.ip || "-") + " / " + (c.identity.mac || "-");
 }
 
@@ -211,6 +227,7 @@ function camerasCard() {
     { label: "", render: (c) => el("div", { class: "row gap-s" },
         button("Live view", () => openLive(c, { bindings: ov.bindings, onChange: load }), { kind: "primary", disabled: !TECH() || c.reachable === false, why: !TECH() ? needRole("technician") : "Camera not reachable: check its cable and power, then press Discover.", explain: true }),
         button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable: check its cable and power, then press Discover.", explain: true }),
+        button("Diagnostics", () => openDiagnostics(c.identity.serial, c.identity.model || c.identity.serial), { disabled: !TECH(), why: needRole("technician") }),
         c.binding ? null : button("Remove", (e, btn) => forget(c, btn), { disabled: !TECH(), why: needRole("technician") })) },
   ], rows, { empty: empty("No cameras known yet.", "Press Discover to look for USB, network and industrial cameras.") }));
 }
@@ -242,7 +259,7 @@ function driversCard() {
 }
 
 function render() {
-  mount(root, el("div", { class: "stack" }, bindingsCard(), camerasCard(), el("div", { class: "grid-2 collapse-md" }, healthCard(), driversCard())));
+  mount(root, el("div", { class: "stack" }, addHost, bindingsCard(), camerasCard(), el("div", { class: "grid-2 collapse-md" }, healthCard(), driversCard())));
 }
 
 async function load() {

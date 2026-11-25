@@ -24,8 +24,44 @@ function exposureShort(v) {
   const s = Math.pow(2, v);
   return s >= 1 ? fmtNum(s, 1) + " s" : fmtNum(s * 1000, s < 0.01 ? 1 : 0) + " ms";
 }
-function valueText(name, v) { return name === "ExposureTime" ? exposureText(v) : String(v); }
-function rangeText(name, c) { return name === "ExposureTime" ? exposureShort(c.min) + " .. " + exposureShort(c.max) : c.min + " .. " + c.max; }
+// GenICam cameras report ExposureTime in microseconds (unit "us"); USB (DirectShow) cameras in log2 seconds.
+const isLog2 = (name, c) => name === "ExposureTime" && !(c && c.unit === "us");
+function usText(v) { const n = Number(v); return n >= 1000 ? fmtNum(n / 1000, n >= 100000 ? 0 : 1) + " ms" : fmtNum(n, 0) + " us"; }
+function numText(name, v, c) {
+  if (v === null || v === undefined) return "-";
+  if (c && c.unit === "us") return usText(v);
+  if (typeof v === "number" && !Number.isInteger(v)) return fmtNum(v, 2) + (c && c.unit ? " " + c.unit : "");
+  return String(v) + (c && c.unit && c.unit !== "us" ? " " + c.unit : "");
+}
+function valueText(name, v, c) { return isLog2(name, c) ? exposureText(v) : numText(name, v, c); }
+function rangeText(name, c) { return isLog2(name, c) ? exposureShort(c.min) + " .. " + exposureShort(c.max) : numText(name, c.min, c) + " .. " + numText(name, c.max, c); }
+const VERDICT = { ok: ["s-ok", "OK"], warn: ["s-warn", "Check"], bad: ["s-ng", "Problem"], unknown: ["", "Unknown"] };
+
+function checksView(d) {
+  return el("div", { class: "diag-list" }, (d.checks || []).map((c) => {
+    const [cls, text] = VERDICT[c.verdict] || VERDICT.unknown;
+    return el("div", { class: "diag-row v-" + c.verdict }, el("span", { class: "badge " + cls }, text), el("strong", {}, c.label), el("span", { class: "diag-text" }, c.text));
+  }));
+}
+
+export async function openDiagnostics(serial, title) {
+  const enc = encodeURIComponent(serial);
+  const box = el("div", { class: "stack" }, el("div", { class: "muted" }, "Checking the camera..."));
+  const again = button("Check again", () => run());
+  async function run() {
+    box.replaceChildren(el("div", { class: "muted" }, "Checking the camera..."));
+    try {
+      const d = await api("GET", "/api/cameras/" + enc + "/diagnostics", undefined, { quiet: true });
+      const raw = { ...(d.driver || {}), ...(d.live || {}) };
+      box.replaceChildren(kv([["Camera", (d.vendor || "") + " " + (d.model || "")], ["Kind", d.kind_label + "  (" + d.driver_id + ")"],
+          ["Open now", d.open ? "yes" : "no"], ["Used by", (d.bindings || []).map((b) => b.station + "/" + b.role + " " + b.state).join(", ") || "-"]]),
+        checksView(d),
+        Object.keys(raw).length ? el("details", {}, el("summary", {}, "Raw counters"), el("pre", { class: "small mono diag-raw" }, JSON.stringify(raw, null, 1))) : null);
+    } catch (err) { box.replaceChildren(el("div", { class: "banner ng" }, el("strong", {}, err.message || String(err)), err.action ? el("div", {}, err.action) : null)); }
+  }
+  dialog("Diagnostics - " + (title || serial), box, [again]);
+  run();
+}
 export function modeText(m) { return m && m.width ? m.width + "x" + m.height + " " + (m.pixel_format || "") + (m.fps ? " @ " + fmtNum(m.fps, 0) + " fps" : "") : "-"; }
 const sameMode = (a, b) => !!a && !!b && a.width === b.width && a.height === b.height && a.pixel_format === b.pixel_format;
 const cssVar = (name, dflt) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || dflt;
@@ -255,13 +291,24 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     }, 220);
   }
 
+  function enumRow(name, c) {
+    const sel = el("select", { "aria-label": LABEL[name] || name }, (c.entries || [c.value]).map((x) => el("option", { value: String(x) }, String(x))));
+    sel.value = String(c.value);
+    sel.disabled = !can("technician") || c.writable === false;
+    sel.addEventListener("change", () => queue({ [name]: sel.value }));
+    return el("div", { class: "ctl-row ctl-enum", title: (LABEL[name] || name) + ": " + (c.entries || []).join(", ") },
+      el("span", { class: "ctl-name" }, LABEL[name] || name, el("small", {}, c.group || "")), sel, el("span"), el("span"));
+  }
+
   function controlRow(name, c) {
+    if (c.kind === "enum") return enumRow(name, c);
     const tech = can("technician");
-    const out = el("span", { class: "mono small" }, valueText(name, c.value));
+    const log2 = isLog2(name, c);
+    const out = el("span", { class: "mono small" }, valueText(name, c.value, c));
     const slider = el("input", { type: "range", min: String(c.min), max: String(c.max), step: String(c.step || 1), value: String(c.value),
       "aria-label": LABEL[name] || name });
-    slider.disabled = !tech || (c.auto && c.auto_capable);
-    slider.addEventListener("input", () => { out.textContent = valueText(name, Number(slider.value)); queue({ [name]: Number(name === "ExposureTime" ? Math.pow(2, Number(slider.value)) * 1e6 : slider.value) }); });
+    slider.disabled = !tech || (c.auto && c.auto_capable) || c.writable === false;
+    slider.addEventListener("input", () => { out.textContent = valueText(name, Number(slider.value), c); queue({ [name]: Number(log2 ? Math.pow(2, Number(slider.value)) * 1e6 : slider.value) }); });
     let auto = null;
     if (c.auto_capable && AUTO[name]) {
       auto = el("input", { type: "checkbox", "aria-label": "Automatic " + (LABEL[name] || name) });
@@ -269,7 +316,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
       auto.disabled = !tech;
       auto.addEventListener("change", () => { slider.disabled = auto.checked; queue({ [AUTO[name]]: auto.checked ? "Continuous" : "Off" }); });
     }
-    return el("div", { class: "ctl-row", title: "range " + rangeText(name, c) + ", default " + valueText(name, c.default) },
+    return el("div", { class: "ctl-row", title: "range " + rangeText(name, c) + ", default " + valueText(name, c.default, c) },
       el("span", { class: "ctl-name" }, LABEL[name] || name, el("small", {}, rangeText(name, c))), slider, out,
       auto ? el("label", { class: "small" }, auto, " auto") : el("span"));
   }
@@ -329,7 +376,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     if (caps && !caps.focus) notes.push("Focus is set on the lens (no focus motor).");
     const defaults = button("Defaults", () => {
       const f = {};
-      for (const n of names) { f[n] = n === "ExposureTime" ? Math.pow(2, ctl[n].default) * 1e6 : ctl[n].default; if (AUTO[n] && ctl[n].auto_capable) f[AUTO[n]] = "Continuous"; }
+      for (const n of names) { if (ctl[n].writable === false) continue; f[n] = isLog2(n, ctl[n]) ? Math.pow(2, ctl[n].default) * 1e6 : ctl[n].default; if (AUTO[n] && ctl[n].auto_capable) f[AUTO[n]] = "Continuous"; }
       queue(f);
     }, { disabled: !can("technician") || !names.length, why: needRole("technician") });
     statsText(info);
@@ -368,9 +415,22 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     if (r) toast("Saved to P" + r.program.number + " r" + r.program.revision + " (" + r.program.state + "): " + Object.keys(r.features).length + " settings", "ok");
   }, { disabled: !can("engineer"), why: needRole("engineer") });
 
+  // per-kind diagnostics (GigE subnet / firewall / packets, USB mode and bandwidth, IP latency / frame age /
+  // reconnects, In-Sight login / online / transfer, folder last file age)
+  const diagBox = el("div", { class: "small muted" }, "Press Check to test the connection.");
+  const diagCard = el("div", { class: "helper" },
+    el("div", { class: "helper-head" }, el("strong", {}, "Diagnostics"), button("Check", async (e, b) => {
+      b.disabled = true;
+      try { diagBox.replaceChildren(checksView(await api("GET", "/api/cameras/" + enc + "/diagnostics", undefined, { quiet: true }))); }
+      catch (err) { diagBox.replaceChildren(el("span", { class: "ng-text" }, err.message || String(err))); }
+      finally { b.disabled = false; }
+    })), diagBox);
+  const drv = cam.identity.driver_id;
+  const kindNote = drv === "insight" ? el("div", { class: "banner warn" }, "Cognex In-Sight - not yet proven on a real In-Sight: Test mode only. The live view shows the camera's current picture and never triggers it.")
+    : (cam.identity.strength === "weak" && drv !== "uvc") ? el("div", { class: "banner info" }, "Test mode only: this source cannot prove which physical camera it is.") : null;
   const body = el("div", { class: "live-grid" },
-    el("div", { class: "stack-s" }, problem, tools, stage, info, camStats),
-    el("div", { class: "stack" }, focusCard, exposureCard, panel,
+    el("div", { class: "stack-s" }, kindNote, problem, tools, stage, info, camStats),
+    el("div", { class: "stack" }, focusCard, exposureCard, panel, diagCard,
       el("div", { class: "stack-s" }, el("strong", {}, "Station role"),
         el("div", { class: "row gap-s wrap" }, roleIn, useBtn),
         el("div", { class: "small muted" }, "The camera starts PENDING: Test mode runs on it right away; Production needs a qualified industrial camera.")),

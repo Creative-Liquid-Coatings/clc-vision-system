@@ -26,20 +26,146 @@ import numpy as np
 from ..model.camera import CameraIdentity, CameraInfo, CameraProfile, DriverInfo, IdentityStrength
 from .base import AppliedSettings, Frame, FrameStatus
 from .common import CameraNotFoundError, CameraUnavailableError, failed_frame
-from .genicam_profile import apply_features
+from .genicam_profile import apply_features, controls_view
 
 ENV_VAR = "GENICAM_GENTL64_PATH"
-INSTALL_NOTE = ("No GenTL producer found in GENICAM_GENTL64_PATH. Install Balluff Impact Acquire (GenTL producer) "
-                "for non-Basler GigE Vision cameras such as the Cognex CIC.")
+INSTALL_NOTE = ("No GenTL producer found (GENICAM_GENTL64_PATH and the usual install folders of Basler, Teledyne FLIR, "
+                "Allied Vision, IDS, Balluff, Euresys, Hikrobot, Daheng, Cognex were searched). GigE Vision cameras "
+                "such as the Cognex CIC work with the built-in GigE Vision driver; for USB3 Vision, frame grabbers or "
+                "a maker's own path install its GenTL producer, e.g. Balluff Impact Acquire.")
 # GenICam Bayer names are offset by one pixel from OpenCV's (verified against pylon's converter).
 _BAYER = {"BayerRG8": cv2.COLOR_BayerBG2BGR, "BayerBG8": cv2.COLOR_BayerRG2BGR,
           "BayerGR8": cv2.COLOR_BayerGB2BGR, "BayerGB8": cv2.COLOR_BayerGR2BGR}
 _MONO_DEEP = {"Mono10": 10, "Mono12": 12, "Mono14": 14, "Mono16": 16}
 
 
-def find_producers(value: str | None = None) -> list[Path]:
-    """GenTL producer files listed by GENICAM_GENTL64_PATH (directories are searched for *.cti)."""
-    raw = os.environ.get(ENV_VAR, "") if value is None else value
+SEARCH_ENV = "CLCV_GENTL_SEARCH"
+"""Set to 0 to look only at GENICAM_GENTL64_PATH (no scan of the usual install folders)."""
+
+VENDOR_DIRS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("Basler pylon", ("Basler",)),
+    ("Teledyne FLIR Spinnaker", ("Teledyne\\Spinnaker", "FLIR Systems\\Spinnaker", "Point Grey Research\\Spinnaker")),
+    ("Allied Vision Vimba X", ("Allied Vision",)),
+    ("IDS peak", ("IDS",)),
+    ("Balluff / Matrix Vision Impact Acquire", ("Balluff", "MATRIX VISION")),
+    ("Euresys eGrabber", ("Euresys",)),
+    ("Hikrobot MVS", ("MVS", "Hikrobot")),
+    ("Daheng Galaxy", ("Daheng Imaging",)),
+    ("Cognex", ("Cognex",)),
+    ("Teledyne DALSA Sapera", ("Teledyne DALSA",)),
+    ("The Imaging Source", ("The Imaging Source Europe GmbH",)),
+    ("Matrox", ("Matrox Imaging",)),
+)
+"""Install folders (under Program Files, Program Files (x86) and Common Files) where makers put their GenTL
+producers. Searched a few levels deep for *.cti; 32-bit producers are listed but never loaded (this is 64-bit)."""
+_SKIP_DIRS = {"win32", "x86", "i86", "32bit", "cti32", "win32_i86", "lib32", "bin32", "arm64", "linux", "doc", "docs",
+              "samples", "examples", "include", "help", "license"}
+
+
+def program_dirs() -> list[Path]:
+    seen: dict[str, Path] = {}
+    for var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramW6432", "CommonProgramFiles",
+                "CommonProgramFiles(x86)"):
+        value = os.environ.get(var)
+        if value and Path(value).is_dir():
+            seen.setdefault(str(Path(value)).lower(), Path(value))
+    return list(seen.values())
+
+
+def pe_machine(path: Path) -> str:
+    """"x64", "x86", "arm64" or "?" from the DLL's PE header (a .cti file is a DLL)."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4096)
+        off = int.from_bytes(head[0x3C:0x40], "little")
+        if head[:2] != b"MZ" or head[off:off + 4] != b"PE\x00\x00":
+            return "?"
+        machine = int.from_bytes(head[off + 4:off + 6], "little")
+    except (OSError, ValueError):
+        return "?"
+    return {0x8664: "x64", 0x14C: "x86", 0xAA64: "arm64"}.get(machine, "?")
+
+
+_INSTALL_CACHE: dict[str, tuple[float, list[dict]]] = {}
+INSTALL_CACHE_S = 60.0
+
+
+def install_producers(roots: list[Path] | None = None, *, max_depth: int = 6, budget_s: float = 1.5) -> list[dict]:
+    """GenTL producers found in the makers' usual install folders: [{path, vendor, machine}]. The default search is
+    cached for a minute (driver info is asked for on every page refresh)."""
+    import time as _time
+    if roots is None:
+        hit = _INSTALL_CACHE.get("default")
+        if hit is not None and _time.monotonic() - hit[0] < INSTALL_CACHE_S:
+            return list(hit[1])
+        found = _install_walk(program_dirs(), max_depth, budget_s)
+        _INSTALL_CACHE["default"] = (_time.monotonic(), found)
+        return list(found)
+    return _install_walk(roots, max_depth, budget_s)
+
+
+def _install_walk(roots: list[Path], max_depth: int, budget_s: float) -> list[dict]:
+    import time as _time
+    deadline = _time.monotonic() + budget_s
+    found: list[dict] = []
+    for base in roots:
+        for vendor, subdirs in VENDOR_DIRS:
+            for sub in subdirs:
+                top = base / sub
+                if not top.is_dir():
+                    continue
+                for dirpath, dirnames, filenames in os.walk(top):
+                    depth = len(Path(dirpath).relative_to(top).parts)
+                    dirnames[:] = [d for d in dirnames if d.lower() not in _SKIP_DIRS and depth < max_depth]
+                    for name in filenames:
+                        if name.lower().endswith(".cti"):
+                            path = Path(dirpath) / name
+                            found.append({"path": path, "vendor": vendor, "machine": pe_machine(path)})
+                    if _time.monotonic() > deadline:
+                        return found
+    return found
+
+
+def find_producers(value: str | None = None, *, roots: list[Path] | None = None) -> list[Path]:
+    """64-bit GenTL producers: the ones listed by GENICAM_GENTL64_PATH (directories are searched for *.cti) and, when
+    value is None, the ones in the makers' usual install folders. An explicit value means "exactly this list"."""
+    if value is not None:
+        return _listed(value)
+    found = _listed(os.environ.get(ENV_VAR, ""))
+    if os.environ.get(SEARCH_ENV, "1").strip().lower() not in ("0", "false", "no", "off"):
+        found += [p["path"] for p in install_producers(roots) if p["machine"] in ("x64", "?")]
+    unique: dict[str, Path] = {}
+    for path in found:
+        unique.setdefault(str(path.resolve()).lower(), path)
+    return list(unique.values())
+
+
+def producer_report(roots: list[Path] | None = None) -> list[dict]:
+    """Every producer found, where it came from and whether this 64-bit app can load it (Cameras page)."""
+    out: dict[str, dict] = {}
+    for path in _listed(os.environ.get(ENV_VAR, "")):
+        out[str(path.resolve()).lower()] = {"path": str(path), "file": path.name, "vendor": _vendor_of(path),
+                                            "source": ENV_VAR, "machine": pe_machine(path)}
+    if os.environ.get(SEARCH_ENV, "1").strip().lower() not in ("0", "false", "no", "off"):
+        for p in install_producers(roots):
+            out.setdefault(str(p["path"].resolve()).lower(), {"path": str(p["path"]), "file": p["path"].name,
+                                                               "vendor": p["vendor"], "source": "install folder",
+                                                               "machine": p["machine"]})
+    for item in out.values():
+        item["usable"] = item["machine"] in ("x64", "?")
+    return sorted(out.values(), key=lambda i: (not i["usable"], i["vendor"], i["file"].lower()))
+
+
+def _vendor_of(path: Path) -> str:
+    text = str(path).lower()
+    for vendor, subdirs in VENDOR_DIRS:
+        if any(s.lower() in text for s in subdirs):
+            return vendor
+    return ""
+
+
+def _listed(raw: str) -> list[Path]:
+    """Producer files listed in a GENICAM_GENTL64_PATH-style value (directories are searched for *.cti)."""
     found: list[Path] = []
     for entry in raw.split(os.pathsep):
         entry = entry.strip().strip('"')
@@ -172,6 +298,20 @@ class _GenApiNodes:
     def execute(self, name: str) -> None:
         self._node(name).execute()
 
+    def limits(self, name: str) -> tuple[float, float] | None:
+        try:
+            node = self._node(name)
+            return float(node.min), float(node.max)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def entries(self, name: str) -> list[str]:
+        try:
+            node = self._node(name)
+            return [str(s) for s in node.symbolics]
+        except Exception:  # noqa: BLE001
+            return []
+
 
 class GenTLHandle:
     """An opened GenTL camera (harvesters ImageAcquirer). close() always destroys the acquirer."""
@@ -229,6 +369,13 @@ class GenTLHandle:
                 meta["mismatches"] = sorted(self._applied.mismatches)
             return Frame(image=image, frame_id=self._counter, timestamp_ns=time.time_ns(), camera_serial=serial,
                          status=status, settings_hash=settings_hash, meta=meta)
+
+    def controls(self) -> dict[str, Any]:
+        """Settings this camera supports (live view panel)."""
+        with self._lock:
+            self._check_open()
+            return controls_view(_GenApiNodes(self._ia.remote_device.node_map), device=self.identity.model,
+                                 path=self.identity.interface or "")
 
     def close(self) -> None:
         with self._lock:

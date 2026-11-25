@@ -353,8 +353,11 @@ def save_to_program(serial: str, body: SaveSettingsBody, request: Request) -> di
     ctx = get_ctx(request)
     role = clean_text(body.role, "role", max_len=40, required=True)
     info = ctx.fleet.controls(serial)
-    from ...acquisition.dshow import features_from_controls
-    features = features_from_controls(info.get("controls") or {})
+    if info.get("genicam"):
+        features = _genicam_features(info.get("controls") or {})
+    else:
+        from ...acquisition.dshow import features_from_controls
+        features = features_from_controls(info.get("controls") or {})
     fmt = info.get("format") or {}
     for key, name in (("width", "Width"), ("height", "Height"), ("pixel_format", "PixelFormat")):
         if fmt.get(key):
@@ -395,3 +398,211 @@ def forget_camera(serial: str, request: Request) -> dict[str, Any]:
 def health(request: Request) -> dict[str, Any]:
     ctx = get_ctx(request)
     return {"station": station_id(ctx), "items": jsonable(ctx.fleet.health(station_id(ctx)))}
+
+
+
+def _genicam_features(controls: dict[str, Any]) -> dict[str, Any]:
+    """Program features from a GenICam camera's settings panel: writable values plus the auto modes."""
+    features: dict[str, Any] = {}
+    for name, c in controls.items():
+        if not isinstance(c, dict) or not c.get("writable"):
+            continue
+        if c.get("auto_capable"):
+            features[{"ExposureTime": "ExposureAuto", "Gain": "GainAuto"}.get(name, name + "Auto")] = \
+                "Continuous" if c.get("auto") else "Off"
+            if c.get("auto"):
+                continue
+        if c.get("value") is not None:
+            features[name] = c["value"]
+    return features
+
+
+# ---------------------------------------------------------------------- Add camera: find, manual add, fix IP
+class IpCamBody(BaseModel):
+    url: str
+    name: str = ""
+    fps: float = 5.0
+    user: str = ""
+    password: str | None = None
+    transport: str = "tcp"
+    settle_ms: float = 0.0
+
+
+class OnvifBody(BaseModel):
+    address: str
+    user: str = ""
+    password: str = ""
+    name: str = ""
+    profile: str | None = None
+
+
+class InsightBody(BaseModel):
+    host: str
+    user: str = "admin"
+    password: str | None = None
+    name: str = ""
+    port: int = 23
+    trigger: str = "sw8"
+
+
+class GigeIpBody(BaseModel):
+    ip: str
+
+
+class FolderBody(BaseModel):
+    path: str
+    pattern: str = ""
+    name: str = ""
+    wait_ms: int = 5000
+
+
+class ForceIpBody(BaseModel):
+    mac: str
+    ip: str
+    subnet: str
+    gateway: str = "0.0.0.0"
+    confirm: bool = False
+
+
+def _fleet_fn(ctx: AppContext, name: str) -> Any:
+    fn = getattr(ctx.fleet, name, None)
+    if not callable(fn):
+        raise ServiceError("not-supported", "This station's camera service cannot do that yet.",
+                           "Update the station software.")
+    return fn
+
+
+def _secret(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if len(value) > 128 or any(ord(ch) < 32 for ch in value):
+        raise ServiceError("bad-password", "The password is too long or contains control characters.",
+                           "Use at most 128 printable characters.")
+    return value
+
+
+@router.post("/find")
+def find_cameras(request: Request) -> dict[str, Any]:
+    """Find cameras: every driver, the raw GigE Vision discovery (wrong subnets too), ONVIF WS-Discovery and the
+    USB devices without a driver, in parallel (about 3 s). Read-only. Answers with one card per camera."""
+    require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    fn = getattr(ctx.fleet, "find_cameras", None)
+    if callable(fn):
+        return jsonable(fn(station_id(ctx)))
+    cards = []
+    for info in ctx.fleet.discover():                       # older fleet service: plain discovery as cards
+        ident = info.identity
+        cards.append({"id": ident.serial, "serial": ident.serial, "kind": "genicam", "kind_label": ident.driver_id,
+                      "driver": ident.driver_id, "driver_label": ident.driver_id, "vendor": ident.vendor,
+                      "model": ident.model, "address": ident.ip or ident.interface or "", "status":
+                      "ready" if info.reachable else "offline", "status_text": info.status, "capabilities": [],
+                      "notes": [], "actions": ["use", "test", "live"] if info.reachable else [], "known": True,
+                      "present": info.reachable, "bindings": [], "identity": ident.strength.value})
+    return {"station": station_id(ctx), "cards": cards, "drivers": [], "producers": [], "took_ms": None,
+            "summary": {"cameras": len(cards)}, "basic": True}
+
+
+@router.get("/producers")
+def producers(request: Request) -> dict[str, Any]:
+    """GenTL producers (.cti) found in GENICAM_GENTL64_PATH and the makers' usual install folders."""
+    ctx = get_ctx(request)
+    fn = getattr(ctx.fleet, "producers", None)
+    return {"items": jsonable(fn()) if callable(fn) else []}
+
+
+@router.post("/add/ip")
+def add_ip_camera(body: IpCamBody, request: Request) -> dict[str, Any]:
+    """Add an IP camera: HTTP snapshot, MJPEG or RTSP address with an optional login (never echoed back)."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    url = clean_text(body.url, "url", max_len=400, required=True)
+    name = clean_text(body.name or "", "name", max_len=80)
+    cam_user = clean_text(body.user or "", "user", max_len=64)
+    fn = getattr(ctx.fleet, "add_ip_camera", None)
+    if not callable(fn):
+        return jsonable(ctx.fleet.add_network_camera(url, name, float(body.fps or 5.0), user["name"]))
+    return jsonable(fn(url, name, float(body.fps or 5.0), user["name"], station=station_id(ctx), cam_user=cam_user,
+                       password=_secret(body.password), transport="udp" if body.transport == "udp" else "tcp",
+                       settle_ms=float(body.settle_ms or 0.0)))
+
+
+@router.post("/add/onvif")
+def add_onvif_camera(body: OnvifBody, request: Request) -> dict[str, Any]:
+    """Add an ONVIF camera: the camera reports its own stream / snapshot address (login required)."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    address = clean_text(body.address, "address", max_len=300, required=True)
+    return jsonable(_fleet_fn(ctx, "add_onvif_camera")(
+        address, clean_text(body.user or "", "user", max_len=64), _secret(body.password) or "",
+        clean_text(body.name or "", "name", max_len=80), user["name"], station=station_id(ctx),
+        profile=clean_text(body.profile, "profile", max_len=64) if body.profile else None))
+
+
+@router.post("/add/insight")
+def add_insight_camera(body: InsightBody, request: Request) -> dict[str, Any]:
+    """Add a Cognex In-Sight by IP: one Native Mode login proves the address and reads the serial number."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    host = clean_text(body.host, "host", max_len=253, required=True)
+    if not 1 <= int(body.port) <= 65535:
+        raise ServiceError("bad-port", "The port must be 1-65535 (Native Mode uses 23).")
+    return jsonable(_fleet_fn(ctx, "add_insight_camera")(
+        host, clean_text(body.user or "admin", "user", max_len=64), _secret(body.password),
+        clean_text(body.name or "", "name", max_len=80), user["name"], station=station_id(ctx), port=int(body.port),
+        trigger="none" if body.trigger == "none" else "sw8"))
+
+
+@router.post("/add/gige")
+def add_gige_by_ip(body: GigeIpBody, request: Request) -> dict[str, Any]:
+    """GigE Vision camera by IP address (unicast discovery; remembered for the next Find)."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    ip = clean_text(body.ip, "ip", max_len=45, required=True)
+    return jsonable(_fleet_fn(ctx, "add_gige_by_ip")(ip, user["name"], station=station_id(ctx)))
+
+
+@router.post("/add/folder")
+def add_watch_folder(body: FolderBody, request: Request) -> dict[str, Any]:
+    """Watch folder (engineer+: it reads a folder of this PC or a network share)."""
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    path = clean_text(body.path, "path", max_len=400, required=True)
+    pattern = clean_text(body.pattern or "", "pattern", max_len=120)
+    return jsonable(_fleet_fn(ctx, "add_watch_folder")(
+        path, pattern, clean_text(body.name or "", "name", max_len=80), user["name"], station=station_id(ctx),
+        wait_ms=int(body.wait_ms or 5000)))
+
+
+@router.delete("/source/{serial}")
+def remove_source(serial: str, request: Request) -> dict[str, Any]:
+    """Remove an added IP camera, In-Sight or watch folder (never a bound one)."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    fn = getattr(ctx.fleet, "remove_source", None)
+    if not callable(fn):
+        return {"removed": bool(ctx.fleet.remove_network_camera(serial, user["name"]))}
+    return {"removed": bool(fn(serial, user["name"]))}
+
+
+@router.post("/gige/force-ip")
+def gige_force_ip(body: ForceIpBody, request: Request) -> dict[str, Any]:
+    """Fix IP: give a GigE Vision camera on the wrong subnet a temporary address in the PC's camera network
+    (engineer+, explicit confirmation, audited before anything is sent)."""
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    if not body.confirm:
+        raise ServiceError("confirm-required", "Changing a camera's IP address needs an explicit confirmation.",
+                           "Tick the confirmation in the Fix IP dialog.")
+    mac = clean_text(body.mac, "mac", max_len=17, required=True)
+    ip = clean_text(body.ip, "ip", max_len=15, required=True)
+    subnet = clean_text(body.subnet, "subnet", max_len=15, required=True)
+    gateway = clean_text(body.gateway or "0.0.0.0", "gateway", max_len=15)
+    return jsonable(_fleet_fn(ctx, "force_gige_ip")(mac, ip, subnet, user["name"], gateway=gateway or "0.0.0.0"))
+
+
+@router.get("/{serial}/diagnostics")
+def diagnostics(serial: str, request: Request) -> dict[str, Any]:
+    """Per-kind diagnostics: plain checks (ok / warn / bad / unknown) plus the raw counters."""
+    require_at_least(request, "technician")
+    return jsonable(_fleet_fn(get_ctx(request), "diagnostics")(serial))

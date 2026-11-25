@@ -19,12 +19,16 @@ from .base import CameraDriver, CameraHandle
 from .common import CameraUnavailableError, TimedCall
 
 DISCOVERY_LIMIT_S: dict[str, float] = {"replay": 2.0, "synthetic": 2.0, "uvc": 3.5, "pylon": 8.0, "gentl": 8.0,
-                                       "netcam": 6.0}
+                                       "netcam": 6.0, "gige": 4.0, "insight": 4.0, "folder": 2.0}
 """Per-driver discovery limits. UVC probing has its own 3 s budget inside the driver."""
 
 DEFAULT_LIMIT_S = 5.0
 
-PRIORITY: tuple[str, ...] = ("pylon", "gentl", "uvc", "netcam", "synthetic", "replay")
+PRIORITY: tuple[str, ...] = ("pylon", "gentl", "gige", "uvc", "insight", "netcam", "folder", "synthetic", "replay")
+"""Vendor SDKs (pylon, a maker's GenTL producer) come before the built-in GigE Vision driver for the same serial: the
+maker's path is the better-proven one when it is installed."""
+FIND_LIMIT_S = 3.0
+"""Per-driver limit of the Cameras page "Find cameras" scan (all drivers run in parallel)."""
 DEV_DRIVERS = frozenset({"synthetic", "replay"})
 
 
@@ -95,13 +99,34 @@ def _build_gentl(settings: Any) -> CameraDriver:
     return GenTLDriver()
 
 
+def _build_gige(settings: Any) -> CameraDriver:
+    try:
+        from .gige.driver import GigEVisionDriver
+    except ImportError as exc:
+        raise ImportError(f"the built-in GigE Vision driver is not part of this build yet ({exc})") from exc
+    return GigEVisionDriver(Path(settings.data_dir))
+
+
+def _build_insight(settings: Any) -> CameraDriver:
+    from .insight import InSightDriver
+    return InSightDriver(Path(settings.data_dir) / "fleet" / "insight_cameras.json")
+
+
+def _build_folder(settings: Any) -> CameraDriver:
+    from .folder import WatchFolderDriver
+    return WatchFolderDriver(Path(settings.data_dir) / "fleet" / "watch_folders.json")
+
+
 _BUILDERS: tuple[tuple[str, str, Callable[[Any], CameraDriver]], ...] = (
     ("replay", "Replay folders", _build_replay),
     ("synthetic", "Synthetic test camera (development only)", _build_synthetic),
     ("uvc", "USB cameras (UVC)", _build_uvc),
-    ("netcam", "Network cameras (HTTP)", _build_netcam),
+    ("netcam", "IP cameras (HTTP snapshot / MJPEG / RTSP)", _build_netcam),
     ("pylon", "Basler pylon (GigE / USB3 Vision)", _build_pylon),
     ("gentl", "GenTL producers (GenICam)", _build_gentl),
+    ("gige", "GigE Vision cameras (built-in, any maker)", _build_gige),
+    ("insight", "Cognex In-Sight (Native Mode)", _build_insight),
+    ("folder", "Watch folders (pictures saved by another device)", _build_folder),
 )
 
 
@@ -175,6 +200,27 @@ class DriverRegistry:
             t.join(max(0.0, start + budget - time.monotonic()))
         return self._merge(found)
 
+    def discover_each(self, driver_ids: Iterable[str] | None = None, *,
+                      limit_s: float | None = None) -> dict[str, list[CameraInfo] | None]:
+        """Discovery of several drivers in parallel, NOT merged (the Find cameras page shows who saw what).
+        Each driver gets min(its limit, limit_s); a driver that failed or did not answer in time maps to None."""
+        ids = [d for d in (driver_ids if driver_ids is not None else self._drivers) if d in self._drivers]
+        found: dict[str, list[CameraInfo] | None] = {d: None for d in ids}
+
+        def work(driver_id: str) -> None:
+            cams = self._discover_one(driver_id, self._drivers[driver_id], limit_s=limit_s)
+            report = self._reports.get(driver_id)
+            found[driver_id] = cams if report is None or report.ok else None
+
+        threads = [threading.Thread(target=work, args=(d,), name=f"clcv-find-{d}", daemon=True) for d in ids]
+        start = time.monotonic()
+        for t in threads:
+            t.start()
+        budget = max((min(self._limit(d), limit_s or self._limit(d)) for d in ids), default=0.0) + 0.5
+        for t in threads:
+            t.join(max(0.0, start + budget - time.monotonic()))
+        return dict(found)
+
     def open(self, identity: CameraIdentity) -> CameraHandle:
         """Open a camera through the driver that discovered it (never by index)."""
         driver = self._drivers.get(identity.driver_id)
@@ -185,10 +231,11 @@ class DriverRegistry:
     def _limit(self, driver_id: str) -> float:
         return float(self._limits.get(driver_id, DEFAULT_LIMIT_S))
 
-    def _discover_one(self, driver_id: str, driver: CameraDriver) -> list[CameraInfo]:
+    def _discover_one(self, driver_id: str, driver: CameraDriver, *, limit_s: float | None = None) -> list[CameraInfo]:
         start = time.monotonic()
+        limit = self._limit(driver_id) if limit_s is None else min(self._limit(driver_id), float(limit_s))
         try:
-            cameras = self._calls[driver_id].run(driver.discover, self._limit(driver_id))
+            cameras = self._calls[driver_id].run(driver.discover, limit)
             valid = [c for c in cameras if isinstance(c, CameraInfo) and c.identity.driver_id == driver_id]
             error = "" if len(valid) == len(cameras) else f"{len(cameras) - len(valid)} malformed entries dropped"
             report = DiscoveryReport(driver_id, not error, len(valid), round(time.monotonic() - start, 3), error)
