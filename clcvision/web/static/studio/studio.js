@@ -315,6 +315,8 @@ async function main() {
       const q = S.boot.revision ? "?rev=" + encodeURIComponent(S.boot.revision) : "";
       const data = await api("GET", "/api/studio/programs/" + S.boot.number + q, undefined, { quiet: true });
       setProgram(data.program, metaOf(data));
+      // QA2 #4 (lane CAM2): a program made on the Inspect page opens on the capture it was made from
+      S.sourceImage = data.source_image_id || null;
     } catch (err) {
       fatal(err);
       return;
@@ -324,7 +326,8 @@ async function main() {
   setStep(initialStep(), { quiet: true });
   renderAll();
   await library.load();
-  const first = library.firstImage();
+  const source = S.sourceImage && S.libraryById && S.libraryById[S.sourceImage] ? S.sourceImage : null;
+  const first = source || library.firstImage();
   if (first) library.pick(first);
   if (S.boot.mode === "new") settingsDialog();
 }

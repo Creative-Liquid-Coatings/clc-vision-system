@@ -58,6 +58,9 @@ class InspectionResult:
     challenge_part: str | None = None
     evidence: dict[str, str] = field(default_factory=dict)  # camera role -> lossless image path
     source: str = ""                        # "trigger" | "replay" | "manual" | "challenge"
+    # lane CAM2: camera role -> the full profile the camera ran with ({"features", "program_keys", "default_keys"}):
+    # the station default part under the program's own settings (runtime/station.py default_part)
+    camera_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def passed(self) -> bool:
         return self.total == TotalStatus.OK and not self.is_test and self.challenge_part is None

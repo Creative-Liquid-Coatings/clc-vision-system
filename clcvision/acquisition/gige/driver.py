@@ -33,7 +33,7 @@ from ...model.camera import (
 from ..base import AppliedSettings, Frame, FrameStatus
 from ..common import CameraNotFoundError, CameraUnavailableError, failed_frame
 from ..genicam_profile import apply_features, controls_view
-from . import discovery, netif
+from . import discovery, netif, nicinfo
 from .device import ControlLost, GigECamera, GigEError, GrabOutcome
 from .gvcp import GVCP_PORT, STATUS_ACCESS_DENIED, GvcpError
 from .gvsp import DEFAULT_RCVBUF
@@ -87,6 +87,8 @@ class GigEHandle:
         self._counter = 0
         self.no_stream_grabs = 0
         self._mtu: int | None = None
+        self._live: Frame | None = None           # live view: last picture and when it was taken (latest())
+        self._live_t = 0.0
 
     @property
     def closed(self) -> bool:
@@ -123,8 +125,42 @@ class GigEHandle:
                     raise CameraUnavailableError(f"camera {self.identity.serial} is closed")
                 view = controls_view(nodes, device=self.identity.model, path=self.identity.ip or "")
             view["stream"] = {"packet_size": cam.packet_size, "mode": cam.mode, "heartbeat_ms": cam.heartbeat_ms,
+                              "live_fps_cap": round(self.live_fps_cap(), 1),
                               **{k: v for k, v in self.stream_stats().items() if k != "gvcp"}}
             return view
+
+    LIVE_FPS_MAX = 8.0
+
+    def live_fps_cap(self) -> float:
+        """Live view frame-rate cap: at most LIVE_FPS_MAX and at most 60 % of what the link carries at this frame size
+        (12 MP on 1 Gbit/s is ~105 ms on the wire -> about 5.7 fps), so a trigger finds the link free."""
+        cam = self.camera
+        if cam.stream_options.get("live_fps"):
+            return max(0.2, float(cam.stream_options["live_fps"]))
+        wire_ms = (cam.pacer.last_plan or {}).get("frame_wire_ms")
+        if not wire_ms and cam.receiver is not None and cam.receiver._payload_size > 1:
+            speed = (cam.link or {}).get("speed_mbps") or 1000
+            wire_ms = cam.receiver._payload_size * 8.0 / (float(speed) * 1000.0)
+        cap = self.LIVE_FPS_MAX
+        if wire_ms:
+            cap = min(cap, 0.6 * 1000.0 / float(wire_ms))
+        return max(0.5, cap)
+
+    def latest(self, wait_ms: int = 3000) -> Frame:
+        """Live view (fleet preview): the newest picture, at most live_fps_cap() new pictures per second, shared by
+        every viewer. A failed grab shows the last good picture for up to 2 s, then the failure with its reason."""
+        with self._lock:
+            live, live_t = self._live, self._live_t
+        if live is not None and time.monotonic() - live_t < 1.0 / self.live_fps_cap():
+            return live
+        frame = self.grab(max(500, int(wait_ms)))
+        with self._lock:
+            if frame.image.size:
+                self._live, self._live_t = frame, time.monotonic()
+                return frame
+            if self._live is not None and time.monotonic() - self._live_t < 2.0:
+                return self._live
+        return frame
 
     def grab(self, timeout_ms: int = 1000) -> Frame:
         """One frame. A software-triggered frame that lost packets is taken once more with a new trigger when the
@@ -263,6 +299,12 @@ class GigEHandle:
     def stream_stats(self) -> dict[str, Any]:
         receiver = self.camera.receiver
         stats = receiver.stats.as_dict() if receiver is not None else {}
+        if receiver is not None:
+            stats["receive_thread_priority_raised"] = bool(receiver.priority_raised)
+            stats["resend_ignored"] = bool(receiver.resend_ignored)
+        stats["pacing"] = dict(self.camera.pacing or {})
+        if self.camera.packet_note:
+            stats["packet_note"] = self.camera.packet_note
         client = self.camera.client
         if client is not None:
             stats["gvcp"] = dict(vars(client.stats))
@@ -441,6 +483,11 @@ class GigEVisionDriver:
                     cam.set_packet_size(cam.packet_size)
                 except Exception as exc:  # noqa: BLE001
                     report["jumbo"] = {"error": str(exc)}
+            nic_name = (report.get("link") or {}).get("interface")
+            if nic_name:
+                nicinfo.prefetch(nic_name)          # adapter settings (PowerShell) while the frames run
+            nic_before = nicinfo.counters(nic_name) if nic_name else None
+            stats_before = handle.stream_stats()
             times: list[float] = []
             statuses: list[str] = []
             t_start = time.perf_counter()
@@ -462,7 +509,19 @@ class GigEVisionDriver:
                 verdicts.append(FIREWALL_MESSAGE)
             else:
                 report["firewall"] = "ok"
-            if stats.get("loss_percent", 0.0) > 1.0:
+            report["pacing"] = stats.get("pacing")
+            nic_after = nicinfo.counters(nic_name) if nic_name else None
+            packets = int(stats.get("packets", 0)) - int(stats_before.get("packets", 0))
+            dropped = (nic_after["discarded"] - nic_before["discarded"]) if nic_before and nic_after else None
+            adv = nicinfo.advanced_cached(nic_name, 1.5) if nic_name else {}
+            lost = sum(1 for s in statuses if s not in ("OK", "CONFIG_MISMATCH", "NON_PRODUCTION"))
+            report["nic"] = {"name": nic_name, "dropped_during_test": dropped, "packets_during_test": packets,
+                             "settings": adv}
+            advice = nicinfo.advice(nic_name or "the camera network card", adv, discarded=dropped, packets=packets,
+                                    recovered_percent=float(stats.get("recovered_percent") or 0.0), lost_frames=lost,
+                                    frames=len(statuses), packet_size=int(cam.packet_size or 0))
+            verdicts.extend(advice)
+            if stats.get("loss_percent", 0.0) > 1.0 and not advice:
                 verdicts.append(f"Packet loss {stats['loss_percent']} %: use a dedicated NIC, check the cable, "
                                 "raise GevSCPD (packet delay) or enable jumbo frames.")
             if all(s in ("OK", "CONFIG_MISMATCH", "NON_PRODUCTION") for s in statuses) and report["firewall"] == "ok":
