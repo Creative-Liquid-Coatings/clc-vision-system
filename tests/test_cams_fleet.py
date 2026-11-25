@@ -166,6 +166,8 @@ def test_manual_adds_never_return_or_audit_a_password(world):
     fleet, audit = make_fleet(world)
     ip = fleet.add_ip_camera(world.rtsp.url, "rtsp", 5, "tech", station=STATION, cam_user="op", password="pw")
     assert ip["reachable"] is True and ip["card"]["status"] == "ready" and ip["card"]["kind"] == "ip"
+    # the ONVIF stand-in streams from the same RTSP server: adding that address again is refused (QA 2026-11-25)
+    fleet._registry.driver("netcam").remove(ip["camera"]["serial"])
     onv = fleet.add_onvif_camera(world.onvif.xaddr, "admin", "secret", "", "tech", station=STATION)
     assert onv["camera"]["onvif"]["manufacturer"] == "FakeVision" and onv["profiles"][0]["token"] == "main"
     ins = fleet.add_insight_camera("127.0.0.1", "admin", "", "", "tech", station=STATION, port=world.insight.port)
@@ -181,7 +183,7 @@ def test_manual_adds_never_return_or_audit_a_password(world):
         fleet.add_onvif_camera(world.onvif.xaddr, "admin", "bad", "", "tech")
     assert exc.value.code == "onvif-login"
     with pytest.raises(ServiceError) as exc:
-        fleet.add_insight_camera("127.0.0.1", "admin", "bad", "", "tech", port=world.insight.port)
+        fleet.add_insight_camera("127.0.0.1", "admin", "bad", "", "tech", port=world.insight.port, replace=True)
     assert exc.value.code == "insight-login"
     fleet.close_all()
 

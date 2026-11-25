@@ -84,7 +84,7 @@ def test_in_sight_add_never_echoes_the_password(app):
         assert "s3cret" not in app.client.get(path).text
     assert "s3cret" not in app.client.post("/api/cameras/find").text
     bad = app.client.post("/api/cameras/add/insight", json={"host": "127.0.0.1", "port": app.insight.port,
-                                                            "password": "wrong"})
+                                                            "password": "wrong", "replace": True})
     assert bad.status_code >= 400 and bad.json()["error"] == "insight-login" and "wrong" not in bad.text
     assert app.client.delete("/api/cameras/source/" + serial).json() == {"removed": True}
 

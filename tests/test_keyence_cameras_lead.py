@@ -83,3 +83,48 @@ def test_gige_diagnostics_use_the_open_handle_under_the_camera_lock():
     out = CameraSourcesMixin.diagnostics(f, "S1")
     assert calls == [("S1", 3, False, handle, True)] and out["open"] is True
     assert _accepts(Drv().diagnose, "handle") and not _accepts(lambda serial: None, "handle")
+
+
+# ---------------------------------------------------------------------------------------------- QA lane findings
+from pathlib import Path  # noqa: E402
+
+import pytest  # noqa: E402
+
+from clcvision.fleet.sources import plain_error  # noqa: E402
+from clcvision.runtime.services import ServiceError  # noqa: E402
+from tests.test_cams_fleet import STATION, make_fleet, world  # noqa: E402,F401 (fixture)
+
+
+def test_adding_an_existing_camera_asks_before_replacing_it(world):  # noqa: F811
+    fleet, audit = make_fleet(world)
+    first = fleet.add_ip_camera(world.rtsp.url, "Line cam", 5, "tech", station=STATION, cam_user="op", password="pw")
+    with pytest.raises(ServiceError) as exc:
+        fleet.add_ip_camera(world.rtsp.url, "Other name", 5, "tech", station=STATION, cam_user="x", password="y")
+    assert exc.value.code == "camera-exists" and "Line cam" in exc.value.message and "y" not in exc.value.message.split()
+    again = fleet.add_ip_camera(world.rtsp.url, "Other name", 5, "tech", station=STATION, cam_user="op",
+                                password="pw", replace=True)
+    assert again["camera"]["name"] == "Other name" and again["camera"]["serial"] == first["camera"]["serial"]
+    fleet.add_insight_camera("127.0.0.1", "admin", "", "", "tech", station=STATION, port=world.insight.port)
+    with pytest.raises(ServiceError) as exc:
+        fleet.add_insight_camera("127.0.0.1", "admin", "", "", "tech", station=STATION, port=world.insight.port)
+    assert exc.value.code == "camera-exists" and "In-Sight at 127.0.0.1" in exc.value.message
+    out = fleet.add_insight_camera("127.0.0.1", "admin", "", "renamed", "tech", station=STATION,
+                                   port=world.insight.port, replace=True)
+    assert out["camera"]["name"] == "renamed"
+    fleet.close_all()
+
+
+def test_camera_errors_are_plain_words():
+    assert "did not answer" in plain_error(TimeoutError("timed out"))
+    assert "refused the connection" in plain_error(ConnectionRefusedError(10061, "actively refused it"))
+    assert "no route" in plain_error(OSError("[WinError 10065] A socket operation was attempted to an unreachable host"))
+    assert plain_error(OSError("[WinError 10054] An existing connection was forcibly closed")) == "the camera closed the connection."
+    assert plain_error(ValueError("ValueError: odd reply from the camera")) == "odd reply from the camera"
+    assert "user name or password" in plain_error(RuntimeError("SOAP fault ter:NotAuthorized"))
+
+
+def test_cameras_page_asks_before_replacing_an_existing_camera():
+    js = (Path(__file__).resolve().parents[1] / "clcvision/web/static/js/page-cameras-add.js").read_text(encoding="utf-8")
+    assert 'err.code === "camera-exists"' in js and "replace: true" in js
+    assert 'sendOrReplace("/api/cameras/add/ip"' in js and 'sendOrReplace("/api/cameras/add/insight"' in js
+

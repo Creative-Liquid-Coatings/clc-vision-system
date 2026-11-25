@@ -426,6 +426,7 @@ class IpCamBody(BaseModel):
     password: str | None = None
     transport: str = "tcp"
     settle_ms: float = 0.0
+    replace: bool = False          # overwrite a camera already added with this address
 
 
 class OnvifBody(BaseModel):
@@ -443,6 +444,7 @@ class InsightBody(BaseModel):
     name: str = ""
     port: int = 23
     trigger: str = "sw8"
+    replace: bool = False
 
 
 class GigeIpBody(BaseModel):
@@ -524,7 +526,7 @@ def add_ip_camera(body: IpCamBody, request: Request) -> dict[str, Any]:
         return jsonable(ctx.fleet.add_network_camera(url, name, float(body.fps or 5.0), user["name"]))
     return jsonable(fn(url, name, float(body.fps or 5.0), user["name"], station=station_id(ctx), cam_user=cam_user,
                        password=_secret(body.password), transport="udp" if body.transport == "udp" else "tcp",
-                       settle_ms=float(body.settle_ms or 0.0)))
+                       settle_ms=float(body.settle_ms or 0.0), replace=bool(body.replace)))
 
 
 @router.post("/add/onvif")
@@ -550,7 +552,7 @@ def add_insight_camera(body: InsightBody, request: Request) -> dict[str, Any]:
     return jsonable(_fleet_fn(ctx, "add_insight_camera")(
         host, clean_text(body.user or "admin", "user", max_len=64), _secret(body.password),
         clean_text(body.name or "", "name", max_len=80), user["name"], station=station_id(ctx), port=int(body.port),
-        trigger="none" if body.trigger == "none" else "sw8"))
+        trigger="none" if body.trigger == "none" else "sw8", replace=bool(body.replace)))
 
 
 @router.post("/add/gige")

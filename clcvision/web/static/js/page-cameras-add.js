@@ -167,6 +167,20 @@ async function afterAdd(r, host, what) {
   render(host); onChange();
 }
 
+// A camera already in the list is never replaced silently: the station says which one it is and asks first.
+async function sendOrReplace(path, body) {
+  try {
+    return await api("POST", path, body, { quiet: true });
+  } catch (err) {
+    if (err && err.code === "camera-exists") {
+      const ok = await confirmBox("Camera already added", err.message + " Replace its settings with the ones entered here?", "Replace", "Keep the existing one");
+      return ok ? await api("POST", path, { ...body, replace: true }) : null;
+    }
+    toast(err.message, "error", err.action);
+    throw err;
+  }
+}
+
 function addIp(host) {
   const url = txt("rtsp://192.168.1.64:554/stream1  or  http://192.168.1.50/snapshot.jpg");
   const name = txt("e.g. Bench camera"), user = txt("user name (optional)"), pass = pwd();
@@ -179,7 +193,7 @@ function addIp(host) {
     el("p", {}, "An IP camera that sends its picture as an RTSP stream, an MJPEG stream or one JPEG per HTTP request. Test mode only: the address does not prove which camera answers."),
     field("Address (URL)", url), field("Name", name), el("div", { class: "grid-2 collapse-md" }, field("User", user), field("Password", pass, "Stored on this station only; never shown again.")), rtspBox);
   const go = button("Add and test", async (e, b) => {
-    const r = await act(b, () => api("POST", "/api/cameras/add/ip", { url: url.value.trim(), name: name.value, user: user.value.trim(), password: pass.value || null, transport: transport.value, settle_ms: Number(settle.value) || 0 }));
+    const r = await act(b, () => sendOrReplace("/api/cameras/add/ip", { url: url.value.trim(), name: name.value, user: user.value.trim(), password: pass.value || null, transport: transport.value, settle_ms: Number(settle.value) || 0 }));
     if (!r) return;
     dlg.close(); afterAdd(r, host, "IP camera");
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
@@ -210,7 +224,7 @@ function addInsight(host) {
     el("p", {}, "Cognex In-Sight smart cameras over Native Mode (Telnet, port 23): log in, trigger (SW8), read the picture (RB). The job's AcquireImage trigger must be Network, Manual or External and the camera Online."),
     field("Camera IP address", host_), field("Name", name), el("div", { class: "grid-2 collapse-md" }, field("User", user), field("Password", pass, "Default: admin with an empty password.")), field("Trigger", trig));
   const go = button("Log in and add", async (e, b) => {
-    const r = await act(b, () => api("POST", "/api/cameras/add/insight", { host: host_.value.trim(), user: user.value.trim() || "admin", password: pass.value, name: name.value, trigger: trig.value }));
+    const r = await act(b, () => sendOrReplace("/api/cameras/add/insight", { host: host_.value.trim(), user: user.value.trim() || "admin", password: pass.value, name: name.value, trigger: trig.value }));
     if (!r) return;
     dlg.close(); afterAdd(r, host, "In-Sight " + ((r.camera && r.camera.serial) || ""));
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });

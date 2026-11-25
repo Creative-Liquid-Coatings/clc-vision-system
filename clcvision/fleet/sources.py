@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import inspect
 import ipaddress
+import logging
 import re
 import threading
 from typing import Any
@@ -46,6 +47,34 @@ def _timed(fn: Any, timeout_s: float) -> tuple[Any, str]:
     if t.is_alive():
         return None, f"no answer within {timeout_s:g} s"
     return box.get("value"), box.get("error", "")
+
+
+log = logging.getLogger(__name__)
+
+_PLAIN_ERRORS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("notauthorized", "not authorized", "unauthorized", "invalid password", "access denied", "login failed",
+      "invalid user"), "the camera refused the user name or password."),
+    (("10060", "timed out", "timeout"), "the camera did not answer in time."),
+    (("10061", "refused"), "the camera refused the connection on that port (the service may be switched off)."),
+    (("10051", "10065", "unreachable", "no route"),
+     "this PC has no route to that address: check the cable, the IP address and this PC's network settings."),
+    (("11001", "11004", "getaddrinfo", "name or service not known", "nodename nor servname"),
+     "that address or camera name could not be found."),
+    (("10054", "connection reset", "forcibly closed"), "the camera closed the connection."),
+)
+
+
+def plain_error(exc: BaseException) -> str:
+    """A network or protocol error in plain words (no Windows error codes or fault names); the raw text goes to the
+    log only."""
+    raw = str(exc) or type(exc).__name__
+    low = (raw + " " + type(exc).__name__).lower()
+    for keys, text in _PLAIN_ERRORS:
+        if any(k in low for k in keys):
+            return text
+    s = re.sub(r"^\[(WinError|Errno) \d+\]\s*", "", raw.strip())
+    s = re.sub(r"^[A-Za-z_.]+(Error|Exception):\s*", "", s)
+    return (s.splitlines() or [""])[0][:200] or "unknown error."
 
 
 def _accepts(fn: Any, name: str) -> bool:
@@ -85,6 +114,19 @@ class CameraSourcesMixin:
                                "Check the Drivers list on the Cameras page and the station log.")
         return driver
 
+    @staticmethod
+    def _refuse_existing(driver: Any, match: Any, what: str, action: str) -> None:
+        """A manual add of a camera that is already in the list must not silently replace the working one (QA
+        2026-11-25): refuse with its name unless the user chose Replace."""
+        configured = getattr(driver, "configured", None)
+        if not callable(configured):
+            return
+        old = next((i for i in configured() if match(i)), None)
+        if old is not None:
+            label = old.get("name") or old.get("serial") or "?"
+            raise ServiceError("camera-exists", f"{what} is already added as \"{label}\" ({old.get('serial', '')}).",
+                               action)
+
     def _card_for(self, driver_id: str, serial: str, station: str) -> dict[str, Any] | None:
         found = self._registry.discover_driver(driver_id)
         report = next((r for r in self._registry.reports() if r.driver_id == driver_id), None)
@@ -99,8 +141,15 @@ class CameraSourcesMixin:
     # ------------------------------------------------------------------ manual add
     def add_ip_camera(self, url: str, name: str, fps: float, user: str, *, station: str = "", cam_user: str = "",
                       password: str | None = None, transport: str = "tcp", settle_ms: float = 0.0,
-                      extra: dict[str, Any] | None = None, event: str = "fleet.ipcam_added") -> dict[str, Any]:
+                      extra: dict[str, Any] | None = None, event: str = "fleet.ipcam_added",
+                      replace: bool = False) -> dict[str, Any]:
         driver = self._driver_or_fail("netcam", "IP camera")
+        if not replace:
+            from ..acquisition.netcam import split_credentials
+            clean = split_credentials(url)[0]
+            self._refuse_existing(driver, lambda i: i.get("url") == clean, "This address",
+                                  "Use that camera from the list, or choose Replace to overwrite its name, login and "
+                                  "settings.")
         try:
             entry = driver.add(url, name, fps, user=cam_user, password=password, transport=transport,
                                settle_ms=settle_ms, extra=extra)
@@ -123,12 +172,13 @@ class CameraSourcesMixin:
         try:
             desc = OnvifClient(address, cam_user, password).describe()
         except OnvifError as exc:
+            log.info("ONVIF add %s failed: %s", address, exc)
             if exc.auth:
-                raise ServiceError("onvif-login", f"The camera refused the login: {exc}",
+                raise ServiceError("onvif-login", "The camera refused the user name or password.",
                                    "Check the user name and password (an ONVIF user may have to be created on the "
                                    "camera's web page first).") from exc
-            raise ServiceError("onvif-failed", str(exc), "Check the address and that ONVIF is switched on in the "
-                               "camera's web page.") from exc
+            raise ServiceError("onvif-failed", f"No ONVIF answer from {address}: {plain_error(exc)}",
+                               "Check the address and that ONVIF is switched on in the camera's web page.") from exc
         profiles = desc["profiles"]
         chosen = next((p for p in profiles if p["token"] == profile), None) if profile else desc["best"]
         if chosen is None or not (chosen.get("stream_uri") or chosen.get("snapshot_uri")):
@@ -152,19 +202,28 @@ class CameraSourcesMixin:
         return out
 
     def add_insight_camera(self, host: str, cam_user: str, password: str | None, name: str, user: str, *,
-                           station: str = "", port: int = 23, trigger: str = "sw8") -> dict[str, Any]:
+                           station: str = "", port: int = 23, trigger: str = "sw8",
+                           replace: bool = False) -> dict[str, Any]:
         from ..acquisition.insight import NativeModeError
         driver = self._driver_or_fail("insight", "Cognex In-Sight")
+        if not replace:
+            want = (host.strip(), int(port or 23))
+            self._refuse_existing(driver, lambda i: (i.get("host"), int(i.get("port", 23) or 23)) == want,
+                                  f"The In-Sight at {host.strip()}",
+                                  "Use that camera from the list, or choose Replace to log in again with these "
+                                  "settings.")
         try:
             entry = driver.add(host, cam_user or "admin", password, name, port=int(port or 23), trigger=trigger)
         except ValueError as exc:
             raise ServiceError("bad-address", str(exc), "Example: 192.168.10.30") from exc
         except NativeModeError as exc:
+            log.info("In-Sight add %s failed: %s", host, exc)
             if exc.login:
-                raise ServiceError("insight-login", str(exc), "Check the user name and password (default: admin "
-                                   "with an empty password).") from exc
-            raise ServiceError("insight-failed", str(exc), "Check the IP address, the cable and that Telnet / "
-                               "Native Mode (port 23) is enabled on the camera.") from exc
+                raise ServiceError("insight-login", f"The In-Sight at {host.strip()} refused the user name or password.",
+                                   "Check the user name and password (default: admin with an empty password).") from exc
+            raise ServiceError("insight-failed", f"No Native Mode answer from {host.strip()}: {plain_error(exc)}",
+                               "Check the IP address, the cable and that Telnet / Native Mode (port 23) is enabled on "
+                               "the camera.") from exc
         self._audit("fleet.insight_added", user, {"serial": entry["serial"], "host": entry["host"],
                                                   "model": entry.get("model"), "user": entry.get("user")},
                     required=False)
