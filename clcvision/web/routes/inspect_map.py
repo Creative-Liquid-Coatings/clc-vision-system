@@ -254,12 +254,20 @@ def zoom_read(body: ZoomReadBody, request: Request) -> dict[str, Any]:
     need = zoomread.feature_need(pm, f)
     ptz = _ptz_of(ctx, meta)
     pose0 = _ptz_pose(meta)
+    pmap = (meta.get("extra") or {}).get("ptz_map")
+    stitched = pose0 is None and isinstance(pmap, dict)
+    if stitched:
+        # a deep-inspect mosaic or a panorama has no single pose: its ptz_map aims, its zoom is the tiles' zoom and its
+        # pixels are camera pixels at that zoom (the live HD Camera mosaic got "This camera cannot zoom", lane LIVE1)
+        pose0 = {"zoom": (meta.get("extra") or {}).get("zoom", pmap.get("zoom"))}
     if ptz is None or pose0 is None:
         return {"ptz": False, "need": need, "advice": zoomread.fixed_advice(need, meta), "job_id": None}
     svc, serial = ptz
     w, h = int(meta.get("width") or pm["image_size"][0]), int(meta.get("height") or pm["image_size"][1])
     try:
-        model = svc.model(serial).scaled_to(w, h)
+        model = svc.model(serial) if stitched else svc.model(serial).scaled_to(w, h)
+        if stitched:
+            w = int(model.width)                        # the camera frame the close-up is taken with
     except Exception as exc:
         raise ServiceError("ptz-no-model", f"Camera {serial} has no extents model yet: {exc}",
                            "Calibrate the camera on the PTZ page first.") from exc

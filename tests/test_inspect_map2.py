@@ -241,6 +241,33 @@ def test_zoom_read_on_the_ptz_simulator_aims_zooms_and_merges(ptz_env):
     assert json.dumps(pm)                                # still plain JSON
 
 
+def test_zoom_read_on_a_ptz_mosaic_aims_through_its_map(ptz_env):
+    """Live HD Camera (lane LIVE1): Zoom in and read on a deep-inspect mosaic answered 'This camera cannot zoom'
+    because a mosaic has no single pose; its ptz_map aims and its zoom is the tiles' zoom."""
+    from clcvision.ptz.geometry import Grid
+    from clcvision.ptz.service import get_ptz
+    from clcvision.ptz.panorama import ptz_map_for
+    c = ptz_env.client
+    shot = c.post(f"/api/ptz/{SER}/capture", json={"title": "overview"})
+    assert shot.status_code == 200, shot.text
+    store = get_captures(ptz_env.ctx)
+    model = get_ptz(ptz_env.ctx).model(SER)
+    z = 2000.0
+    g = Grid(-8.0, 4.0, float(model.ppd(z)), 640, 360)
+    img = store.image(shot.json()["id"])
+    meta = store.create(img, kind="mosaic", user="t", title="mosaic", source={"camera": SER, "kind": "mosaic"},
+                        extra={"ptz_map": ptz_map_for(g, model, z, SER, "mosaic"), "zoom": z})
+    _fake_partmap(store, meta["id"], 640, 360)
+    dry = c.post("/api/inspect/zoom-read", json={"capture_id": meta["id"], "feature_id": "F001", "dry_run": True})
+    assert dry.status_code == 200, dry.text
+    body = dry.json()
+    assert body["ptz"] is True and body["plan"]["zoom"] > z, body       # zooms in from the mosaic's own zoom
+    r = c.post("/api/inspect/zoom-read", json={"capture_id": meta["id"], "feature_id": "F001"})
+    view = _wait(ptz_env.ctx, r.json()["job_id"])
+    assert view["state"] == "done", view
+    assert store.meta(view["result"]["closeup_id"])["parent"] == meta["id"]
+
+
 # ------------------------------------------------------------------------------------------------ QA2 / PTZREAL findings
 def test_hand_words_and_dark_warm_black():
     from clcvision.inspect.detect.base import colour_word
