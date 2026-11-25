@@ -79,6 +79,12 @@ def _build_synthetic(settings: Any) -> CameraDriver:
     return SyntheticDriver()
 
 
+def _build_ptzsim(settings: Any) -> CameraDriver:
+    """PTZ simulator (lane PTZ): development instances only, and only with CLCV_PTZ_SIM=1 as well."""
+    from ..ptz.sim import PtzSimDriver
+    return PtzSimDriver()
+
+
 def _build_uvc(settings: Any) -> CameraDriver:
     from .uvc import UVCDriver
     return UVCDriver()
@@ -120,6 +126,7 @@ def _build_folder(settings: Any) -> CameraDriver:
 _BUILDERS: tuple[tuple[str, str, Callable[[Any], CameraDriver]], ...] = (
     ("replay", "Replay folders", _build_replay),
     ("synthetic", "Synthetic test camera (development only)", _build_synthetic),
+    ("ptzsim", "PTZ simulator (development only)", _build_ptzsim),
     ("uvc", "USB cameras (UVC)", _build_uvc),
     ("netcam", "IP cameras (HTTP snapshot / MJPEG / RTSP)", _build_netcam),
     ("pylon", "Basler pylon (GigE / USB3 Vision)", _build_pylon),
@@ -149,6 +156,8 @@ class DriverRegistry:
         for driver_id, label, build in _BUILDERS:
             if driver_id in DEV_DRIVERS and not dev_cameras_enabled():
                 continue            # synthetic / image-folder cameras: development and automated tests only
+            if driver_id == "ptzsim" and not (dev_cameras_enabled() and os.environ.get("CLCV_PTZ_SIM") == "1"):
+                continue
             try:
                 drivers.append(build(settings))
             except Exception as exc:  # noqa: BLE001 - any import/constructor failure means "not installed"

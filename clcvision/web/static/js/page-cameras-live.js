@@ -6,6 +6,7 @@
 // the video mode is remembered per camera; "Save to program" copies the settings into a draft revision.
 import { el, api, fmtNum, toast, progRev } from "/static/js/common.js";
 import { can, needRole, kv, button, act, dialog, helpTip } from "/static/js/ui.js";
+import { mountPtzPanel } from "/static/js/ptz-panel.js";
 
 const ORDER = ["ExposureTime", "Gain", "Brightness", "Contrast", "Gamma", "Saturation", "Sharpness",
   "WhiteBalanceTemperature", "BacklightCompensation", "Hue", "Focus", "Zoom", "Pan", "Tilt", "Iris", "Roll"];
@@ -436,7 +437,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     : (cam.identity.strength === "weak" && drv !== "uvc") ? el("div", { class: "banner info" }, "Test mode only: this source cannot prove which physical camera it is.") : null;
   const body = el("div", { class: "live-grid" },
     el("div", { class: "stack-s" }, kindNote, problem, tools, stage, info, camStats),
-    el("div", { class: "stack" }, focusCard, exposureCard, panel, diagCard,
+    el("div", { class: "stack" }, mountPtzPanel(el("div"), serial, { live: false, liveImage: img }).el, focusCard, exposureCard, panel, diagCard,
       el("div", { class: "stack-s" }, el("strong", {}, "Station role"),
         el("div", { class: "row gap-s wrap" }, roleIn, useBtn),
         el("div", { class: "small muted" }, "The camera starts PENDING: Test mode runs on it right away; Production needs a qualified industrial camera.")),

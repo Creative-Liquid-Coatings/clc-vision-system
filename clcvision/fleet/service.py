@@ -20,11 +20,13 @@ Implements clcvision.runtime.services.FleetService (lane 14 sections 4.3-4.6, la
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import logging
 import re
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -292,6 +294,29 @@ class FleetServiceImpl(CameraSourcesMixin):
         with self._lock:
             rec = self._last_frames.get(f"{station}/{role}")
             return rec.frame if rec else None
+
+    @contextlib.contextmanager
+    def borrow(self, serial: str, *, timeout_s: float | None = 5.0) -> Iterator[CameraHandle]:
+        """The open handle of any known camera (opened now if needed) with its per-camera lock held, for a short
+        exclusive call sequence by a tool (the PTZ service: write pan/tilt, read controls, grab). Keep the block short:
+        station grabs on this camera wait for it. A driver exception inside the block drops the handle (it is
+        reopened next time), like grab(). ServiceError("camera-busy") when the lock is not free within timeout_s.
+        Additive helper (lane PTZ, 2026-11-25)."""
+        lock = self._serial_lock(serial)
+        if not lock.acquire(timeout=-1 if timeout_s is None else max(0.0, float(timeout_s))):
+            raise ServiceError("camera-busy", f"Camera {serial} is busy (the station or another tool is using it).",
+                               "Wait a moment and try again.")
+        try:
+            handle = self._open_serial(serial, serial)
+            try:
+                yield handle
+            except ServiceError:
+                raise
+            except Exception:
+                self._drop_handle(serial, handle)
+                raise
+        finally:
+            lock.release()
 
     def snapshot(self, serial: str) -> Frame:
         """Preview of any known camera (bound or not); raises ServiceError when no image can be produced."""
