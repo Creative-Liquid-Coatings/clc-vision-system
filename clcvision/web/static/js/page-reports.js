@@ -105,8 +105,8 @@ async function downloadPdf(b) {
     }
     const blob = await res.blob();
     const cd = res.headers.get("Content-Disposition") || "";
-    const m = cd.match(/filename="([^"]+)"/);
-    const a = el("a", { href: URL.createObjectURL(blob), download: m ? m[1] : "report.pdf" });
+    const name = cd.includes('filename="') ? cd.split('filename="')[1].split('"')[0] : "report.pdf";
+    const a = el("a", { href: URL.createObjectURL(blob), download: name || "report.pdf" });
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   } catch (err) {
