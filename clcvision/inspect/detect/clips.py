@@ -78,7 +78,8 @@ def candidates(scene: Scene) -> tuple[list[dict[str, Any]], dict[str, float]]:
     inner = cv2.erode(part, np.ones((3, 3), np.uint8)) & scene.work_mask
     noise = noise_sigma(gray, inner)
     thr = max(26.0 - 12.0 * s, (7.0 - 4.0 * s) * noise)
-    if inner.any():                      # a mottled surface (a PTZ mosaic at full detail) lifts the bar above its texture
+    if scene.part_mask is not None and inner.any():   # a mottled part surface (a PTZ mosaic at full detail) lifts
+        # the bar above its own texture (only on a real outline: a drawn area full of carpet would lift it too far)
         thr = max(thr, (2.0 - 0.8 * s) * float(np.percentile(th[inner > 0], 90)))
     excl = _codes_mask(scene)
     cand = ((th >= thr) & (inner > 0) & (excl == 0)).astype(np.uint8) * 255
