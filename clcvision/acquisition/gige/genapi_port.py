@@ -209,8 +209,21 @@ def build_nodemap(xml_text: str, port: Any) -> Any:
 
 
 def _port_name(xml_text: str) -> str:
-    m = re.search(r"<Port\s+Name=\"([^\"]+)\"", xml_text)
-    return m.group(1) if m else "Device"
+    """The device port of the XML: "Device" when declared (the SFNC convention), else the port most registers use.
+
+    The first <Port> is not necessarily the device port: the Cognex CIC XML (2026-11-25, first real camera on this
+    driver) declares five event ports (EventExposureEndPort...) before "Device"; connecting the GVCP port to an event
+    port leaves every register feature "not available".
+    """
+    ports = re.findall(r"<Port\s+Name=\"([^\"]+)\"", xml_text)
+    if not ports or "Device" in ports:
+        return "Device"
+    uses = {name: 0 for name in ports}
+    for ref in re.findall(r"<pPort>\s*([^<\s]+)\s*</pPort>", xml_text):
+        if ref in uses:
+            uses[ref] += 1
+    plain = [p for p in ports if not re.match(r"(?i)^(event|chunk)", p)] or ports
+    return max(plain, key=lambda p: (uses[p], -ports.index(p)))
 
 
 class GenApiNodes:
@@ -315,6 +328,18 @@ class GenApiNodes:
             return [str(e.symbolic) for e in self._node(name).entries if self._ga.is_available(e)]
         except Exception:  # noqa: BLE001
             return []
+
+    def limits(self, name: str) -> tuple[float, float] | None:
+        """(min, max) of a number feature (settings panel); None when the camera does not report them."""
+        try:
+            node = self._node(name)
+            return float(node.min), float(node.max)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def entries(self, name: str) -> list[str]:
+        """Choices of an enumeration that the camera offers now (settings panel)."""
+        return self.symbols(name)
 
     def execute(self, name: str) -> None:
         self._node(name).execute()

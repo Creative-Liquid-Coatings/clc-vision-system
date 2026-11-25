@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from types import SimpleNamespace
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -136,6 +137,19 @@ def _focus_overshoot(program: Program, cam: Any) -> int:
 
 
 FOCUS_LAND_S = 4.0       # at most this long for a PTZ camera's focus to reach a value written on its own
+MOTION_KEYS = ("Pan", "Tilt", "Zoom", "Focus")
+
+
+def _motion_keys(features: dict[str, Any], read_back: Any) -> list[str]:
+    """Pan/Tilt/Zoom/Focus settings of a profile that the camera really has (it reads them back). A fixed camera
+    bound to a PTZ program's role reports them unsupported (USB: read_back["_unsupported"]) or unreadable (GenICam:
+    None): nothing moves, so there is nothing to wait for. No read-back at all (a fake or an older driver): every
+    requested key counts, as before."""
+    wanted = [k for k in MOTION_KEYS if k in features]
+    if not wanted or not isinstance(read_back, dict) or not read_back:
+        return wanted
+    unsupported = {str(k) for k in (read_back.get("_unsupported") or [])}
+    return [k for k in wanted if k not in unsupported and read_back.get(k) is not None]
 
 
 def _focus_close(got: Any, value: Any) -> bool:
@@ -442,6 +456,10 @@ class StationServiceImpl:
         out.extend(reason(int(f["code"]), NR_FAULT, str(f["text"]), str(f.get("action", ""))) for f in self.faults())
         if program is not None:
             out.extend(self._camera_reasons(program, purpose, mode))
+        elif mode == "production":
+            # no program yet: still say what is wrong with the cameras this station has, so Production shows every
+            # blocking reason at once (real cameras 2026-11-25: a PENDING development webcam showed only "No program")
+            out.extend(self._camera_reasons(self._bound_roles_view(), purpose, mode))
         if purpose == PRODUCTION and mode == "production" and self._challenges is not None:
             due = self._challenge_due()
             if due.get("required"):
@@ -478,6 +496,15 @@ class StationServiceImpl:
             msg = f"Free disk space could not be read: {exc}"
         cache[0], cache[1] = now, msg
         return msg
+
+    def _bound_roles_view(self) -> Any:
+        """The roles bound to this station, shaped like a program's camera list (role, no aim)."""
+        try:
+            roles = sorted({b.role for b in (self._fleet.bindings() or []) if b.station == self._station_id})
+        except Exception:  # noqa: BLE001 - no binding list: nothing to add
+            roles = []
+        cams = [SimpleNamespace(role=r, aim=None) for r in roles]
+        return SimpleNamespace(cameras=cams)
 
     def _camera_reasons(self, program: Program, purpose: str, mode: str) -> list[Reason]:
         out: list[Reason] = []
@@ -769,7 +796,14 @@ class StationServiceImpl:
         return reason(2001, NR_CAMERA, f"Camera role '{role}' grab failed: {type(exc).__name__}: {exc}", role=role)
 
     def _frame_problem(self, role: str, frame: Frame, mode: str, purpose: str) -> Reason | None:
+        meta = frame.meta if isinstance(frame.meta, dict) else {}
+        why, what = str(meta.get("error") or "").strip(), str(meta.get("action") or "").strip() or None
         if not isinstance(frame.image, np.ndarray) or frame.image.size == 0:
+            if why:
+                # the driver says why (camera held by another program, unplugged, packet loss...): real cameras
+                # 2026-11-25 showed "No image data" + "check the trigger LED" for a webcam held by the old app
+                code = 2004 if frame.status in (FrameStatus.TIMEOUT, FrameStatus.INCOMPLETE) else 2001
+                return reason(code, NR_CAMERA, f"No image from role '{role}': {why}", what, role)
             return reason(2004, NR_CAMERA, f"No image data from role '{role}'", role=role)
         try:
             status = FrameStatus(int(frame.status))
@@ -791,10 +825,18 @@ class StationServiceImpl:
                           "in Test mode only", "Production needs an industrial camera with a serial number (GigE "
                           "Vision / USB3 Vision); or switch to Test mode", role)
         if status == FrameStatus.TIMEOUT:
-            return reason(2004, NR_CAMERA, f"No image after trigger from role '{role}' (timeout)", role=role)
+            return reason(2004, NR_CAMERA, f"No image after trigger from role '{role}' (timeout"
+                          + (f": {why})" if why else ")"), what, role)
         if status == FrameStatus.CONFIG_MISMATCH:
+            names = [str(n) for n in (frame.meta or {}).get("mismatches") or []]
+            if names:
+                shown = ", ".join(names[:6]) + (f" (+{len(names) - 6} more)" if len(names) > 6 else "")
+                return reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{role}': the camera did not "
+                              f"take {shown}", "The program's settings may be for another camera: check them in "
+                              "Cameras > Live view and use Save settings to program", role)
             return reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{role}'", role=role)
-        return reason(2004, NR_CAMERA, f"Incomplete image from role '{role}' ({status.name})", role=role)
+        return reason(2004, NR_CAMERA, f"Incomplete image from role '{role}' ({status.name}"
+                      + (f": {why})" if why else ")"), what, role)
 
     def _acquire_and_execute(self, run: _Run, program: Program, purpose: str, mode: str) -> InspectionResult:
         aims = aimed_roles(program)
@@ -963,12 +1005,15 @@ class StationServiceImpl:
                                        f"written: {exc}", "Check the camera on the Cameras page, then retry.",
                                        cam.role))
                 continue
-            if any(k in cam.features for k in ("Pan", "Tilt", "Zoom", "Focus")) and not self._aim.settle(cam.role):
+            motion = _motion_keys(cam.features, getattr(applied, "read_back", None))
+            if motion and not self._aim.settle(cam.role):
                 problems.append(reason(2004, NR_CAMERA, f"The camera of role '{cam.role}' was still moving after "
                                        "turning to the program's view", "Check that nothing blocks the camera, then "
                                        "trigger again", cam.role))
                 continue
-            landed = self._land_focus(cam, program, b.serial)
+            # a camera without pan/tilt/zoom/focus (a fixed industrial camera bound to a PTZ program's role, real
+            # Cognex 2026-11-25) has nothing to wait for: settling it waited 8 s per trigger for a still image
+            landed = self._land_focus(cam, program, b.serial) if motion else None
             if landed is not None:
                 got, still = landed
                 if not still:

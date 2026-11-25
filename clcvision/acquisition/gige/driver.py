@@ -32,7 +32,7 @@ from ...model.camera import (
 )
 from ..base import AppliedSettings, Frame, FrameStatus
 from ..common import CameraNotFoundError, CameraUnavailableError, failed_frame
-from ..genicam_profile import apply_features
+from ..genicam_profile import apply_features, controls_view
 from . import discovery, netif
 from .device import ControlLost, GigECamera, GigEError, GrabOutcome
 from .gvcp import GVCP_PORT, STATUS_ACCESS_DENIED, GvcpError
@@ -63,6 +63,18 @@ def camera_info(dev: discovery.GigEDevice) -> CameraInfo:
     return CameraInfo(identity=identity_for(dev), reachable=dev.reachable, status=status, details=details)
 
 
+def _link_facts(interface_ip: str | None) -> dict[str, Any]:
+    """Name, speed and MTU of the PC network card that reaches the camera (empty facts when unknown)."""
+    try:
+        nif = next((n for n in netif.ipv4_interfaces() if n.ip and n.ip == interface_ip), None)
+    except Exception:  # noqa: BLE001 - facts only
+        nif = None
+    if nif is None:
+        return {"interface_ip": interface_ip}
+    return {"interface": nif.name, "description": nif.description, "interface_ip": nif.ip, "mtu": nif.mtu,
+            "speed_mbps": int(nif.speed_bps // 1_000_000) if nif.speed_bps else None, "up": nif.up}
+
+
 class GigEHandle:
     """An opened GigE Vision camera (thread-safe). close() always releases control of the camera."""
 
@@ -74,6 +86,7 @@ class GigEHandle:
         self._applied: AppliedSettings | None = None
         self._counter = 0
         self.no_stream_grabs = 0
+        self._mtu: int | None = None
 
     @property
     def closed(self) -> bool:
@@ -94,10 +107,42 @@ class GigEHandle:
                     raise CameraUnavailableError(f"camera {self.identity.serial} is closed")
                 applied = apply_features(nodes, profile.features)
                 cam.set_requested(profile.features)
+                cam.refresh_packet_size()     # GevSCPSPacketSize may have been part of the profile
             self._applied = applied
             return applied
 
+    def controls(self) -> dict[str, Any]:
+        """Settings panel of the live view: the SFNC features this camera reports (ranges, choices, auto flags)
+        plus the stream facts (packet size, receive statistics)."""
+        with self._lock:
+            self._check_open()
+            cam = self.camera
+            with cam._lock:
+                nodes = cam.nodes
+                if nodes is None:
+                    raise CameraUnavailableError(f"camera {self.identity.serial} is closed")
+                view = controls_view(nodes, device=self.identity.model, path=self.identity.ip or "")
+            view["stream"] = {"packet_size": cam.packet_size, "mode": cam.mode, "heartbeat_ms": cam.heartbeat_ms,
+                              **{k: v for k, v in self.stream_stats().items() if k != "gvcp"}}
+            return view
+
     def grab(self, timeout_ms: int = 1000) -> Frame:
+        """One frame. A software-triggered frame that lost packets is taken once more with a new trigger when the
+        time allows: the camera of record (Cognex CIC, 12 MP, 8755 packets) never answers packet resends, and the
+        first frame after opening lost 133-2440 packets in 2 of 4 real opens (2026-11-25). The retry is a new
+        exposure, never a repaired old one; meta["retried"] keeps the first failure for the evidence."""
+        t0 = time.monotonic()
+        frame = self._grab_once(timeout_ms)
+        if frame.status == FrameStatus.INCOMPLETE and frame.meta.get("code") == "incomplete" \
+                and frame.meta.get("mode") in ("software", "single") and not self.closed:
+            left_ms = timeout_ms - (time.monotonic() - t0) * 1000.0
+            if left_ms >= max(200.0, float(frame.meta.get("grab_ms") or 0.0)):
+                second = self._grab_once(int(left_ms))
+                second.meta["retried"] = {"error": frame.meta.get("error"), "grab_ms": frame.meta.get("grab_ms")}
+                return second
+        return frame
+
+    def _grab_once(self, timeout_ms: int) -> Frame:
         with self._lock:
             self._check_open()
             serial = self.identity.serial
@@ -136,8 +181,9 @@ class GigEHandle:
                 missing = sum(b["missing"] for b in out.in_progress)
                 return failed_frame(serial, FrameStatus.INCOMPLETE,
                                     f"frame still incomplete after {timeout_ms} ms ({missing} packets missing)",
-                                    code="incomplete", action="Packet loss on the camera link: check the cable, "
-                                    "use a dedicated NIC, enable jumbo frames or raise the packet delay.",
+                                    code="incomplete", action=self._mtu_hint() or "Packet loss on the camera link: "
+                                    "check the cable, use a dedicated NIC, enable jumbo frames or raise the packet "
+                                    "delay.",
                                     settings_hash=settings_hash, blocks=out.in_progress, **base)
             exposure_ms = self._exposure_ms()
             if exposure_ms is not None and exposure_ms + 50.0 >= timeout_ms:
@@ -160,8 +206,8 @@ class GigEHandle:
                     resent=block.resent_received, transfer_ms=round(block.transfer_ms, 2))
         if not block.complete:
             return failed_frame(serial, FrameStatus.INCOMPLETE, f"incomplete frame {block.block_id}: {block.reason}",
-                                code="incomplete", action="Packet loss on the camera link: check the cable, use a "
-                                "dedicated NIC, enable jumbo frames or raise the packet delay (GevSCPD).",
+                                code="incomplete", action=self._mtu_hint() or "Packet loss on the camera link: check "
+                                "the cable, use a dedicated NIC, enable jumbo frames or raise the packet delay (GevSCPD).",
                                 settings_hash=settings_hash, missing_packets=block.missing_packets, **meta)
         leader = block.leader
         assert leader is not None
@@ -191,6 +237,19 @@ class GigEHandle:
             status = FrameStatus.NON_PRODUCTION        # the built-in emulator: never passes production
         return Frame(image=image, frame_id=block.block_id, timestamp_ns=time.time_ns(), camera_serial=serial,
                      status=status, settings_hash=settings_hash, meta=meta)
+
+    def _mtu_hint(self) -> str:
+        """An action when the packet size is larger than the PC network card carries (jumbo frames off): the
+        camera's big packets never arrive. Real case 2026-11-25: GevSCPSPacketSize 9000 on a 1500-byte NIC."""
+        if self._mtu is None:
+            link = _link_facts(getattr(self.camera.device, "interface_ip", None))
+            self._mtu = int(link.get("mtu") or 0)
+        size = int(self.camera.packet_size or 0)
+        if self._mtu and size > self._mtu - 28:
+            return (f"The packet size {size} is larger than this PC's network card carries (MTU {self._mtu}): set "
+                    f"GevSCPSPacketSize to {max(576, (self._mtu - 28) // 4 * 4 - 32)} or less, or ask IT to enable "
+                    "jumbo frames on that network card.")
+        return ""
 
     def _exposure_ms(self) -> float | None:
         cam = self.camera
@@ -344,6 +403,11 @@ class GigEVisionDriver:
             return report
         report.update(found=True, device=dev.to_dict(), reachable=dev.reachable, suggested_ip=dev.suggested_ip,
                       link_local=dev.link_local)
+        report["link"] = _link_facts(dev.interface_ip)
+        speed = report["link"].get("speed_mbps")
+        if speed and speed < 1000:
+            verdicts.append(f"The camera network card runs at {speed} Mbit/s: GigE Vision needs 1 Gbit/s (cable, "
+                            "switch port or network card).")
         if dev.link_local:
             verdicts.append("Camera uses a link-local 169.254.x.x address: fine on a direct cable; give it a fixed "
                             "address for production.")
@@ -390,7 +454,9 @@ class GigEVisionDriver:
             report["frames"] = {"statuses": statuses, "grab_ms": [round(t, 1) for t in times],
                                 "frame_ms_avg": round(sum(times) / len(times), 1) if times else None,
                                 "fps": round(len(times) / elapsed, 2) if elapsed > 0 else None}
+            report["fps"] = report["frames"]["fps"]
             report["packet_loss_percent"] = stats.get("loss_percent", 0.0)
+            report["resend_request_percent"] = stats.get("resend_request_percent", 0.0)
             if stats.get("packets", 0) == 0:
                 report["firewall"] = "blocked"
                 verdicts.append(FIREWALL_MESSAGE)

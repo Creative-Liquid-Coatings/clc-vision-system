@@ -321,8 +321,11 @@ class FleetServiceImpl(CameraSourcesMixin):
                 finally:
                     _close_quietly(handle)
         if frame.image.size == 0:
+            # the driver knows why (waiting for a hardware trigger, packet loss, firewall...): say that
+            action = str(frame.meta.get("action") or "Check trigger mode (free-run or software trigger), cable and "
+                         "lighting.")
             raise ServiceError("snapshot-failed", f"No image from {serial}: {frame.meta.get('error', frame.status.name)}",
-                               "Check trigger mode (free-run or software trigger), cable and lighting.")
+                               action)
         return frame
 
     # ------------------------------------------------------------------ remove a camera from the list

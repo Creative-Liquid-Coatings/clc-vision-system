@@ -336,6 +336,14 @@ class GigECamera:
         self.packet_size = client.read_reg(Reg.SCPS0) & 0xFFFF
         return self.packet_size
 
+    def refresh_packet_size(self) -> int:
+        """Read GevSCPSPacketSize back (a profile or the settings panel may have written it through GenApi)."""
+        try:
+            self.packet_size = self._client().read_reg(Reg.SCPS0) & 0xFFFF or self.packet_size
+        except (GvcpError, TimeoutError, GigEError):
+            pass
+        return self.packet_size
+
     def test_packet_size(self, size: int, timeout_s: float = 0.3) -> bool:
         """Ask the camera to fire one test packet of this size with "don't fragment" (GigE Vision SCPS F bit)."""
         with self._lock:
@@ -443,6 +451,7 @@ class GigECamera:
         self._configure_mode(mode)
         self.mode = mode
         receiver.configure(self._payload_size(), self.packet_size)
+        receiver.new_acquisition()
         if n.available("TLParamsLocked"):
             n.try_write("TLParamsLocked", 1)
         receiver.flush()

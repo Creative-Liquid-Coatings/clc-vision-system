@@ -359,6 +359,8 @@ class CameraSourcesMixin:
             drv = dict(value or {}) if not err else {"error": err}
         checks = self._checks(kind, driver_id, details, live, drv, handle)
         present = self._presence(serial, ident)
+        if present is None and isinstance(drv.get("found"), bool):
+            present = drv["found"]          # the driver looked for it just now
         checks.insert(0, _check("Found", "ok" if present else ("bad" if present is False else "unknown"),
                                 "Answered the last discovery" if present else ("Not found at the last discovery"
                                 if present is False else "Not looked for yet: press Find cameras")))
@@ -378,21 +380,7 @@ class CameraSourcesMixin:
                                 ("" if same else " - use Fix IP")))
             else:
                 c.append(_check("Subnet", "unknown", "Not reported by the driver"))
-            for key, label in (("firewall", "Firewall"), ("packet_loss", "Packet loss"), ("packet_size", "Packet size"),
-                               ("jumbo", "Jumbo frames"), ("link", "Link"), ("fps", "Frame rate")):
-                value = drv.get(key) if key in drv else drv.get(f"{key}_pct") if f"{key}_pct" in drv else None
-                if value is None:
-                    c.append(_check(label, "unknown", "Not reported (needs the built-in GigE driver's diagnose)"))
-                    continue
-                verdict = "ok"
-                if key == "packet_loss" and float(value or 0) > 0.1:
-                    verdict = "warn" if float(value) < 2 else "bad"
-                if key == "firewall" and isinstance(value, str) and \
-                        not value.lower().startswith(("ok", "open", "allowed", "pass")):
-                    verdict = "warn"
-                if key == "packet_size" and isinstance(value, (int, float)) and value < 8000:
-                    verdict = "warn" if kind == "gige" else "ok"
-                c.append(_check(label, verdict, str(value)))
+            c.extend(_gige_checks(drv))
         elif kind == "usb":
             info: dict[str, Any] = {}
             ctl = getattr(handle, "controls", None) if handle is not None else None
@@ -488,3 +476,60 @@ def _clean(d: dict[str, Any]) -> dict[str, Any]:
         out[k] = v if isinstance(v, (str, int, float, bool, type(None), list, dict)) else str(v)
     return out
 
+
+def _gige_checks(drv: dict[str, Any]) -> list[dict[str, str]]:
+    """Plain checks from the built-in GigE Vision driver's diagnose() report (real keys, real-camera proven
+    2026-11-25 on a Cognex CIC: the earlier mapping looked for keys the driver never reports)."""
+    c: list[dict[str, str]] = []
+    if drv.get("error"):
+        return [_check("Camera link", "bad", str(drv["error"]))]
+    if drv.get("control") and drv["control"] != "ok":
+        c.append(_check("Control", "bad", str(drv["control"])))
+    fw = drv.get("firewall")
+    if fw is None:
+        c.append(_check("Firewall", "unknown", "Not tested (camera not opened)"))
+    elif str(fw).lower().startswith(("ok", "open", "allowed", "pass")):
+        c.append(_check("Firewall", "ok", "Image packets arrive" if fw == "ok" else str(fw)))
+    elif fw == "blocked":
+        c.append(_check("Firewall", "bad", "No image packets although the camera answers: Windows Firewall blocks the "
+                                           "stream. IT: allow the vision program (python.exe of the station) for "
+                                           "inbound UDP on the camera network's profile."))
+    else:
+        c.append(_check("Firewall", "unknown", str(fw)))
+    loss = drv.get("packet_loss_percent")
+    if loss is None:
+        c.append(_check("Packet loss", "unknown", "Not measured (camera not opened)"))
+    else:
+        loss = float(loss)
+        req = drv.get("resend_request_percent")
+        extra = f" (re-requested {float(req):g} %: packets out of order or lost)" if req else ""
+        c.append(_check("Packet loss", "ok" if loss <= 0.1 else ("warn" if loss < 2 else "bad"), f"{loss:g} %{extra}"))
+    frames = drv.get("frames") or {}
+    statuses = frames.get("statuses") or []
+    if frames.get("fps") is not None:
+        bad = [s for s in statuses if s not in ("OK", "CONFIG_MISMATCH", "NON_PRODUCTION")]
+        c.append(_check("Test frames", "ok" if not bad else "bad",
+                        f"{len(statuses) - len(bad)} of {len(statuses)} complete, {frames.get('frame_ms_avg')} ms each, "
+                        f"{frames.get('fps')} fps"))
+    size = drv.get("packet_size")
+    if size is not None:
+        jumbo = drv.get("jumbo")
+        text = f"{size} bytes"
+        if isinstance(jumbo, dict) and jumbo.get("best"):
+            text += f" (largest that passes: {jumbo['best']})"
+        elif not jumbo:
+            text += " (standard 1500-byte network; jumbo frames are optional and need the network card set by IT)"
+        c.append(_check("Packet size", "ok", text))
+    link = drv.get("link") or {}
+    if isinstance(link, str):               # a driver that reports the link as plain text
+        c.append(_check("Link", "ok", link))
+        link = {}
+    if link.get("interface"):
+        speed = link.get("speed_mbps")
+        c.append(_check("Network card", "ok" if (speed or 1000) >= 1000 else "warn",
+                        f"{link['interface']}" + (f", {speed / 1000:g} Gbit/s" if speed else "") +
+                        (f", MTU {link['mtu']}" if link.get("mtu") else "")))
+    for v in drv.get("verdicts") or []:
+        if v != "Camera link OK." and not any(v in x["text"] for x in c):
+            c.append(_check("Advice", "warn" if "link-local" not in v else "ok", v))
+    return c
