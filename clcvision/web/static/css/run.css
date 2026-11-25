@@ -196,3 +196,6 @@ details.run-strip[open] > summary .rs-txt { white-space: normal; }
   .rs-box { height: 40px; font-size: 28px; }
   .run-tile { font-size: clamp(30px, 2.6vw, 56px); padding: 8px 8px; }
 }
+/* lane FIX item 11: the camera chip between the result info and the view buttons */
+.rv-device { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; }
+@media (max-width: 1500px) { .rv-device .dev-chip { max-width: 190px; } }

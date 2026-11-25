@@ -5,8 +5,9 @@
 // with clipped highs / lows, framing grid and a "part fills x %" guide. Settings are written immediately and read back;
 // the video mode is remembered per camera; "Save to program" copies the settings into a draft revision.
 import { el, api, fmtNum, toast, progRev } from "/static/js/common.js";
-import { can, needRole, kv, button, act, dialog, helpTip } from "/static/js/ui.js";
+import { can, needRole, kv, button, act, dialog, helpTip, confirmBox } from "/static/js/ui.js";
 import { mountPtzPanel } from "/static/js/ptz-panel.js";
+import { devicePicker } from "/static/js/device-picker.js";
 
 const ORDER = ["ExposureTime", "Gain", "Brightness", "Contrast", "Gamma", "Saturation", "Sharpness",
   "WhiteBalanceTemperature", "BacklightCompensation", "Hue", "Focus", "Zoom", "Pan", "Tilt", "Iris", "Roll"];
@@ -411,7 +412,20 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     const role = roleIn.value.trim() || "main";
     const current = bindings.find((x) => x.role === role);
     if (current && current.serial === serial) { toast("Already bound to role " + role, "info"); return; }
-    const r = await act(b, () => api("POST", "/api/cameras/use-for-station", { role, serial }), "Role " + role + " now uses " + (cam.identity.model || serial) + " (PENDING, Test mode)");
+    // a camera that has another role here: say so and offer the move (it was a bare 409 before, 2026-11-25)
+    const send = async () => {
+      try { return await api("POST", "/api/cameras/use-for-station", { role, serial }, { quiet: true }); }
+      catch (err) {
+        if (err && err.code === "camera-in-other-role") {
+          const from = (String(err.action || "").match(/^Move it from (\S+) to /) || [])[1] || "its role";
+          return (await confirmBox("Move this camera", err.message + " " + err.action, "Move it from " + from + " to " + role, "Keep it there"))
+            ? await api("POST", "/api/cameras/use-for-station", { role, serial, move: true }) : null;
+        }
+        toast(err.message, "error", err.action);
+        throw err;
+      }
+    };
+    const r = await act(b, send, (x) => x ? "Role " + role + " now uses " + (cam.identity.model || serial) + " (PENDING, Test mode)" : "");
     if (r) onChange();
   }, { kind: "primary", disabled: !can("engineer"), why: needRole("engineer") });
   const progIn = el("input", { type: "number", min: "0", max: "999", placeholder: "program", style: { width: "6em" }, "aria-label": "Program number" });
@@ -420,6 +434,19 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     if (!progIn.value || !Number.isInteger(n)) { toast("Enter the program number first", "warn"); return; }
     const r = await act(b, () => api("POST", "/api/cameras/" + enc + "/save-to-program", { program_number: n, role: roleIn.value.trim() || "main" }));
     if (r) toast("Saved to " + progRev(r.program.number, r.program.revision) + " (" + r.program.state + "): " + Object.keys(r.features).length + " settings", "ok");
+  }, { disabled: !can("engineer"), why: needRole("engineer") });
+  // The camera's own settings on this station, used by every program without camera settings for its role (so a
+  // program's exposure / size / gain never stays on the camera for the next one: real Cognex, 2026-11-25).
+  const defNote = el("div", { class: "small muted live-default" }, "");
+  const showDefault = (d) => {
+    defNote.textContent = d && d.count ? "Station default: " + d.count + " settings, saved " + (d.saved_at ? new Date(d.saved_at).toLocaleString(undefined, { hour12: false }) : "") + (d.by ? " by " + d.by : "") + "." :
+      "No station default yet: programs without camera settings leave the camera as it is.";
+  };
+  api("GET", "/api/cameras/" + enc + "/station-default", undefined, { quiet: true }).then((x) => showDefault(x.station_default)).catch(() => showDefault(null));
+  const defBtn = button("Save as station default", async (e, b) => {
+    if (!(await confirmBox("Save as station default", "Programs that have no camera settings for this camera's role will use the settings shown here (exposure, gain, picture size...). The camera is never moved by it. Recorded in the audit trail.", "Save as station default"))) return;
+    const r = await act(b, () => api("POST", "/api/cameras/" + enc + "/station-default"), (x) => "Station default saved: " + ((x.station_default || {}).count || 0) + " settings");
+    if (r) showDefault(r.station_default);
   }, { disabled: !can("engineer"), why: needRole("engineer") });
 
   // per-kind diagnostics (GigE subnet / firewall / packets, USB mode and bandwidth, IP latency / frame age /
@@ -432,19 +459,31 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
       catch (err) { diagBox.replaceChildren(el("span", { class: "ng-text" }, err.message || String(err))); }
       finally { b.disabled = false; }
     })), diagBox);
+  // lane FIX item 11: flip the live view to another camera in one click (the same device chip as the Run screen)
+  const sourceRow = el("div", { class: "row gap-s live-source" }, el("span", { class: "small muted" }, "Camera"),
+    devicePicker({ mode: "source", serial, onPick: (d) => switchTo(d) }).el);
   const drv = cam.identity.driver_id;
   const kindNote = drv === "insight" ? el("div", { class: "banner warn" }, "Cognex In-Sight - not yet proven on a real In-Sight: Test mode only. The live view shows the camera's current picture and never triggers it.")
     : (cam.identity.strength === "weak" && drv !== "uvc") ? el("div", { class: "banner info" }, "Test mode only: this source cannot prove which physical camera it is.") : null;
   const body = el("div", { class: "live-grid" },
-    el("div", { class: "stack-s" }, kindNote, problem, tools, stage, info, camStats),
+    el("div", { class: "stack-s" }, sourceRow, kindNote, problem, tools, stage, info, camStats),
     el("div", { class: "stack" }, mountPtzPanel(el("div"), serial, { live: false, liveImage: img }).el, focusCard, exposureCard, panel, diagCard,
       el("div", { class: "stack-s" }, el("strong", {}, "Station role"),
         el("div", { class: "row gap-s wrap" }, roleIn, useBtn),
         el("div", { class: "small muted" }, "The camera starts PENDING: Test mode runs on it right away; Production needs a qualified industrial camera.")),
       el("div", { class: "stack-s" }, el("strong", {}, "Program camera settings"),
         el("div", { class: "row gap-s wrap" }, progIn, saveBtn),
-        el("div", { class: "small muted" }, "Copies the settings shown here into the program's camera role as a draft revision."))));
+        el("div", { class: "small muted" }, "Copies the settings shown here into the program's camera role as a draft revision.")),
+      el("div", { class: "stack-s" }, el("strong", {}, "Station default settings"),
+        el("div", { class: "row gap-s wrap" }, defBtn), defNote,
+        el("div", { class: "small muted" }, "Used for programs that have no camera settings for this camera."))));
   const dlg = dialog("Live view - " + title, body, []);
+  function switchTo(d) {
+    if (!d || d.serial === serial) return;
+    dlg.close();
+    openLive({ identity: { serial: d.serial, model: d.name, vendor: d.vendor, driver_id: d.driver, strength: d.strength }, reachable: d.present },
+      { bindings, onChange });
+  }
   dlg.classList.add("wide");
   dlg.addEventListener("close", () => {
     stop = true;

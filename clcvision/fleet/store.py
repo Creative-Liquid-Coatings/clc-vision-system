@@ -78,18 +78,30 @@ class CameraRecord:
     details: dict[str, Any] = field(default_factory=dict)
     last_health: dict[str, Any] | None = None
     last_profile: dict[str, Any] | None = None
+    # the camera's own settings on this station (fleet/station_defaults.py): written when a program has none for its
+    # role, so one program's exposure / size / gain never stays on the camera for the next (2026-11-25, lane FIX)
+    station_default: dict[str, Any] | None = None
+    last_size: str | None = None            # "WxH" of the last picture (cameras whose discovery reports no size)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"identity": identity_to_dict(self.identity), "first_seen": self.first_seen,
-                "last_seen": self.last_seen, "status": self.status, "details": self.details,
-                "last_health": self.last_health, "last_profile": self.last_profile}
+        out = {"identity": identity_to_dict(self.identity), "first_seen": self.first_seen,
+               "last_seen": self.last_seen, "status": self.status, "details": self.details,
+               "last_health": self.last_health, "last_profile": self.last_profile}
+        if self.station_default is not None:
+            out["station_default"] = self.station_default
+        if self.last_size:
+            out["last_size"] = self.last_size
+        return out
 
     @staticmethod
     def from_dict(data: dict[str, Any]) -> "CameraRecord":
         return CameraRecord(identity=identity_from_dict(data["identity"]), first_seen=str(data.get("first_seen", "")),
                             last_seen=str(data.get("last_seen", "")), status=str(data.get("status", "ok")),
                             details=dict(data.get("details") or {}), last_health=data.get("last_health"),
-                            last_profile=data.get("last_profile"))
+                            last_profile=data.get("last_profile"),
+                            station_default=(dict(data["station_default"])
+                                             if isinstance(data.get("station_default"), dict) else None),
+                            last_size=str(data["last_size"]) if data.get("last_size") else None)
 
 
 @dataclass

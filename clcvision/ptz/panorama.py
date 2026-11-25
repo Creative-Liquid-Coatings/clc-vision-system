@@ -26,7 +26,7 @@ import numpy as np
 
 from .control import FeaturePtz, PtzError
 from .geometry import Grid, View, footprint
-from .model import PtzModel
+from .model import PtzModel, usable_range
 from .stitch import Accumulator, Tile, register
 
 MAP_VERSION = 1
@@ -126,8 +126,8 @@ def plan_panorama(model: PtzModel, zoom: float | None, pan_range: tuple[float, f
                   tilt_range: tuple[float, float] | None, overlap: float = 0.3) -> list[tuple[float, float]]:
     """Serpentine tile centres (camera units) covering the range at this zoom, top row first."""
     pr, tr = model.ranges["pan"], model.ranges["tilt"]
-    pa, pb = pan_range or (pr["min"], pr["max"])
-    ta, tb = tilt_range or (tr["min"], tr["max"])
+    pa, pb = pan_range or usable_range(model, "pan")
+    ta, tb = tilt_range or usable_range(model, "tilt")        # the HD Camera's base hides tilt below -50
     pa, pb = max(min(pa, pb), pr["min"]), min(max(pa, pb), pr["max"])
     ta, tb = max(min(ta, tb), tr["min"]), min(max(ta, tb), tr["max"])
     ov = min(max(float(overlap), 0.1), 0.6)

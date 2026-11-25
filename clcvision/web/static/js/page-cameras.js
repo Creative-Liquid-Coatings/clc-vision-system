@@ -4,7 +4,7 @@
 import { el, api, badge, fmtNum, statusClass, toast, progRev } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, stateBadge, button, act, dialog, fmtAge, loading, confirmBox } from "/static/js/ui.js";
 import { openLive, addNetworkCamera, modeText, openDiagnostics } from "/static/js/page-cameras-live.js";
-import { addCameraCard } from "/static/js/page-cameras-add.js";
+import { addCameraCard, useOrMove } from "/static/js/page-cameras-add.js";
 
 const root = document.getElementById("root");
 const plugRoot = document.getElementById("plug");
@@ -108,7 +108,7 @@ async function useForStation(c, btn) {
     (current && current.serial !== c.serial ? " It replaces camera " + current.serial + "." : "") +
     " The station runs in Test mode until the new camera is qualified; production stays refused.";
   if (!(await confirmBox("Use this camera", text, "Use for this station"))) return;
-  const r = await act(btn, () => api("POST", "/api/cameras/use-for-station", { serial: c.serial, role: "main" }),
+  const r = await act(btn, () => useOrMove(c.serial, "main", false),
     (x) => "Role main now uses " + c.label + " (" + x.state + (x.station_mode === "test" ? ", Test mode" : "") + ")");
   if (!r) return;
   window.dispatchEvent(new CustomEvent("clcv:cameras"));               // the status bar shows the new camera now
@@ -144,6 +144,13 @@ function renderPlug() {
       el("div", { class: "grow" }, el("div", { class: "cam-sub" }, (fresh.length - shown.length) + " more connected camera(s) not used yet: " +
         fresh.slice(shown.length).map((c) => c.title.replace(/^New camera found:\s*/, "").replace(/,.*$/, "")).join(", ") + ". Their cards are under Add a camera.")),
       button("Show all", () => { plugAll = true; renderPlug(); })));
+  }
+  // a bound camera that another program on this PC holds (HD Camera + the old app, 2026-11-25): name it and say what to do
+  for (const r of (p.roles || []).filter((x) => x.busy && !x.missing)) {
+    rows.push(el("div", { class: "cam-missing cam-busy", role: "alert" },
+      el("span", { class: "cam-dot", "aria-hidden": "true" }),
+      el("div", { class: "grow" }, el("div", { class: "cam-title" }, r.message),
+        el("div", { class: "cam-sub" }, r.action || ""), el("div", { class: "cam-sub mono" }, "role " + r.role + "  -  " + r.serial + "  -  " + r.state))));
   }
   for (const r of (p.roles || []).filter((x) => x.missing)) {
     rows.push(el("div", { class: "cam-missing", role: "alert" },
@@ -200,11 +207,23 @@ async function forget(c, btn) {
 
 function connection(c) {
   const d = c.details || {};
-  if (c.identity.driver_id === "uvc") return "USB" + (d.vid ? " " + d.vid + ":" + d.pid : "") + (d.index !== undefined ? "  (index " + d.index + ")" : "");
+  // the device index belongs to a connected camera only (real cameras 2026-11-25: an absent camera showed "index 1")
+  if (c.identity.driver_id === "uvc") return "USB" + (d.vid ? " " + d.vid + ":" + d.pid : "") +
+    (c.reachable === false ? "  (not connected)" : d.index !== undefined ? "  (index " + d.index + ")" : "");
   if (c.identity.driver_id === "netcam") return d.url || c.identity.interface || "-";
   if (c.identity.driver_id === "folder") return d.path || c.identity.interface || "-";
   if (c.identity.driver_id === "insight") return (c.identity.ip || d.host || "-") + " (Native Mode)";
   return (c.identity.ip || "-") + " / " + (c.identity.mac || "-");
+}
+
+// The station default (fleet/station_defaults.py): what the station writes to this camera for a program that has no
+// camera settings for its role, so one program's settings never stay on the camera for the next.
+function defaultLine(c) {
+  const s = c.station_default;
+  const title = "Programs without camera settings use the camera's station default. Change it in Live view: Save as station default.";
+  if (!s || s.pending || !s.count) return el("div", { class: "small muted cam-default", title }, s && s.pending ? "station default: taken at next open" : "no station default yet");
+  return el("div", { class: "small muted cam-default", title: title + "\n" + Object.entries(s.features || {}).map(([k, v]) => k + " = " + v).join("\n") },
+    "default: " + s.count + " setting" + (s.count === 1 ? "" : "s"));
 }
 
 function camerasCard() {
@@ -219,11 +238,14 @@ function camerasCard() {
     { label: "Camera", cls: "wrap", render: (c) => el("div", {}, el("strong", {}, c.identity.model || "?"), el("div", { class: "small muted" }, c.identity.vendor + (c.identity.firmware ? " (" + c.identity.firmware + ")" : "")),
         el("div", { class: "small mono muted" }, c.identity.serial)) },
     { label: "Resolution", render: (c) => { const d = c.details || {}; const m = d.open_mode || d.best_mode; return d.max_resolution ? el("div", {}, d.max_resolution, el("div", { class: "small muted" }, (d.megapixels ?? "?") + " MP"),
-        m ? el("div", { class: "small muted cam-mode", title: "Video mode the camera opens with" }, "opens " + modeText(m)) : null) : "-"; } },
+        m ? el("div", { class: "small muted cam-mode", title: "Video mode the camera opens with" }, "opens " + modeText(m)) : null)
+        // GigE / network cameras report no size when found: the size of the last picture (real Cognex 2026-11-25)
+        : c.last_size ? el("div", {}, c.last_size, el("div", { class: "small muted" }, "last picture")) : "-"; } },
     { label: "Connection", cls: "wrap", render: (c) => el("span", { class: "small mono" }, connection(c)) },
     { label: "Driver", render: (c) => c.identity.driver_id },
-    { label: "Status", render: (c) => camStatus(c.status) },
-    { label: "Bound", render: (c) => c.binding ? el("span", {}, c.binding.role, el("div", { class: "small muted" }, c.binding.state || "")) : el("span", { class: "muted" }, "unbound") },
+    { label: "Status", cls: "wrap", render: (c) => c.held ? el("div", {}, el("span", { class: "badge s-warn", title: c.held.action || "" }, "in use by another program"),
+        el("div", { class: "small cam-held" }, c.held.message)) : camStatus(c.status) },
+    { label: "Bound", cls: "wrap", render: (c) => c.binding ? el("span", {}, c.binding.role, el("div", { class: "small muted" }, c.binding.state || ""), defaultLine(c)) : el("span", { class: "muted" }, "unbound") },
     { label: "", render: (c) => el("div", { class: "row gap-s" },
         button("Live view", () => openLive(c, { bindings: ov.bindings, onChange: load }), { kind: "primary", disabled: !TECH() || c.reachable === false, why: !TECH() ? needRole("technician") : "Camera not reachable: check its cable and power, then press Discover.", explain: true }),
         button("Snapshot", (e, btn) => snapshot(c.identity.serial, btn), { disabled: !TECH() || !c.reachable, why: !TECH() ? needRole("technician") : "Camera not reachable: check its cable and power, then press Discover.", explain: true }),

@@ -341,3 +341,11 @@ label.f .hint { color: var(--faint); font-size: 11px; }
 .tr-why { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
 .tr-meta { display: flex; gap: 4px; align-items: center; flex-wrap: wrap; }
 .studio[data-step="6"] .st-results#st-testrun, .studio[data-step="5"] .st-results#st-judge { flex-basis: 40%; }
+
+/* lane FIX (QA 2026-11-25): at 1366x768 the camera picture was small (about 430 x 270) and its labels overlapped:
+   narrower side columns below 1500 px wide, and a shorter results table on laptop-height screens */
+@media (max-width: 1500px) { .st-panes { grid-template-columns: 240px minmax(330px, 1fr) 330px; } }
+@media (max-height: 820px) {
+  .st-results { flex-basis: 24%; }
+  .studio[data-step="6"] .st-results#st-testrun, .studio[data-step="5"] .st-results#st-judge { flex-basis: 34%; }
+}

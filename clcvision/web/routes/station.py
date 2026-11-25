@@ -8,7 +8,7 @@ from pydantic import BaseModel
 
 from ...runtime.services import ServiceError
 from ..deps import get_ctx
-from ._common import log, program_or_none, require_at_least
+from ._common import log, program_or_none, require_at_least, station_id
 from ._views import cycle_stats, jsonable, result_summary, result_view, station_view
 
 router = APIRouter(prefix="/api", tags=["station"])
@@ -110,7 +110,27 @@ def run_view(request: Request) -> dict[str, Any]:
         "cycle": cycle,
         "challenge": challenge,
         "recent": [result_summary(r) for r in recent[:16]],
+        "cameras_held": _cameras_held(ctx),
     }
+
+
+def _cameras_held(ctx: Any) -> list[dict[str, Any]]:
+    """Bound cameras another program on this PC holds (fleet: last open failed that way, or Find saw it): the Run
+    screen names the camera and says to close the other program (HD Camera + the old app, 2026-11-25)."""
+    held = getattr(ctx.fleet, "held", None)
+    if not callable(held):
+        return []
+    out = []
+    try:
+        for b in ctx.fleet.bindings():
+            if b.station != station_id(ctx):
+                continue
+            h = held(b.serial)
+            if h:
+                out.append({"role": b.role, "serial": b.serial, "message": h.get("message"), "action": h.get("action")})
+    except Exception:  # noqa: BLE001 - informative only; never blanks the Run screen
+        log.debug("held cameras not listed", exc_info=True)
+    return out
 
 
 # ------------------------------------------------------------------ automatic trigger and test set (night 2)

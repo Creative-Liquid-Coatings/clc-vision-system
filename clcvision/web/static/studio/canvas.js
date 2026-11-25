@@ -521,11 +521,17 @@ export class StudioCanvas {
     this.layerEdit.replaceChildren();
     if (!this.imgW || !S.program) return;
     const fs = 12 / this.zoom;
+    // QA 2026-11-25: at 1366x768 the picture is small and the names of every window and result overlapped. On a
+    // small canvas the windows carry their number only (the selected one its name too; hover shows every name) and
+    // result labels are shown for the selected tool and NG results only.
+    const svg = this.layerRoi.ownerSVGElement;
+    const compact = ((svg && svg.clientWidth) || 1000) < 760;
+    const placed = [];
     if (this.showOverlays && S.run) {
       for (const r of S.run.tools) {
         const t = toolById(r.tool_id);
         if (t && t.camera_role !== S.role) continue;
-        for (const ov of r.overlays || []) this.drawOverlay(ov, fs);
+        for (const ov of r.overlays || []) this.drawOverlay(ov, fs, compact && r.tool_id !== S.selected && ov.style !== "ng");
       }
     }
     // Setting navigator: every window carries its tool number (T001 = check 1); while a tool is being set up
@@ -542,9 +548,17 @@ export class StudioCanvas {
       this.layerRoi.appendChild(svgEl("polygon", { class: cls, points: ptsAttr(outline) }));
       const top = outline.reduce((a, q) => (q[1] < a[1] || (q[1] === a[1] && q[0] < a[0]) ? q : a), outline[0]);
       const res = resultFor(t.id);
-      this.layerRoi.appendChild(svgEl("text", { x: top[0], y: top[1] - 4 / this.zoom, "font-size": fs, "stroke-width": 3 / this.zoom,
-        class: (res ? statusCls(t, res) : "") + (dimOthers && !sel ? " dim" : "") }, toolNo(ti) + (dimOthers && !sel ? "" : " " + (t.name || t.id)) +
-        (frameUsable(fr) ? "" : " (fixture pose unknown)")));
+      const full = toolNo(ti) + " " + (t.name || t.id) + (frameUsable(fr) ? "" : " (fixture pose unknown)");
+      const text = toolNo(ti) + ((dimOthers || compact) && !sel ? "" : " " + (t.name || t.id)) + (frameUsable(fr) ? "" : " (fixture pose unknown)");
+      // labels that would sit on top of each other move down one line (at most three times)
+      let y = top[1] - 4 / this.zoom;
+      const w = text.length * fs * 0.58, h = fs * 1.1;
+      for (let k = 0; k < 3 && placed.some((b) => top[0] < b.x + b.w && b.x < top[0] + w && y - h < b.y && b.y - h < y); k++) y += h;
+      placed.push({ x: top[0], y, w });
+      const label = svgEl("text", { x: top[0], y, "font-size": fs, "stroke-width": 3 / this.zoom,
+        class: (res ? statusCls(t, res) : "") + (dimOthers && !sel ? " dim" : "") }, text);
+      label.appendChild(svgEl("title", {}, full));
+      this.layerRoi.appendChild(label);
     }
     const t = selectedTool();
     if (t && t.camera_role === S.role && canEdit() && this.mode === "select") this.drawHandles(t);
@@ -593,7 +607,7 @@ export class StudioCanvas {
 
   // Overlay contract (model/results.py Overlay): kind polygon | polyline | line | point | circle | text, points in
   // image px. "circle" accepts [[cx, cy, r]] or [[cx, cy], [x_on_circle, y_on_circle]].
-  drawOverlay(ov, fs) {
+  drawOverlay(ov, fs, noLabel = false) {
     const style = STYLES.includes(ov.style) ? ov.style : "info";
     const P = Array.isArray(ov.points) ? ov.points.filter((q) => Array.isArray(q) && q.length >= 2) : [];
     const L = this.layerOv;
@@ -609,7 +623,7 @@ export class StudioCanvas {
         L.appendChild(svgEl("path", { class: "ov " + style, d: "M" + (q[0] - s) + " " + q[1] + "L" + (q[0] + s) + " " + q[1] + "M" + q[0] + " " + (q[1] - s) + "L" + q[0] + " " + (q[1] + s) }));
       }
     }
-    if (ov.label && P.length) {
+    if (ov.label && P.length && !noLabel) {
       L.appendChild(svgEl("text", { x: P[0][0] + 4 / this.zoom, y: P[0][1] + fs, "font-size": fs * 0.92, "stroke-width": 3 / this.zoom, class: style === "ng" ? "ng" : "" }, ov.label));
     }
   }

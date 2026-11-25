@@ -6,6 +6,11 @@ const root = document.getElementById("root");
 
 function conditions(d) {
   const list = d.conditions || [];
+  // real station 2026-11-25: "Readiness: every condition met" stood next to "The station reported no readiness
+  // conditions" - a READY station lists no failing condition, so say what that means
+  const st = String((d.station || {}).state || "").toUpperCase();
+  if (!list.length && (st === "READY" || st === "BUSY")) return el("div", { class: "cond" }, lamp(true, false),
+    el("div", {}, el("strong", {}, "Ready to inspect")), el("div", {}, el("span", { class: "ok-text small" }, "Camera, program, storage and the other checks are all OK.")));
   if (!list.length) return empty("The station reported no readiness conditions.", "Check that the inspection service is running.");
   return el("div", {}, list.map((c) => el("div", { class: "cond" }, lamp(c.ok, !c.ok),
     el("div", {}, el("strong", {}, c.label)),
@@ -24,7 +29,7 @@ function render(d) {
   const plc = d.plc || {};
   const hb = plc.heartbeat || {};
   mount(root, el("div", { class: "stack" },
-    card(el("h2", {}, (d.conditions || []).some((c) => !c.ok) ? "Why not ready?" : "Readiness: every condition met", stateBadge(st.state), el("span", { class: "badge s-idle" }, String(st.mode || "?").toUpperCase())),
+    card(el("h2", {}, (d.conditions || []).some((c) => !c.ok) ? "Why not ready?" : (st.state === "READY" || st.state === "BUSY") ? "Readiness: every condition met" : "Readiness", stateBadge(st.state), el("span", { class: "badge s-idle" }, String(st.mode || "?").toUpperCase())),
       sectionError(d, "station"), conditions(d)),
     el("div", { class: "grid-2 collapse-md" },
       card("Cameras", sectionError(d, "bindings"), table([

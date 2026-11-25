@@ -62,17 +62,25 @@ async function useCard(c, btn, host) {
   const roles = Array.from(new Set(["main", ...(ctx.required_roles || []), ...(ctx.bindings || []).map((b) => b.role)]));
   const sel = el("select", { "aria-label": "Station role" }, roles.map((r) => el("option", { value: r }, r)));
   const current = () => (ctx.bindings || []).find((b) => b.role === sel.value);
+  // real cameras 2026-11-25: a camera bound to another role answered with a bare 409; now the dialog offers the move
+  const other = () => (ctx.bindings || []).find((b) => b.serial === c.serial && b.role !== sel.value);
   const warn = el("div", { class: "small" });
-  const upd = () => { const cur = current(); warn.textContent = cur && cur.serial !== c.serial ? "Replaces camera " + cur.serial + " (" + cur.state + ") through the audited replacement path." : ""; };
-  sel.addEventListener("change", upd); upd();
+  const upd = () => {
+    const cur = current(), o = other();
+    const repl = cur && cur.serial !== c.serial ? "Replaces camera " + cur.serial + " (" + cur.state + ") through the audited replacement path." : "";
+    warn.textContent = o ? "This camera is used for role " + o.role + " now. Moving it leaves role " + o.role + " without a camera (recorded in the audit trail). " + repl : repl;
+    if (go) go.textContent = o ? "Move it from " + o.role + " to " + sel.value : "Use for this station";
+  };
+  let go = null;
+  sel.addEventListener("change", upd);
   const body = el("div", { class: "stack" }, stepsBar(2),
     el("p", {}, "Use ", el("strong", {}, (c.vendor ? c.vendor + " " : "") + (c.model || c.serial)), " for this station. The binding starts ",
       el("strong", {}, "PENDING"), ": the station runs in Test mode on it right away; production stays refused until the camera is calibrated, challenged and verified."),
     c.identity === "weak" ? el("div", { class: "banner warn" }, "This kind of camera has a weak identity: Test mode only, never production.") : null,
     c.unproven ? el("div", { class: "banner warn" }, "Not yet proven on a real In-Sight: Test mode only.") : null,
     el("label", { class: "f" }, "Station role", sel), warn);
-  const go = button("Use for this station", async (e, b) => {
-    const r = await act(b, () => api("POST", "/api/cameras/use-for-station", { serial: c.serial, role: sel.value }),
+  go = button("Use for this station", async (e, b) => {
+    const r = await act(b, () => useOrMove(c.serial, sel.value, !!other()),
       (x) => "Role " + x.role + " now uses " + (c.model || c.serial) + " (" + x.state + (x.station_mode === "test" ? ", Test mode" : "") + ")");
     if (!r) return;
     dlg.close();
@@ -80,7 +88,27 @@ async function useCard(c, btn, host) {
     onChange();
     await testPicture(c, null, 3);
   }, { kind: "primary", disabled: !can("engineer"), why: needRole("engineer") });
+  upd();
   const dlg = dialog("Use for this station", body, [go]);
+}
+
+// Use for this station; a camera that has another role here is moved after a yes (the page's list may be older than
+// the station's: the station's answer "camera-in-other-role" asks too). Exported for the Cameras page banner.
+export async function useOrMove(serial, role, move) {
+  const url = "/api/cameras/use-for-station";
+  try {
+    return await api("POST", url, { serial, role, move: !!move }, { quiet: true });
+  } catch (err) {
+    if (err && err.code === "camera-in-other-role") {
+      const from = (String(err.action || "").match(/^Move it from (\S+) to /) || [])[1] || "its role";
+      if (await confirmBox("Move this camera", err.message + " " + err.action, "Move it from " + from + " to " + role, "Keep it there")) {
+        return await api("POST", url, { serial, role, move: true });
+      }
+      return null;
+    }
+    toast(err.message, "error", err.action);
+    throw err;
+  }
 }
 
 async function testPicture(c, btn, step) {
@@ -157,6 +185,34 @@ function field(label, input, hint) { return el("label", { class: "f" }, label, i
 const txt = (ph, v) => el("input", { type: "text", placeholder: ph || "", value: v || "", autocomplete: "off" });
 const pwd = () => el("input", { type: "password", autocomplete: "new-password", placeholder: "(not shown again)" });
 
+// QA 2026-11-25: "Add and test" on a camera that does not answer closed the dialog and showed a short popup. The
+// dialog now stays open and says why and what to do; the camera is in the list already (Close keeps it).
+const DEAD_HINTS = ["Check the address: open it in a web browser on this PC (an RTSP address in VLC).",
+  "Check the user name and password on the camera's own web page.",
+  "RTSP: try the other transport (TCP / UDP); a firewall may block port 554.",
+  "Check that the camera has power and its network cable is in (its link light is on)."];
+function deadInDialog(body, r, what) {
+  if (!r || r.reachable !== false || !body) return false;
+  let box = body.querySelector(".add-dead");
+  if (!box) { box = el("div", { class: "banner warn add-dead", role: "alert", style: { display: "block" } }); body.prepend(box); }
+  const notes = ((r.card && r.card.notes) || []).filter((n) => n && !/^Test mode only/.test(n));
+  box.replaceChildren(el("strong", {}, what + " added, but no picture yet"),
+    el("div", {}, r.error ? (/timed out/i.test(r.error) ? "The camera did not answer in time (" + plainError(r.error).replace(/[<>]/g, "") + ")." : plainError(r.error)) : "The camera did not send a picture."),
+    el("div", { class: "small" }, "What to do:"),
+    el("ul", { class: "add-dead-list" }, (notes.length ? notes : DEAD_HINTS).map((n) => el("li", {}, n))),
+    el("div", { class: "small muted" }, "The camera is in the camera list. Correct the fields and press the button again (it asks before replacing), or Close."));
+  return true;
+}
+
+function keepCard(r, host) {
+  const cardData = r && r.card;
+  if (cardData) {
+    found = found || { cards: [], summary: {}, drivers: [], producers: [] };
+    found.cards = [cardData, ...found.cards.filter((x) => x.id !== cardData.id)];
+  }
+  render(host); onChange();
+}
+
 async function afterAdd(r, host, what) {
   const cardData = r && r.card;
   if (cardData) {
@@ -195,6 +251,7 @@ function addIp(host) {
   const go = button("Add and test", async (e, b) => {
     const r = await act(b, () => sendOrReplace("/api/cameras/add/ip", { url: url.value.trim(), name: name.value, user: user.value.trim(), password: pass.value || null, transport: transport.value, settle_ms: Number(settle.value) || 0 }));
     if (!r) return;
+    if (deadInDialog(body, r, "IP camera")) { keepCard(r, host); return; }
     dlg.close(); afterAdd(r, host, "IP camera");
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
   const dlg = dialog("Add IP camera", body, [go]);
@@ -210,6 +267,7 @@ function addOnvif(host, pre) {
   const go = button("Log in and add", async (e, b) => {
     const r = await act(b, () => api("POST", "/api/cameras/add/onvif", { address: addr.value.trim(), user: user.value.trim(), password: pass.value, name: name.value }));
     if (!r) return;
+    if (deadInDialog(body, r, "ONVIF camera")) { keepCard(r, host); return; }
     dlg.close(); afterAdd(r, host, "ONVIF camera " + ((r.device && r.device.model) || ""));
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
   const dlg = dialog("Add ONVIF camera", body, [go]);
@@ -226,6 +284,7 @@ function addInsight(host) {
   const go = button("Log in and add", async (e, b) => {
     const r = await act(b, () => sendOrReplace("/api/cameras/add/insight", { host: host_.value.trim(), user: user.value.trim() || "admin", password: pass.value, name: name.value, trigger: trig.value }));
     if (!r) return;
+    if (deadInDialog(body, r, "In-Sight")) { keepCard(r, host); return; }
     dlg.close(); afterAdd(r, host, "In-Sight " + ((r.camera && r.camera.serial) || ""));
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
   const dlg = dialog("Add Cognex In-Sight", body, [go]);
@@ -334,7 +393,7 @@ export function render(host) {
   const f = found;
   let results;
   if (!f) {
-    results = el("div", { class: "find-hint" }, "Press ", el("strong", {}, "Find cameras"), " to look for every kind of camera at once: USB, GigE Vision (any maker, also on the wrong subnet), USB3 Vision, ONVIF IP cameras and the ones added by hand. It takes about 3 seconds and changes nothing.");
+    results = el("div", { class: "find-hint" }, "Press ", el("strong", {}, "Find cameras"), " to look for every kind of camera at once: USB, GigE Vision (any maker, also on the wrong subnet), USB3 Vision, ONVIF IP cameras and the ones added by hand. It takes about 3 seconds and changes no camera setting; the cameras it sees are remembered in the camera list below.");
   } else {
     const s = f.summary || {};
     results = el("div", { class: "stack" },
