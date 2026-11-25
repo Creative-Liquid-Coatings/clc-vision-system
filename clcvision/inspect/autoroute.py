@@ -129,8 +129,12 @@ def families(lib: CadLibrary, parts: list[str] | None = None) -> list[list[CadMo
 def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = None, focal: float | None = None,
              region: list[list[float]] | None = None, texts: list[str] | None = None,
              mask: np.ndarray | None = None,
-             progress: Callable[[float, str], None] | None = None) -> dict[str, Any]:
-    """Part number, hand, visible side and 3D pose of the part in 'image' (see the module text)."""
+             progress: Callable[[float, str], None] | None = None, fast: bool = False) -> dict[str, Any]:
+    """Part number, hand, visible side and 3D pose of the part in 'image' (see the module text).
+
+    Lane SPEED3: the view search's candidate fits and the two twins' renders run side by side in the CAD worker
+    processes (identical results). fast=True also takes cad.register's / auto_cad's approximate fast paths
+    (shade_fast) - measured, not used by default: on poorly segmented pictures the hand can change."""
     t0 = time.perf_counter()
     h, w = image.shape[:2]
     bgr = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
@@ -170,7 +174,7 @@ def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = No
     first = fam[0]
     _say(progress, 0.4, f"Lining up drawing {first.part_number} with the part")
     try:
-        reg = register(bgr, first, box, focal=focal, mask=seg)
+        reg = register(bgr, first, box, focal=focal, mask=seg, fast=fast)
     except RegistrationError as exc:
         raise AutoRouteError(f"Drawing {first.part_number} does not line up with the part ({exc}). Draw the area "
                              "round the part, or pick the part by hand.") from exc
@@ -181,18 +185,19 @@ def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = No
         axis = mirror_axis(first, other)
         hint = auto_cad.twin_pose(reg.pose, first, axis if axis is not None else 1)
         try:
-            r2 = register(bgr, other, box, focal=focal, hint=hint, mask=seg)
+            r2 = register(bgr, other, box, focal=focal, hint=hint, mask=seg, fast=fast)
             cands.append({"part_number": other.part_number, "hand": other.hand, "model": other, "pose": r2.pose,
                           "iou": r2.iou, "edge_fit_px": r2.edge_fit_px})
         except RegistrationError:
             pass
     timings["register"] = round((time.perf_counter() - t0) * 1000.0 - sum(timings.values()), 1)
     _say(progress, 0.8, "Deciding the side and the hand")
-    decision = auto_cad.side_and_hand(bgr, cands, texts=texts)
+    decision = auto_cad.side_and_hand(bgr, cands, texts=texts, fast=fast)
     timings["side_hand"] = round((time.perf_counter() - t0) * 1000.0 - sum(timings.values()), 1)
     chosen = next(c for c in cands if c["part_number"] == decision["part_number"])
     conf = max(0.0, min(1.0, (chosen["iou"] - 0.6) / 0.35)) * (1.0 if decision["confident"] else 0.55)
-    outline = auto_cad.outline_of(auto_cad.shade(chosen["model"], chosen["pose"], (w, h), min(1.0, 640.0 / w)))
+    outline = auto_cad.outline_of(auto_cad.shade(chosen["model"], chosen["pose"], (w, h), min(1.0, 640.0 / w),
+                                                 fast=fast))
     evidence = [f"The drawing's outline covers the part (overlap {chosen['iou']:.2f}).", *decision["evidence"]]
     if len(ranked) > 1:
         evidence.append(f"Next best drawing: {ranked[1][1][0].part_number} (outline {ranked[1][0]:.2f} against "

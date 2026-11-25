@@ -314,7 +314,8 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                 tolerance_mm: float = 2.0, twin: CadModel | None = None, focal: float | None = None,
                 progress: Callable[[float, str], None] | None = None, capture_kind: str | None = None,
                 use_partmap: Any = "auto", area_margin: float = AREA_MARGIN,
-                hint_text: str | list[str] | None = None) -> dict[str, Any]:
+                hint_text: str | list[str] | None = None, start_poses: dict[str, Any] | None = None,
+                fast: bool = True) -> dict[str, Any]:
     """Compare the part in 'image' with a 3D drawing (see the module doc).
 
     region: the area drawn round the part (picture px) - grown by 'area_margin' x its size before the part is
@@ -325,6 +326,12 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     twin: the other hand's model. The hand is decided by clcvision.inspect.auto_cad.side_and_hand (A side / B side
     first) when that module is installed, helped by text on the part (hint_text, part map text: "RH" / "LH" or a twin's
     part number); without it the better silhouette fit names the hand (the behaviour before).
+    start_poses (lane SPEED3): {part number: pose} found before on this picture - by Identify (also read from
+    partmap["identify"]) or by an earlier compare (the capture artifact cad-pose.json, inspect/cadpose.py). The
+    registration then only refines that pose (cad.register fast=True: ~0.3 s instead of a view search); without one
+    for the twin, the twin starts from the drawing's pose turned over (as Identify does), and the side check renders
+    with auto_cad.shade_fast. Without any start pose the compare is the one of before (full view search, side by side
+    in worker processes, identical results). fast=False refines start poses with the full-quality fit instead.
     """
     prog = progress or (lambda f, t: None)
     t0 = time.perf_counter()
@@ -389,14 +396,40 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     prog(0.2, f"Registering {model.part_number} {model.hand}".strip())
     t1 = time.perf_counter()
     tried = []
+    starts = _start_poses(start_poses, partmap, (w, h), [model] + ([twin] if twin is not None else []))
+    start_used: dict[str, str] = {}
     for n_c, cand in enumerate([model] + ([twin] if twin is not None else [])):
         if n_c:
             prog(0.4, f"Registering {cand.part_number} {cand.hand} (the other hand)".strip())
-        try:
-            reg = register(img, cand, box, focal=focal, mask=mask)
-            tried.append((reg.iou, cand, reg))
-        except RegistrationError as exc:
-            tried.append((0.0, cand, exc))
+        hint, how = starts.get(cand.part_number, (None, None))
+        if n_c and model.part_number not in start_used:
+            hint = None                 # the drawing itself was searched from scratch: so is its twin (as before)
+        quick = fast and hint is not None
+        if hint is None and n_c and fast and model.part_number in start_used \
+                and not isinstance(tried[0][2], Exception):
+            # the twin from the drawing's pose turned over, as Identify does: a rougher start than a pose found on
+            # this picture, so it gets the full-quality fit (Identify's own twin fit)
+            hint, how = _mirrored(tried[0][2].pose, model, cand), "the drawing's pose turned over"
+        reg = None
+        if hint is not None:
+            try:
+                reg = register(img, cand, box, focal=focal, mask=mask, hint=hint, fast=quick)
+            except RegistrationError:
+                reg = None
+            if reg is not None and n_c == 0 and reg.iou < START_MIN_IOU:
+                # a start pose found on another outline (Identify's own segmentation) can settle in a poorer local
+                # fit when this picture's outline is unclear: only a clean fit is kept, else the full search runs
+                # (on the stored pictures the full search then gives exactly the result of before)
+                reg = None
+            if reg is not None:
+                start_used[cand.part_number] = str(how)
+        if reg is None:
+            try:
+                reg = register(img, cand, box, focal=focal, mask=mask, fast=fast)
+            except RegistrationError as exc:
+                tried.append((0.0, cand, exc))
+                continue
+        tried.append((reg.iou, cand, reg))
     timings["register_ms"] = round((time.perf_counter() - t1) * 1000.0, 1)
     tried.sort(key=lambda x: -x[0])
     best_iou, best_model, reg = tried[0]
@@ -427,9 +460,12 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                  for i, c, r in tried if not isinstance(r, Exception)]
         try:
             try:
-                sh = sh_fn(img, cands, mask=mask, texts=texts)
+                sh = sh_fn(img, cands, mask=mask, texts=texts, fast=fast and bool(start_used))
             except TypeError:
-                sh = sh_fn(img, cands, mask=mask)
+                try:
+                    sh = sh_fn(img, cands, mask=mask, texts=texts)
+                except TypeError:
+                    sh = sh_fn(img, cands, mask=mask)
         except Exception as exc:  # noqa: BLE001 - a failing helper must not fail the comparison
             sh = None
             decision["evidence"].append(f"The side check failed ({type(exc).__name__}); only the outline is left, "
@@ -630,8 +666,11 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                       "edge_fit_px": None if not math.isfinite(reg.edge_fit_px) else round(reg.edge_fit_px, 2),
                       "mirrored": False, "angle_deg": round(math.degrees(float(np.linalg.norm(rv))), 2),
                       "scale_px_per_unit": round(ppm, 5), "distance_mm": round(zc, 1),
-                      "candidates": [{"part_number": c.part_number, "hand": c.hand, "iou": round(float(i), 4)}
-                                     for i, c, _r in tried], "tvec": [round(v, 2) for v in tv],
+                      "candidates": [{"part_number": c.part_number, "hand": c.hand, "iou": round(float(i), 4),
+                                      "pose": None if isinstance(r_, Exception) else r_.pose.to_dict(),
+                                      "start": start_used.get(c.part_number)}
+                                     for i, c, r_ in tried], "tvec": [round(v, 2) for v in tv],
+                      "start": start_used.get(best_model.part_number), "fast": bool(fast),
                       "fitted": f"{best_model.part_number} {best_model.hand}".strip()},
         "hand": {"expected": model.hand,
                  "found": (hand_found or decision.get("hand") or best_model.hand) if twin is not None else best_model.hand,
@@ -659,6 +698,58 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                     "max_dev": round(float(np.abs(devs).max()), 3), "mean_dev": round(float(np.abs(devs).mean()), 3)},
         "warnings": warnings, "timings_ms": timings, "image_size": [int(w), int(h)],
     }
+
+
+START_MIN_IOU = 0.9      # SPEED3: a refined start pose is kept when the drawing's outline overlap is at least this
+
+
+def _pose_of(v: Any) -> CameraPose | None:
+    if isinstance(v, CameraPose):
+        return v
+    if isinstance(v, dict):
+        try:
+            return CameraPose.from_dict(v)
+        except (KeyError, TypeError, ValueError):
+            return None
+    return None
+
+
+def _start_poses(given: dict[str, Any] | None, partmap: dict[str, Any] | None, size: tuple[int, int],
+                 models: list[CadModel]) -> dict[str, tuple[CameraPose, str]]:
+    """{part number: (start pose, where it came from)} for the drawings being compared: the given poses first
+    (cad-pose artifact: Identify or an earlier compare of this capture), else the poses Identify stored in the part
+    map. Poses for another picture size are not used."""
+    want = {m.part_number for m in models}
+    out: dict[str, tuple[CameraPose, str]] = {}
+    for pn, v in (given or {}).items():
+        src = "a pose found before on this picture"
+        if isinstance(v, dict) and "pose" in v:
+            src = str(v.get("source") or src)
+            v = v["pose"]
+        p = _pose_of(v)
+        if pn in want and p is not None:
+            out[str(pn)] = (p, src)
+    ident = partmap.get("identify") if isinstance(partmap, dict) else None
+    reg = ident.get("cad_registration") if isinstance(ident, dict) else None
+    cands = reg.get("candidates") if isinstance(reg, dict) else None
+    pm_size = partmap.get("image_size") if isinstance(partmap, dict) else None
+    if isinstance(cands, dict) and (not pm_size or [int(v) for v in pm_size] == [int(size[0]), int(size[1])]):
+        for pn, c in cands.items():
+            p = _pose_of(c.get("pose")) if isinstance(c, dict) else None
+            if pn in want and pn not in out and p is not None:
+                out[str(pn)] = (p, "the pose Identify found")
+    return out
+
+
+def _mirrored(pose: CameraPose, model: CadModel, twin: CadModel) -> CameraPose | None:
+    """The twin's pose that shows the same outline (auto_cad.twin_pose), when the two are mirror images."""
+    try:
+        from ...cad.model import mirror_axis
+        from ..auto_cad import twin_pose
+    except ImportError:
+        return None
+    axis = mirror_axis(model, twin)
+    return twin_pose(pose, model, axis) if axis is not None else None
 
 
 def short_list(items: list[str], keep: int = 3) -> str:

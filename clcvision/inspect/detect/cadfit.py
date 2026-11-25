@@ -133,11 +133,13 @@ def _near(features: list[dict[str, Any]], types: tuple[str, ...], xy: list[float
 
 
 def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[str], *, focal: float | None = None,
-                   progress: Callable[[float, str], None] | None = None) -> dict[str, Any] | None:
+                   progress: Callable[[float, str], None] | None = None, fast: bool = False) -> dict[str, Any] | None:
     """3D registration of the part map's outline with the drawings 'parts' (a mirror pair is checked by hand).
 
     Returns {"ok", "message", "candidates": {part: {hand, iou, edge_fit_px, pose, sites, holes, hand_score,
-    evidence [..], against [..]}}, "best", "timings_ms"} or None when there is no outline / no drawing."""
+    evidence [..], against [..]}}, "best", "timings_ms"} or None when there is no outline / no drawing.
+    Lane SPEED3: cad.register fits the candidate views side by side in worker processes (identical results);
+    fast=True would refine the twin with the approximate fast path."""
     from ...cad.model import mirror_axis
     from ...cad.register import RegistrationError, hypotheses, register
     prog = progress or (lambda f, t: None)
@@ -169,7 +171,7 @@ def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[
     timings = {"coarse_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
     t1 = time.perf_counter()
     try:
-        reg = register(image, models[first], box, focal=f, mask=mask)
+        reg = register(image, models[first], box, focal=f, mask=mask, fast=fast)
     except RegistrationError as exc:
         return {"ok": False, "message": f"The drawing could not be lined up with the outline: {exc}",
                 "candidates": {}, "best": None, "coarse": coarse, "timings_ms": timings}
@@ -183,7 +185,7 @@ def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[
         t2 = time.perf_counter()
         try:
             hint = twin_pose(reg.pose, models[first], axis) if axis is not None else reg.pose
-            regs[pn] = register(image, m, box, focal=f, hint=hint, mask=mask)
+            regs[pn] = register(image, m, box, focal=f, hint=hint, mask=mask, fast=fast)
         except RegistrationError:
             pass
         timings[f"twin_{pn}_ms"] = round((time.perf_counter() - t2) * 1000.0, 1)

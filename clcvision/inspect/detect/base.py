@@ -197,6 +197,64 @@ def odd(v: float, lo: int = 3) -> int:
     return n if n % 2 else n + 1
 
 
+ELLIPSE_SPLIT_MIN = 41    # from this element size the row-run split below beats OpenCV's ellipse morphology
+
+
+def _ellipse_runs(k: int) -> list[tuple[int, int]] | None:
+    """(row offset, half width) of every row of OpenCV's k x k ellipse element (None if a row is not one centred run)."""
+    se = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    c = k // 2
+    out = []
+    for i in range(k):
+        nz = np.flatnonzero(se[i])
+        if nz.size == 0:
+            continue
+        if nz[-1] - nz[0] + 1 != nz.size or nz[0] + nz[-1] != 2 * c:
+            return None
+        out.append((i - c, (int(nz.size) - 1) // 2))
+    return out
+
+
+def _runs_morph(img: np.ndarray, runs: list[tuple[int, int]], dilate: bool) -> np.ndarray:
+    """Erosion (dilation) by the union of the rows: the min (max) over the rows of a horizontal erosion (dilation)
+    with that row's width, shifted by its row offset - exactly OpenCV's erode / dilate with the whole element and its
+    default border (rows outside the picture do not count)."""
+    h = img.shape[0]
+    fn, comb = (cv2.dilate, cv2.max) if dilate else (cv2.erode, cv2.min)
+    acc = np.full_like(img, 0 if dilate else 255)
+    rows: dict[int, np.ndarray] = {}
+    for dy, a in runs:
+        hz = rows.get(a)
+        if hz is None:
+            hz = rows[a] = fn(img, np.ones((1, 2 * a + 1), np.uint8)) if a > 0 else img
+        d = -dy if dilate else dy
+        if abs(d) >= h:
+            continue
+        if d >= 0:
+            acc[:h - d] = comb(acc[:h - d], hz[d:])
+        else:
+            acc[-d:] = comb(acc[-d:], hz[:h + d])
+    return acc
+
+
+def morph_ellipse(img: np.ndarray, k: int, op: int) -> np.ndarray:
+    """cv2.morphologyEx(img, op, ellipse k x k) for op OPEN / CLOSE / ERODE / DILATE, bit-identical; a big element on a
+    uint8 picture is split into its rows (lane SPEED3: k 65 on a 1000 px mask 126 -> 84 ms, k 91 grey 77 -> 36 ms;
+    tests/test_speed3_partmap.py checks it against OpenCV)."""
+    runs = _ellipse_runs(k) if k >= ELLIPSE_SPLIT_MIN and img.dtype == np.uint8 and img.ndim == 2 else None
+    if runs is None:
+        return cv2.morphologyEx(img, op, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    if op == cv2.MORPH_ERODE:
+        return _runs_morph(img, runs, False)
+    if op == cv2.MORPH_DILATE:
+        return _runs_morph(img, runs, True)
+    if op == cv2.MORPH_OPEN:
+        return _runs_morph(_runs_morph(img, runs, False), runs, True)
+    if op == cv2.MORPH_CLOSE:
+        return _runs_morph(_runs_morph(img, runs, True), runs, False)
+    return cv2.morphologyEx(img, op, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+
+
 def fill_holes(mask: np.ndarray) -> np.ndarray:
     contours, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     out = np.zeros_like(mask, np.uint8)

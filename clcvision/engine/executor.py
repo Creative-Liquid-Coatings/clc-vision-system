@@ -212,7 +212,8 @@ def _teach_closeups(program: Program, images: dict[str, np.ndarray]) -> Program:
 
 
 def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[str, float] | None = None,
-            time_budget_ms: int | None = None, reuse: dict[str, ToolResult] | None = None) -> Execution:
+            time_budget_ms: int | None = None, reuse: dict[str, ToolResult] | None = None,
+            closeups: dict[str, ToolResult] | None = None) -> Execution:
     """Run every tool of the program on the images (camera role -> frame); see the module rules.
 
     reuse (added 2026-11-22): results of THIS program's overview tools on THESE images, from the station's aim
@@ -220,7 +221,12 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
     same earlier results in both runs, so its result is taken over instead of computed again (about 0.18 s a part
     for the fixture programs). After the first aimed-role tool only overview-role tools that read no earlier results
     (reads_upstream) and whose fixture chain is taken over too are taken over (lane SPEED 2026-11-25); the others
-    run: they may read aimed results."""
+    run: they may read aimed results.
+
+    closeups (lane SPEED3, program option closeup_overlap): results of aimed-role tools from an earlier run of THIS
+    program with the same reuse on the very same close-up pictures (the station analyses a close-up while the camera
+    moves on). Taken over only for a tool that reads no earlier results, whose fixture chain lies on its own aimed role
+    and is taken over too, and whose aim target is taken over from reuse: its inputs are then the same in both runs."""
     started = time.perf_counter()
     program = _teach_closeups(program, images)
     scales = role_scales(program, px_per_mm)
@@ -230,12 +236,14 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
     duplicates = {tool_id for tool_id, n in Counter(t.id for t in program.tools).items() if n > 1}
     if duplicates or errors:
         reuse = None     # lane REVIEW2 R6: with a duplicate id or a plan error, phase 1 saw other upstream results
+    if not reuse:
+        closeups = None
     by_index: dict[int, ToolResult] = {}
     by_id: dict[str, ToolResult] = {}
     timed_out = False
     if THREADS > 1 and not duplicates and len(order) > 1:
         by_index, by_id, timed_out = _execute_parallel(program, images, scales, aims, order, errors, reuse,
-                                                       first_aimed, time_budget_ms, started)
+                                                       first_aimed, time_budget_ms, started, closeups)
         order = []                               # done: skip the one-by-one loop below
     for pos, idx in enumerate(order):
         spec = program.tools[idx]
@@ -253,6 +261,10 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
         elif reuse and spec.id in reuse and spec.id not in duplicates and _reusable(program, idx, pos, first_aimed,
                                                                                    aims, reuse):
             reused = reuse[spec.id]
+            res = copy.deepcopy(reused)
+        elif closeups and spec.id in closeups and spec.id not in duplicates and _closeup_taken(
+                program, idx, order, first_aimed, aims, reuse or {}, closeups):
+            reused = closeups[spec.id]
             res = copy.deepcopy(reused)
         else:
             res = _evaluate(spec, images, scales, by_id, program.resources, aims)
@@ -296,6 +308,37 @@ def _reusable(program: Program, idx: int, pos: int, first_aimed: int, aims: dict
     return True
 
 
+def _closeup_taken(program: Program, idx: int, order: list[int], first_aimed: int, aims: dict[str, Any],
+                   reuse: dict[str, ToolResult], closeups: dict[str, ToolResult]) -> bool:
+    """May this aimed-role tool take over its result from an earlier run on the same close-up (closeups)? Only when it
+    and its whole fixture chain are on its aimed role, read no earlier results and are in closeups, and the aim target
+    is taken over from reuse (so its verdict, which gates the tool, is the same object in both runs)."""
+    tools = program.tools
+    role = tools[idx].camera_role
+    if role not in aims:
+        return False
+    by_id = {t.id: i for i, t in enumerate(tools)}
+    seen: set[int] = set()
+    i: int | None = idx
+    while i is not None:
+        if i in seen:
+            return False
+        seen.add(i)
+        spec = tools[i]
+        if spec.camera_role != role or reads_upstream(spec) or spec.id not in closeups:
+            return False
+        if spec.fixture is None:
+            break
+        i = by_id.get(spec.fixture)
+        if i is None:
+            return False
+    target = by_id.get(aims[role].target_tool)
+    if target is None or tools[target].id not in reuse:
+        return False
+    pos = next((p for p, j in enumerate(order) if j == target), None)
+    return pos is not None and _reusable(program, target, pos, first_aimed, aims, reuse)
+
+
 def _dependencies(program: Program, order: list[int], aims: dict[str, Any]) -> dict[int, set[int]]:
     """Plan position -> the positions that must be done before it starts (fixture, aim target; every earlier
     position for a tool that reads earlier results)."""
@@ -319,7 +362,8 @@ def _dependencies(program: Program, order: list[int], aims: dict[str, Any]) -> d
 def _execute_parallel(program: Program, images: dict[str, np.ndarray], scales: dict[str, float],
                       aims: dict[str, Any], order: list[int], errors: dict[int, str],
                       reuse: dict[str, ToolResult] | None, first_aimed: int, time_budget_ms: int | None,
-                      started: float) -> tuple[dict[int, ToolResult], dict[str, ToolResult], bool]:
+                      started: float, closeups: dict[str, ToolResult] | None = None
+                      ) -> tuple[dict[int, ToolResult], dict[str, ToolResult], bool]:
     """The one-by-one loop of execute() with independent tools on the pool; same results (module notes)."""
     tools = program.tools
     deps = _dependencies(program, order, aims)
@@ -338,6 +382,10 @@ def _execute_parallel(program: Program, images: dict[str, np.ndarray], scales: d
         elif reuse and spec.id in reuse and _reusable(program, idx, pos, first_aimed, aims, reuse):
             done[pos] = copy.deepcopy(reuse[spec.id])
             reused_ms[pos] = reuse[spec.id].time_ms
+        elif closeups and spec.id in closeups and _closeup_taken(program, idx, order, first_aimed, aims, reuse or {},
+                                                                 closeups):
+            done[pos] = copy.deepcopy(closeups[spec.id])
+            reused_ms[pos] = closeups[spec.id].time_ms
         else:
             pending.append(pos)
 

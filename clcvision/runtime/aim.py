@@ -19,6 +19,7 @@ Measured on CLC03-IT017 (ValueHD PTZ webcam, grey Nissan arch liner, 2026-11-21)
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
@@ -32,6 +33,7 @@ from ..model.camera import CameraProfile
 from ..model.program import AimSpec, CameraRole, Program
 from ..model.results import ToolResult
 from ..model.status import ToolStatus
+from ..tools.options import CLOSEUP_OVERLAP, FOCUS_WITH_MOVE, HOME_AHEAD
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +67,43 @@ def quick_focus(program: Program | None) -> bool:
         return False
     opts = (program.resources or {}).get("options")
     return bool(isinstance(opts, dict) and opts.get("quick_focus"))
+
+
+def aim_option(program: Program | None, name: str) -> bool:
+    """A program option of the aimed shots (lane SPEED3, 2026-11-25; clcvision.tools.options), OFF unless the program
+    says True: existing programs keep today's pictures and timing.
+    focus_with_move: the first focus of a close-up (the quick try, else the bracket's first step) is sent with the
+        Pan/Tilt/Zoom move when the camera's focus comes down onto it (backlash: always from above); the still picture
+        on arrival is that focus step, once two frames agree in sharpness. One focus write and its frames fewer a shot.
+    home_ahead: the return home after the last close-up is waited for and confirmed (still picture, the overview focus
+        landed from above, settings read back) in the background while the result is worked out.
+    closeup_overlap: (station) each close-up's tools run while the camera moves on to the next close-up."""
+    if program is None:
+        return False
+    opts = (program.resources or {}).get("options")
+    return bool(isinstance(opts, dict) and opts.get(name) is True)
+
+
+def focus_with_move(program: Program | None) -> bool:
+    return aim_option(program, FOCUS_WITH_MOVE)
+
+
+def home_ahead(program: Program | None) -> bool:
+    return aim_option(program, HOME_AHEAD)
+
+
+def closeup_overlap(program: Program | None) -> bool:
+    return aim_option(program, CLOSEUP_OVERLAP)
+
+
+def _manual_focus(features: dict[str, Any]) -> int | None:
+    """The manual focus value of a set of camera features (None: autofocus or no number)."""
+    f = features.get("Focus")
+    if isinstance(f, bool) or not isinstance(f, (int, float)):
+        return None
+    if str(features.get("FocusAuto", "Off")).strip().lower() not in ("off", "false", "0", "manual"):
+        return None
+    return int(f)
 
 
 def off_target(read_back: dict[str, Any], wanted: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
@@ -256,6 +295,7 @@ class AimShot:
     focus_wait_ms: float | None = None   # waited for the autofocus to settle (shots without a focus bracket)
     af_settled: bool | None = None       # the autofocus settled (sharpness and focus read-back steady) in time
     quick: bool = False          # quick focus: the learned focus alone was sharp enough (no bracket)
+    focus_moved: bool = False    # focus_with_move: the first focus went with the move (no separate focus write)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -277,6 +317,10 @@ class AimShooter:
         self._best_focus: dict[tuple[str, str, int], int] = {}     # ... -> focus of the last good shot (quick focus)
         self._last_sharp: dict[tuple[str, str, int], float] = {}   # ... -> sharpness of that shot (quick reference)
         self.last: dict[str, AimShot] = {}                          # role -> its last shot (diagnostics)
+        # camera role -> (focus last written during this tour, it came down onto it): focus_with_move only
+        self._tour_focus: dict[str, tuple[int, bool]] = {}
+        # camera role -> (thread, outcome) of a return home finished in the background (home_ahead)
+        self._ahead: dict[str, tuple[threading.Thread, dict[str, Any]]] = {}
 
     # ------------------------------------------------------------------ public
     def homing(self) -> list[str]:
@@ -288,15 +332,32 @@ class AimShooter:
         current = the overview settings of the program about to run. The return trip was started with the settings of
         the program that took the last aimed shot; when the program was edited since (a draft keeps its revision), the
         confirming write must use the new settings, or the next overview is grabbed with the old exposure
-        (2026-11-22)."""
+        (2026-11-22).
+
+        home_ahead: the return was already finished in the background (_finish_home); it is waited for here, and
+        when it confirmed these very settings nothing else is done. Otherwise (it failed, or the settings changed)
+        the camera is confirmed now, as without the option."""
+        ahead = self._ahead.pop(role, None)
         pending = self._homing.pop(role, None)
+        if ahead is not None:
+            thread, outcome = ahead
+            thread.join()
+            if pending is not None and not outcome.get("error") and outcome.get("done") and \
+                    outcome.get("features") == home_controls(current if current else pending[1].features):
+                return None
         if pending is None:
             return None
+        return self._confirm_home(role, pending, current)
+
+    def _confirm_home(self, role: str, pending: tuple[int, CameraRole, int], current: dict[str, Any] | None,
+                      outcome: dict[str, Any] | None = None) -> str | None:
         limit, home, overshoot = pending
         frame, waited = self._wait_still(role, 0, limit)
         if frame is None:
             return f"the camera of role '{role}' was still moving {waited:.0f} ms after returning from an aimed shot"
         features = home_controls(current if current else home.features)   # still now: confirm it is home
+        if outcome is not None:
+            outcome["features"] = features
         profile = CameraProfile(role=role, imaging_class=home.imaging_class, features=features, strobe=home.strobe)
         applied = self._fleet.apply_profile(self._station, role, profile)
         missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
@@ -311,6 +372,15 @@ class AimShooter:
             self._sleep(FOCUS_SETTLE_S)                  # the focus came home from above: let it get there
         return None
 
+    def _finish_home(self, role: str, pending: tuple[int, CameraRole, int], outcome: dict[str, Any]) -> None:
+        """home_ahead: wait_home's work right after the return was sent (background thread)."""
+        try:
+            outcome["error"] = self._confirm_home(role, pending, None, outcome)
+            outcome["done"] = True
+        except Exception as exc:  # the next wait_home confirms the camera itself
+            log.warning("finishing the return home of role %s failed: %s", role, exc)
+            outcome["error"] = f"{type(exc).__name__}: {exc}"
+
     def settle(self, role: str, max_ms: float = 8000.0) -> bool:
         """Wait until a camera that was just sent to new Pan/Tilt/Zoom/Focus values shows a still image (a program's
         own view on activation). False if it is still moving after max_ms."""
@@ -321,9 +391,9 @@ class AimShooter:
             return True
         return frame is not None
 
-    def return_home(self, role: str, home: CameraRole, aim: AimSpec) -> str:
+    def return_home(self, role: str, home: CameraRole, aim: AimSpec, *, ahead: bool = False) -> str:
         """Send a camera back to its overview settings (a tour cut short); the next wait_home confirms it."""
-        return self._start_homing(role, home, aim)
+        return self._start_homing(role, home, aim, ahead)
 
     def motion_delay_ms(self, role: str) -> float:
         """The command-to-motion delay a calibration measured for this camera (PtzModel.motion["delay_s"]), in ms;
@@ -356,9 +426,11 @@ class AimShooter:
         return (None, problem) if problem else (model, "")
 
     def shoot(self, cam: CameraRole, home: CameraRole, target_px: tuple[float, float],
-              shape: tuple[int, ...], *, go_home: bool = True, quick: bool = False) -> tuple[Frame | None, AimShot]:
+              shape: tuple[int, ...], *, go_home: bool = True, quick: bool = False, focus_move: bool = False,
+              ahead: bool = False) -> tuple[Frame | None, AimShot]:
         """One aimed shot. go_home=False keeps the camera zoomed in for the next target of a tour (it still
-        goes home after a failure). quick: the program's "quick focus" option (see quick_focus())."""
+        goes home after a failure). quick: the program's "quick focus" option (see quick_focus()); focus_move and
+        ahead: the options focus_with_move and home_ahead (see aim_option())."""
         aim = cam.aim
         if aim is None:
             raise ValueError(f"camera role '{cam.role}' has no aim")
@@ -368,9 +440,13 @@ class AimShooter:
         shot = AimShot(cam.role, aim.target_tool, (round(target_px[0], 1), round(target_px[1], 1)), pan, tilt, aim.zoom,
                        aim_by="model" if model is not None else "linear", aim_note=model_note)
         steps = focus_steps(aim)
+        key = (cam.role, aim.target_tool, aim.zoom)
         features: dict[str, Any] = {"Pan": pan, "Tilt": tilt, "Zoom": aim.zoom}
+        early: int | None = None         # focus_with_move: the focus sent with the move (the picture on arrival)
+        if steps and focus_move and "Focus" not in aim.features:
+            early = self._early_focus(aim, cam, home, steps, bool(quick and self._sharp_ref.get(key)))
         if steps:
-            features.update({"FocusAuto": "Off", "Focus": steps[0] + aim.focus_overshoot})
+            features.update({"FocusAuto": "Off", "Focus": early if early is not None else steps[0] + aim.focus_overshoot})
         features.update(aim.features)
         moved = False
         best: Frame | None = None
@@ -406,15 +482,16 @@ class AimShooter:
                 # no focus bracket: the camera's autofocus (or its fixed focus) decides. A picture can be still while
                 # the autofocus is still hunting (a blurred close-up, lane AUTO): wait until it has settled
                 frame = self._settle_focus(aim.camera_role, frame, shot)
-            key = (cam.role, aim.target_tool, aim.zoom)
             ref = self._sharp_ref.get(key)
             best = None
             best_s = -1.0
-            if quick and steps and ref and aim.focus is not None:
+            if early is not None:
+                best, best_s = self._arrived(aim, cam, steps, shot, frame, early, ref if quick else None, key)
+            elif quick and steps and ref and aim.focus is not None:
                 # quick reference: the last shot of this target (the same view of the same label), not the slowly
                 # decaying best, which a slightly different view of the part keeps out of reach (A/B, lane RUNTIME2)
                 best, best_s = self._quick(aim, cam, shot, self._last_sharp.get(key, ref))
-            if best is None:
+            if best is None and early is None:
                 # with an overshoot the sweep comes down onto the first step itself; without one, the image taken on
                 # arrival is already at the first step (a failed quick try went back above the bracket)
                 first = None if steps and (aim.focus_overshoot or shot.bracket) else frame
@@ -443,8 +520,10 @@ class AimShooter:
             return None, shot
         finally:
             if moved and (go_home or shot.error):
-                shot.home_error = self._start_homing(aim.camera_role, home, aim)
+                shot.home_error = self._start_homing(aim.camera_role, home, aim, ahead)
                 shot.homed = True
+            elif not moved:
+                self._tour_focus.pop(aim.camera_role, None)     # where the focus is is not known for sure
             shot.total_ms = round((self._clock() - t0) * 1000.0, 1)
             self.last[cam.role] = shot
             log.info("aimed shot %s", shot.to_dict())
@@ -475,9 +554,71 @@ class AimShooter:
         return replace(frames[-1], image=mean.astype(frames[-1].image.dtype),
                        meta={**frames[-1].meta, "averaged_frames": len(frames)})
 
+    # ------------------------------------------------------------------ focus with the move (option)
+    def _early_focus(self, aim: AimSpec, cam: CameraRole, home: CameraRole, steps: list[int],
+                     quick: bool) -> int | None:
+        """focus_with_move: the focus to send with the move - the quick try (quick focus with a reference) or the
+        bracket's first step - when the camera's focus comes DOWN onto it (backlash, as every bracket step): it is
+        above it now (the overview focus at the start of a tour, else the focus the last shot of this tour left), or
+        it is that very value and came down onto it. None: the move goes above the bracket as without the option."""
+        want = self._quick_focus_value(aim, cam, steps) if quick else steps[0]
+        now = self._tour_focus.get(aim.camera_role)
+        if now is None:
+            f = _manual_focus(home.features)        # the station confirmed the overview focus before this tour
+            if f is None:
+                return None
+            now = (f, bool(aim.focus_overshoot))   # the station lands it from above when the aims overshoot
+            self._tour_focus[aim.camera_role] = now
+        value, came_down = now
+        return want if value > want or (value == want and came_down) else None
+
+    def _quick_focus_value(self, aim: AimSpec, cam: CameraRole, steps: list[int]) -> int:
+        """The quick try's focus: the one that won this target's last shot (inside the bracket), else the learned one."""
+        assert aim.focus is not None
+        focus = self._best_focus.get((cam.role, aim.target_tool, aim.zoom), aim.focus)
+        return focus if min(steps) <= focus <= max(steps) else aim.focus
+
+    def _arrived(self, aim: AimSpec, cam: CameraRole, steps: list[int], shot: AimShot, frame: Frame, early: int,
+                 ref: float | None, key: tuple[str, str, int]) -> tuple[Frame | None, float]:
+        """focus_with_move: the still picture on arrival was taken at focus 'early'. Two frames in a row must agree in
+        sharpness first (the lens may still be on its way). Quick (ref): sharp enough -> the shot, else back above
+        the bracket and the full bracket. Without quick it is the bracket's first step and the bracket goes on."""
+        shot.focus_moved = True
+        frame, s = self._steady(aim.camera_role, frame)
+        if ref is None:
+            return self._sweep(aim, cam, steps, shot, frame)
+        shot.bracket.append((early, round(s, 1)))
+        if s >= QUICK_FOCUS_RATIO * self._last_sharp.get(key, ref):
+            shot.quick = True
+            shot.focus, shot.sharpness = early, round(s, 1)
+            return frame, s
+        self._apply(aim.camera_role, cam, {"Focus": steps[0] + aim.focus_overshoot})
+        return self._sweep(aim, cam, steps, shot, None)
+
+    def _steady(self, role: str, frame: Frame) -> tuple[Frame, float]:
+        """The newest of frames grabbed until two in a row agree in sharpness within FOCUS_STABLE (as _focused)."""
+        s = sharpness(frame.image)
+        for _ in range(FOCUS_SETTLE_GRABS):
+            nxt = self._grab(role)
+            if nxt is None:
+                break
+            s_next = sharpness(nxt.image)
+            stable = abs(s_next - s) <= FOCUS_STABLE * max(s, s_next, 1e-6)
+            frame, s = nxt, s_next
+            if stable:
+                break
+        return frame, s
+
     # ------------------------------------------------------------------ camera
     def _apply(self, role: str, cam: CameraRole, features: dict[str, Any]) -> Any:
         profile = CameraProfile(role=role, imaging_class=cam.imaging_class, features=features)
+        if "Focus" in features and role in self._tour_focus:     # focus_with_move bookkeeping (this tour only)
+            try:
+                v = int(features["Focus"])
+                prev, down = self._tour_focus[role]
+                self._tour_focus[role] = (v, v < prev or (v == prev and down))
+            except (TypeError, ValueError):
+                self._tour_focus.pop(role, None)
         return self._fleet.apply_profile(self._station, role, profile)
 
     def _grab(self, role: str) -> Frame | None:
@@ -624,7 +765,8 @@ class AimShooter:
             if waited > max_ms:
                 return None, waited
 
-    def _start_homing(self, role: str, home: CameraRole, aim: AimSpec) -> str:
+    def _start_homing(self, role: str, home: CameraRole, aim: AimSpec, ahead: bool = False) -> str:
+        self._tour_focus.pop(role, None)
         features = home_controls(home.features)
         if not features:
             return f"role '{role}' stores no overview settings to return to"
@@ -638,6 +780,15 @@ class AimShooter:
             log.exception("returning role %s home failed", role)
             return f"{type(exc).__name__}: {exc}"
         self._homing[role] = (aim.max_settle_ms, home, aim.focus_overshoot)   # wait_home confirms the position
+        old = self._ahead.pop(role, None)
+        if old is not None:
+            old[0].join()
+        if ahead:
+            outcome: dict[str, Any] = {}
+            thread = threading.Thread(target=self._finish_home, args=(role, self._homing[role], outcome),
+                                      name=f"clcv-home-{role}", daemon=True)
+            self._ahead[role] = (thread, outcome)
+            thread.start()
         return ""
 
 

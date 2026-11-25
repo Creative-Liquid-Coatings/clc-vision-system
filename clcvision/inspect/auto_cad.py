@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,12 +43,201 @@ class Render:
     size: tuple[int, int]        # full-frame (w, h) the pose refers to
 
 
+_SHADES: OrderedDict[tuple[Any, ...], Render] = OrderedDict()
+_SHADES_LOCK = threading.Lock()
+SHADE_CACHE = 8
+
+
+def _copy(r: Render) -> Render:
+    return Render(r.intensity.copy(), r.depth.copy(), r.face.copy(), r.mask.copy(), r.scale, r.size)
+
+
+def _shade_key(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float, light: np.ndarray | None,
+               fast: bool) -> tuple[Any, ...]:
+    lt_key = None if light is None else tuple(float(v) for v in np.asarray(light, np.float64).ravel())
+    return (model.mesh_sha256, model.part_number, tuple(float(v) for v in pose.rvec),
+            tuple(float(v) for v in pose.tvec), float(pose.f), (int(size[0]), int(size[1])), float(scale), lt_key,
+            bool(fast))
+
+
+def _shade_piece(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float, fast: bool) -> Render:
+    """One render of shade_many (a worker process piece)."""
+    return (shade_fast if fast else _shade)(model, pose, size, scale, None)
+
+
+def shade_many(items: list[tuple[CadModel, CameraPose, tuple[int, int], float, bool]]) -> None:
+    """Render several (model, pose, size, scale, fast) side by side in the CAD worker processes and keep them in the
+    shade cache, so the shade() calls that follow are answered at once (lane SPEED3). The painter's render is the
+    same computation in a worker, so the result is identical; one item or no pool: nothing to do here."""
+    from ..cad import workers
+    todo = []
+    with _SHADES_LOCK:
+        for it in items:
+            if _shade_key(it[0], it[1], it[2], it[3], None, it[4]) not in _SHADES:
+                todo.append(it)
+    if len(todo) < 2 or workers.PROCS <= 1:
+        return
+    try:
+        done = workers.pmap(_shade_piece, todo)
+    except Exception:  # noqa: BLE001 - shade() renders them one by one then
+        return
+    with _SHADES_LOCK:
+        for it, r in zip(todo, done, strict=True):
+            _SHADES[_shade_key(it[0], it[1], it[2], it[3], None, it[4])] = r
+            while len(_SHADES) > SHADE_CACHE:
+                _SHADES.popitem(last=False)
+
+
 def shade(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float = 1.0,
-          light: np.ndarray | None = None) -> Render:
+          light: np.ndarray | None = None, fast: bool = False) -> Render:
     """Painter's-algorithm render of every triangle (far to near), Lambert shading (two-sided).
 
     94 k triangles at 640 x 360 take ~0.3-0.6 s; visible depth and the triangle index come along for occlusion tests.
+    Lane SPEED3: the same render is answered from a small cache (identify renders the chosen pose twice: for the
+    side check and for the outline; the drawing compare renders the poses identify found). fast=True rasterises the
+    small triangles together (shade_fast) - for Inspect identify / compare only.
     """
+    key = _shade_key(model, pose, size, scale, light, fast)
+    with _SHADES_LOCK:
+        hit = _SHADES.get(key)
+        if hit is not None:
+            _SHADES.move_to_end(key)
+    if hit is not None:
+        return _copy(hit)
+    r = (shade_fast if fast else _shade)(model, pose, size, scale, light)
+    with _SHADES_LOCK:
+        _SHADES[key] = _copy(r)
+        while len(_SHADES) > SHADE_CACHE:
+            _SHADES.popitem(last=False)
+    return r
+
+
+FAST_TRI_PX = 64        # shade_fast: triangles whose box holds more pixel centres are filled one by one (cv2)
+_FACES: dict[tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+
+def _face_geometry(model: CadModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(unit normal, centroid, usable) of every triangle in model coordinates - they turn with the pose, so they are
+    computed once per model (shade_fast)."""
+    key = (model.mesh_sha256, model.part_number, len(model.faces))
+    hit = _FACES.get(key)
+    if hit is None:
+        v, f = model.vertices, model.faces
+        a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
+        n = np.cross(b - a, c - a)
+        nn = np.linalg.norm(n, axis=1)
+        hit = (n / np.maximum(nn, 1e-12)[:, None], (a + b + c) / 3.0, nn > 1e-12)
+        if len(_FACES) > 8:
+            _FACES.clear()
+        _FACES[key] = hit
+    return hit
+
+
+def shade_fast(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float = 1.0,
+               light: np.ndarray | None = None) -> Render:
+    """shade() with the small triangles rasterised together (lane SPEED3; Inspect identify / compare only).
+
+    The fascia's 94 k triangles are mostly smaller than a pixel at 640 px: shade() spends most of its time on one
+    cv2.fillConvexPoly call per triangle and on per-triangle geometry. Here normals and centroids turn with the pose
+    (computed once per model), every pixel centre of a small triangle's box is tested at once (inside, or within half
+    a pixel of the triangle - a scanline fill paints that much too), and the nearest triangle (mean depth, as the
+    far-to-near painter) wins each pixel; the few large triangles are painted by cv2 and merged by depth. Shading,
+    depth and triangle index match shade() except along single triangle edges (sub-pixel): on the reference photo
+    54 of 27 800 mask pixels differ and the structure score moves by 0.002.
+    """
+    w, h = round(size[0] * scale), round(size[1] * scale)
+    lt = LIGHT if light is None else np.asarray(light, np.float64) / np.linalg.norm(light)
+    nrm, cen, usable = _face_geometry(model)
+    rot = pose.rotation()
+    t = np.asarray(pose.tvec, np.float64)
+    xc = model.vertices @ rot.T + t
+    z = xc[:, 2]
+    fs = pose.f * scale
+    with np.errstate(divide="ignore", invalid="ignore"):
+        uv = np.stack([fs * xc[:, 0] / z + size[0] * scale / 2.0, fs * xc[:, 1] / z + size[1] * scale / 2.0], axis=1)
+    f = model.faces
+    ok_v = (z > 1.0) & np.isfinite(uv).all(axis=1)
+    fok = ok_v[f[:, 0]] & ok_v[f[:, 1]] & ok_v[f[:, 2]]
+    n = nrm @ rot.T
+    cc = cen @ rot.T + t
+    flip = np.einsum("ij,ij->i", n, cc) > 0              # n . view < 0 with view = -centroid
+    n[flip] *= -1.0
+    inten = 0.12 + 0.88 * np.clip(n @ (-lt), 0.0, 1.0)
+    depth_f = cc[:, 2]
+    u0, u1, u2 = uv[f[:, 0]], uv[f[:, 1]], uv[f[:, 2]]
+    lo = np.minimum(np.minimum(u0, u1), u2)
+    hi = np.maximum(np.maximum(u0, u1), u2)
+    inside = fok & usable & (hi[:, 0] >= -1) & (hi[:, 1] >= -1) & (lo[:, 0] <= w) & (lo[:, 1] <= h)
+    idx = np.flatnonzero(inside)
+    pu = np.stack([u0, u1, u2], axis=1)
+    img = np.zeros((h, w, 3), np.float32)
+    if len(idx):
+        p = pu[idx]
+        x0 = np.clip(np.ceil(p[:, :, 0].min(axis=1) - 0.5), 0, w)
+        x1 = np.clip(np.floor(p[:, :, 0].max(axis=1) + 0.5), -1, w - 1)
+        y0 = np.clip(np.ceil(p[:, :, 1].min(axis=1) - 0.5), 0, h)
+        y1 = np.clip(np.floor(p[:, :, 1].max(axis=1) + 0.5), -1, h - 1)
+        nx = np.maximum(0, x1 - x0 + 1).astype(np.int64)
+        ny = np.maximum(0, y1 - y0 + 1).astype(np.int64)
+        cnt = nx * ny
+        small = (cnt > 0) & (cnt <= FAST_TRI_PX)
+        big = cnt > FAST_TRI_PX
+        best_d = np.full(h * w, np.inf)
+        best_t = np.full(h * w, -1, np.int64)
+        s = np.flatnonzero(small)
+        if len(s):
+            rep = np.repeat(s, cnt[s])
+            start = np.repeat(np.cumsum(cnt[s]) - cnt[s], cnt[s])
+            k = np.arange(len(rep), dtype=np.int64) - start
+            px = x0[rep] + k % nx[rep]
+            py = y0[rep] + k // nx[rep]
+            tri = p[rep]
+            ax, ay = tri[:, 0, 0], tri[:, 0, 1]
+            bx, by = tri[:, 1, 0], tri[:, 1, 1]
+            cx, cy = tri[:, 2, 0], tri[:, 2, 1]
+            area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            sgn = np.where(area < 0, -1.0, 1.0)
+            ok = np.ones(len(rep), bool)
+            for (ux, uy, vx, vy) in ((ax, ay, bx, by), (bx, by, cx, cy), (cx, cy, ax, ay)):
+                ex, ey = vx - ux, vy - uy
+                ln = np.hypot(ex, ey)
+                d = sgn * (ex * (py - uy) - ey * (px - ux)) / np.maximum(ln, 1e-9)
+                ok &= (d >= -0.5) | (ln < 1e-9)
+            pix = (py[ok] * w + px[ok]).astype(np.int64)
+            tri_id = idx[rep[ok]]
+            dep = depth_f[tri_id]
+            order = np.lexsort((-tri_id, dep, pix))
+            pix_s = pix[order]
+            first = np.flatnonzero(np.r_[True, pix_s[1:] != pix_s[:-1]])
+            win = order[first]
+            best_d[pix[win]] = dep[win]
+            best_t[pix[win]] = tri_id[win]
+        bg = np.flatnonzero(big)
+        if len(bg):
+            big_img = np.zeros((h, w, 3), np.float32)
+            bi = idx[bg]
+            bi = bi[np.argsort(-depth_f[bi], kind="stable")]
+            for i in bi.tolist():
+                cv2.fillConvexPoly(big_img, np.round(np.clip(pu[i], -1e4, 1e4) * 4.0).astype(np.int32),
+                                   (float(inten[i]), float(depth_f[i]), float(i + 1)), cv2.LINE_8, 2)
+            bt = big_img[..., 2].reshape(-1).astype(np.int64) - 1
+            bd = big_img[..., 1].reshape(-1).astype(np.float64)
+            take = (bt >= 0) & (bd < best_d)
+            best_t[take] = bt[take]
+        on = best_t >= 0
+        flat = img.reshape(-1, 3)
+        t_on = best_t[on]
+        flat[on, 0] = inten[t_on]
+        flat[on, 1] = depth_f[t_on]
+        flat[on, 2] = t_on + 1
+    face = img[..., 2].astype(np.int32) - 1
+    mask = (face >= 0).astype(np.uint8) * 255
+    return Render(img[..., 0].copy(), img[..., 1].copy(), face, mask, float(scale), (int(size[0]), int(size[1])))
+
+
+def _shade(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float = 1.0,
+           light: np.ndarray | None = None) -> Render:
+    """The painter's render (see shade)."""
     w, h = round(size[0] * scale), round(size[1] * scale)
     lt = LIGHT if light is None else np.asarray(light, np.float64) / np.linalg.norm(light)
     xc = camera_points(model.vertices, pose)
@@ -195,7 +386,8 @@ def text_evidence(texts: list[str], candidates: list[dict[str, Any]]) -> dict[st
 
 
 def side_and_hand(image: np.ndarray, candidates: list[dict[str, Any]], mask: np.ndarray | None = None, *,
-                  texts: list[str] | None = None, work_width: int = 640, margin: float = 0.04) -> dict[str, Any]:
+                  texts: list[str] | None = None, work_width: int = 640, margin: float = 0.04,
+                  fast: bool = False) -> dict[str, Any]:
     """Which of the candidates (twins with their registered poses) is in the picture, and which side faces up.
 
     candidates: [{"part_number", "hand", "model": CadModel, "pose": CameraPose, "iou": silhouette overlap}, ...].
@@ -208,8 +400,9 @@ def side_and_hand(image: np.ndarray, candidates: list[dict[str, Any]], mask: np.
     h, w = image.shape[:2]
     scale = min(1.0, work_width / float(w))
     scored = []
+    shade_many([(c["model"], c["pose"], (w, h), scale, fast) for c in candidates])   # side by side (SPEED3)
     for c in candidates:
-        r = shade(c["model"], c["pose"], (w, h), scale)
+        r = shade(c["model"], c["pose"], (w, h), scale, fast=fast)                  # from the cache
         s = structure_score(image, r)
         scored.append({"part_number": c["part_number"], "hand": c.get("hand") or "", "iou": float(c.get("iou") or 0.0),
                        "structure": round(s, 4), "side": side_of(c["model"], c["pose"])})

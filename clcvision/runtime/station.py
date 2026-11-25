@@ -41,7 +41,8 @@ from ..plc.map import (NR_CAMERA, NR_CHALLENGE, NR_FAULT, NR_HEARTBEAT, NR_OFFLI
 from ..store.codec import to_jsonable
 from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIVATION, KV_MODE, KV_TEST_COUNTERS,
                         Store, iso, utc_now)
-from .aim import AimShooter, aimed_roles, off_target, overview_program, quick_focus, target_ok, target_point
+from .aim import (AimShooter, aimed_roles, closeup_overlap, focus_with_move, home_ahead, off_target, overview_program,
+                  quick_focus, target_ok, target_point)
 from .autoselect import AutoSelect
 from .autotrigger import AutoTrigger
 from .evidence import BackgroundEvidence, EvidenceWriter, overlay_path
@@ -117,6 +118,7 @@ class _Run:
     live_ok: bool = False
     identified: bool = False       # auto-select already decided for this trigger (re-grab after a switch)
     phase1: Any = None             # (program, {tool id: result}) of the aim target search, reused by _execute
+    closeups: list[Any] = field(default_factory=list)   # closeup_overlap: (role, thread, outcome) analysed early
 
 
 def _settings_key(cam: Any) -> str:
@@ -1084,12 +1086,14 @@ class StationServiceImpl:
                 continue
             plan.append((role, aim, point, home))
         homed: set[str] = set()
+        ahead = home_ahead(program)           # program options of the aimed shots (runtime/aim.py aim_option)
         try:
             for i, (role, aim, point, home) in enumerate(plan):
                 # a tour: the camera stays zoomed in between targets and goes home after its last one
                 last = all(later.camera_role != aim.camera_role for _, later, _, _ in plan[i + 1:])
                 frame, shot = self._aim.shoot(cams[role], home, point, images[aim.camera_role].shape, go_home=last,
-                                              quick=quick_focus(program))
+                                              quick=quick_focus(program), focus_move=focus_with_move(program),
+                                              ahead=ahead)
                 if shot.homed:
                     homed.add(aim.camera_role)
                 run.timings[f"aim_{role}"] = float(shot.total_ms)
@@ -1111,14 +1115,44 @@ class StationServiceImpl:
                 run.serials[role] = str(frame.camera_serial or "")
                 run.hashes[role] = str(frame.settings_hash or "")
                 run.live_ok = run.live_ok and int(frame.status) == int(FrameStatus.OK)
+                if i + 1 < len(plan) and closeup_overlap(program):
+                    self._analyse_early(run, program, role, dict(images), found)
         finally:
             for _, aim, _, home in plan:
                 if aim.camera_role not in homed:      # a tour cut short: never leave the camera zoomed in
                     homed.add(aim.camera_role)
-                    if self._aim.return_home(aim.camera_role, home, aim):
+                    if self._aim.return_home(aim.camera_role, home, aim, ahead=ahead):
                         self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
         run.timings["aim"] = _ms(t0)
         return problems
+
+    def _analyse_early(self, run: _Run, program: Program, role: str, images: dict[str, np.ndarray],
+                       found: dict[str, ToolResult]) -> None:
+        """closeup_overlap: run the program on the pictures taken so far while the camera moves on; the close-up
+        tools of 'role' that the executor may take over (engine.execute closeups) are not computed again."""
+        outcome: dict[str, Any] = {}
+
+        def work() -> None:
+            try:
+                outcome["ex"] = self._engine.execute(program, images, px_per_mm=None, time_budget_ms=None, reuse=found)
+            except Exception:  # the final run computes these tools itself
+                log.warning("early close-up analysis of role %s failed", role, exc_info=True)
+        thread = threading.Thread(target=work, name=f"clcv-closeup-{role}", daemon=True)
+        thread.start()
+        run.closeups.append((role, thread, outcome))
+
+    def _early_closeups(self, run: _Run, program: Program) -> dict[str, ToolResult]:
+        """The close-up tool results of the early analyses (closeup_overlap), once they are done."""
+        out: dict[str, ToolResult] = {}
+        roles = {c.role: c for c in program.cameras}
+        for role, thread, outcome in run.closeups:
+            thread.join()
+            ex = outcome.get("ex")
+            tool_roles = {t.id: t.camera_role for t in program.tools}
+            if ex is None or role not in roles:
+                continue
+            out.update({r.tool_id: r for r in ex.tools if tool_roles.get(r.tool_id) == role})
+        return out
 
     def _ensure_profiles(self, program: Program, mode: str) -> list[Reason]:
         """Settings follow the program: write each camera role's stored settings (exposure, gain, ...) to its camera
@@ -1274,8 +1308,10 @@ class StationServiceImpl:
             # the aim target search already ran this program's overview tools on these images: the tools before the
             # first close-up tool are taken over (engine.execute reuse; only for the very same program object)
             reuse = run.phase1[1] if run.phase1 is not None and run.phase1[0] is program else None
+            # closeup_overlap: close-ups already analysed while the camera moved on (taken over only when identical)
+            early = self._early_closeups(run, program) if reuse and run.closeups else {}
             ex = self._engine.execute(program, images, px_per_mm=None, time_budget_ms=budget_ms,
-                                      **({"reuse": reuse} if reuse else {}))
+                                      **({"reuse": reuse} if reuse else {}), **({"closeups": early} if early else {}))
             run.timings["process"] = _ms(t_ex)
             try:
                 total = TotalStatus(int(ex.total))

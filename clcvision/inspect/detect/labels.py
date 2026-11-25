@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from ...tools import text as T
+from ...tools.parallel import pmap
 from .base import Scene, bgr_to_lab, colour_word, feature, rect_polygon
 
 MAX_LABELS = 12
@@ -33,21 +34,23 @@ def detect_labels(scene: Scene) -> list[dict[str, Any]]:
     if scene.part_mask is not None:            # the background round the part is no paper
         keep = cv2.resize(cv2.dilate(scene.part_mask, np.ones((5, 5), np.uint8)), (w, h),
                           interpolation=cv2.INTER_NEAREST)
-        gray = np.where(keep > 0, gray, 0).astype(np.uint8)
-    region_area = float(np.count_nonzero(scene.region_mask)) or float(h * w)
+        gray = cv2.bitwise_and(gray, keep)     # keep is 0 / 255: the same as np.where(keep > 0, gray, 0)
+    region_area = float(cv2.countNonZero(scene.region_mask)) or float(h * w)
     try:
-        regions = T.find_labels(gray, min_short_px=10.0, max_labels=MAX_LABELS, aspect=1.15)
+        regions = find_labels(gray, min_short_px=10.0, max_labels=MAX_LABELS, aspect=1.15)
     except cv2.error:
         regions = []
     part_area = float(np.count_nonzero(scene.part_mask)) / scene.f ** 2 if scene.part_mask is not None \
         else region_area
     bg_med = None
     if scene.part_mask is not None:
-        outside = (cv2.resize(scene.part_mask, (w, h), interpolation=cv2.INTER_NEAREST) == 0) & (scene.region_mask > 0)
-        if np.count_nonzero(outside) > 2000:
-            bg_med = float(np.median(scene.crop_gray[outside]))
+        outside = cv2.bitwise_and(cv2.compare(cv2.resize(scene.part_mask, (w, h), interpolation=cv2.INTER_NEAREST),
+                                              0, cv2.CMP_EQ), cv2.compare(scene.region_mask, 0, cv2.CMP_GT))
+        if cv2.countNonZero(outside) > 2000:
+            bg_med = median_u8(scene.crop_gray, outside)
     regions = _not_repeated(regions, part_area)
     out: list[dict[str, Any]] = []
+    crop_gray, crop_bgr = scene.crop_gray, scene.crop_bgr
     for reg in regions:
         if not (0 <= reg.cx < w and 0 <= reg.cy < h) or not scene.region_mask[int(reg.cy), int(reg.cx)]:
             continue
@@ -55,25 +58,36 @@ def detect_labels(scene: Scene) -> list[dict[str, Any]]:
         if area > 0.2 * region_area or reg.width < 8:
             continue
         corners = reg.corners()
-        inside = np.zeros((h, w), np.uint8)
-        cv2.fillPoly(inside, [np.round(corners).astype(np.int32)], 255)
         grow = rect_polygon(reg.cx, reg.cy, reg.length + 0.5 * reg.width + 8, 1.5 * reg.width + 8, reg.angle)
-        ring = np.zeros((h, w), np.uint8)
-        cv2.fillPoly(ring, [np.round(grow).astype(np.int32)], 255)
+        # lane SPEED3: the label's masks are drawn on a window round it (2 px margin, clipped to the crop) instead of
+        # three crop-sized masks per label - the same pixels, the same values (15 MP mosaic: 0.7 s -> a few ms)
+        p_in, p_ring = np.round(corners).astype(np.int32), np.round(grow).astype(np.int32)
+        both = np.vstack([p_in, p_ring])
+        wx0, wy0 = max(0, int(both[:, 0].min()) - 2), max(0, int(both[:, 1].min()) - 2)
+        wx1, wy1 = min(w, int(both[:, 0].max()) + 3), min(h, int(both[:, 1].max()) + 3)
+        if wx1 <= wx0 or wy1 <= wy0:
+            continue
+        off = np.array([wx0, wy0], np.int32)
+        inside = np.zeros((wy1 - wy0, wx1 - wx0), np.uint8)
+        cv2.fillPoly(inside, [p_in - off], 255)
+        ring = np.zeros_like(inside)
+        cv2.fillPoly(ring, [p_ring - off], 255)
         ring[inside > 0] = 0
         core = cv2.erode(inside, np.ones((3, 3), np.uint8))
         if not core.any() or not ring.any():
             continue
-        paper = float(np.percentile(scene.crop_gray[core > 0], 70))
-        around = float(np.median(scene.crop_gray[ring > 0]))
+        win_gray = crop_gray[wy0:wy1, wx0:wx1]
+        core_vals = win_gray[core > 0]
+        paper = float(np.percentile(core_vals, 70))
+        around = float(np.median(win_gray[ring > 0]))
         contrast = paper - around
         if contrast < 20.0 or paper < 140.0:
             continue
-        if bg_med is not None and abs(float(np.median(scene.crop_gray[core > 0])) - bg_med) < 20.0:
+        if bg_med is not None and abs(float(np.median(core_vals)) - bg_med) < 20.0:
             continue                       # the background seen through a hole, not paper
         if area < 0.0015 * part_area:
             continue
-        bgr = scene.crop_bgr[core > 0]
+        bgr = crop_bgr[wy0:wy1, wx0:wx1][core > 0]
         lab = np.median(bgr_to_lab(bgr), axis=0)
         word = colour_word(lab) if scene.is_color else ("white" if paper > 170 else "light")
         img_corners = corners + np.array([x0, y0])
@@ -86,6 +100,72 @@ def detect_labels(scene: Scene) -> list[dict[str, Any]]:
                                              round(reg.angle, 2)]}))
     _twins_are_clips(scene, out, part_area)
     return out
+
+
+def median_u8(gray: np.ndarray, mask: np.ndarray) -> float:
+    """float(np.median(gray[mask > 0])) of a uint8 picture, from its histogram (no copy of the masked pixels): the
+    middle value, or the mean of the two middle values for an even count - exactly what np.median returns."""
+    n = int(cv2.countNonZero(mask))
+    if n == 0 or n >= 1 << 24:                # float32 histogram counts are exact below 2^24
+        return float(np.median(gray[mask > 0]))
+    cum = np.cumsum(cv2.calcHist([gray], [0], mask, [256], [0, 256]).ravel().astype(np.int64))
+    hi = int(np.searchsorted(cum, n // 2, side="right"))
+    if n % 2:
+        return float(hi)
+    lo = int(np.searchsorted(cum, n // 2 - 1, side="right"))
+    return (lo + hi) / 2.0
+
+
+def find_labels(gray: np.ndarray, min_short_px: float = 24.0, max_labels: int = 6, aspect: float = 1.5,
+                scale: int = T.WORK_SCALE) -> list[T.TextRegion]:
+    """tools.text.find_labels with the band search of the paper blobs side by side (lane SPEED3: 33 blobs on the
+    15 MP mosaic took 0.9 s one after the other). The same steps on the same blobs, merged in the same order, so the
+    same labels (tests/test_speed3_partmap.py compares it with tools.text.find_labels)."""
+    mask = T.paper_mask(gray, scale)
+    min_short = max(3, round(min_short_px / scale))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
+    found: list[tuple[float, T.TextRegion]] = []
+    split: list[tuple[int, int, int, np.ndarray]] = []
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(v) for v in stats[i])
+        if area < min_short * min_short * aspect:
+            continue
+        blob = (labels[y:y + bh, x:x + bw] == i).astype(np.uint8)
+        contours, _ = cv2.findContours(blob, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        (cx, cy), (rw, rh), angle = cv2.minAreaRect(max(contours, key=cv2.contourArea))
+        long_side, short_side = max(rw, rh), min(rw, rh)
+        if short_side >= min_short and long_side >= aspect * short_side and area >= 0.85 * rw * rh:
+            if rw < rh:
+                angle += 90.0
+            found.append((float(area), T.TextRegion(cx + x, cy + y, long_side, short_side, float(angle))))
+            continue
+        split.append((len(found), x, y, blob))
+        found.append((0.0, None))                         # placeholder: this blob's bands go here, in blob order
+    bands = pmap(lambda t: T._bands(t[3], min_short, aspect, 5.0), split)
+    merged: list[tuple[float, T.TextRegion]] = []
+    slots = {pos: (x, y, b) for (pos, x, y, _), b in zip(split, bands, strict=True)}
+    for pos, item in enumerate(found):
+        if pos in slots:
+            x, y, b = slots[pos]
+            merged += [(score, T.TextRegion(r.cx + x, r.cy + y, r.length, r.width, r.angle)) for score, r in b]
+        else:
+            merged.append(item)
+    merged.sort(key=lambda item: -item[0])
+    kept: list[T.TextRegion] = []
+    covered = np.zeros_like(mask)
+    for _, region in merged:
+        shape = np.zeros_like(mask)
+        cv2.fillPoly(shape, [np.round(region.corners()).astype(np.int32)], 1)
+        area = int(shape.sum())
+        if area == 0 or int((shape & (1 - covered)).sum()) < T.NEW_PAPER * area:
+            continue
+        kept.append(region)
+        covered |= shape
+        if len(kept) >= max_labels:
+            break
+    s = float(scale)
+    return [T.TextRegion((r.cx + 0.5) * s - 0.5, (r.cy + 0.5) * s - 0.5, r.length * s, r.width * s, r.angle)
+            for r in kept]
 
 
 def _upright_patch(gray: np.ndarray, rect: list[float], size: tuple[int, int] = (32, 20)) -> np.ndarray:

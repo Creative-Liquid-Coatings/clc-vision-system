@@ -13,7 +13,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .base import Scene, contour_polygon, feature, fill_holes
+from .base import Scene, contour_polygon, feature, fill_holes, morph_ellipse
 
 MIN_PART_SHARE = 0.03
 MAX_PART_SHARE = 0.97
@@ -141,8 +141,7 @@ def detect_tabs(scene: Scene, part: np.ndarray) -> list[dict[str, Any]]:
     if area < 400:
         return []
     r = max(3, int(round(0.05 * math.sqrt(area))))
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-    opened = cv2.morphologyEx(part, cv2.MORPH_OPEN, k)
+    opened = morph_ellipse(part, 2 * r + 1, cv2.MORPH_OPEN)
     prot = cv2.subtract(part, opened)
     prot = cv2.morphologyEx(prot, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(prot, connectivity=8)

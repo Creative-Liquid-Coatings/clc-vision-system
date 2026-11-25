@@ -34,20 +34,22 @@ def detect_defects(scene: Scene) -> list[dict[str, Any]]:
         return []
     crop = scene.crop_bgr
     h, w = crop.shape[:2]
+    # (lane SPEED3: the same mask with OpenCV mask operations instead of numpy boolean arrays - every mask here is
+    # 0 / 255 - the grey crop the scene already has, and the box from cv2.boundingRect; 15 MP mosaic ~0.8 s -> less)
     part = cv2.resize(scene.part_or_region(), (w, h), interpolation=cv2.INTER_NEAREST)
     excl = cv2.resize(scene.exclusion_work(grow=0.35), (w, h), interpolation=cv2.INTER_NEAREST)
-    mask = ((part > 0) & (excl == 0) & (scene.region_mask > 0)).astype(np.uint8) * 255
+    mask = cv2.bitwise_and(cv2.compare(part, 0, cv2.CMP_GT), cv2.compare(scene.region_mask, 0, cv2.CMP_GT))
     # real pictures of glossy parts: glints (and the halo round them) read as spots, and the outline's own shading as
     # scratches - keep the search off saturated pixels and a band along the outline (1 % of the part's size)
-    glint = cv2.dilate((cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) >= 245).astype(np.uint8), np.ones((13, 13), np.uint8))
-    mask[glint > 0] = 0
+    glint = cv2.dilate(cv2.compare(scene.crop_gray, 245, cv2.CMP_GE), np.ones((13, 13), np.uint8))
+    mask = cv2.bitwise_and(mask, cv2.bitwise_not(cv2.bitwise_or(glint, cv2.compare(excl, 0, cv2.CMP_GT))))
     band = int(np.clip(0.01 * max(h, w), 2, 12))
     mask = cv2.erode(mask, np.ones((2 * band + 1, 2 * band + 1), np.uint8))
     kinds = tuple(k for k in (scene.options.get("defect_kinds") or KINDS) if k in KINDS) or KINDS
-    ys, xs = np.nonzero(mask)
-    if xs.size < 400:
+    if cv2.countNonZero(mask) < 400:
         return []
-    bx0, by0, bx1, by1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+    bx0, by0, bw_, bh_ = cv2.boundingRect(mask)
+    bx1, by1 = bx0 + bw_, by0 + bh_
     sub, sub_mask = crop[by0:by1, bx0:bx1], mask[by0:by1, bx0:bx1]
     k = min(1.0, (MAX_PIXELS / float(sub.shape[0] * sub.shape[1])) ** 0.5)
     if k < 1.0:
@@ -65,8 +67,10 @@ def detect_defects(scene: Scene) -> list[dict[str, Any]]:
             kind = "other"
         if kind == "stain":
             if lab_l is None:              # on a dark part a colour difference of a few dE is sensor noise, not a stain
-                lab_l = float(np.median(cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)[..., 0][mask > 0])) * 100.0 / 255.0 \
-                    if mask.any() else 50.0
+                # (every mask pixel lies in the box: the same pixels converted, the same median)
+                box_mask = mask[by0:by1, bx0:bx1]
+                lab_l = float(np.median(cv2.cvtColor(crop[by0:by1, bx0:bx1], cv2.COLOR_BGR2LAB)[..., 0][box_mask > 0])) \
+                    * 100.0 / 255.0
             if lab_l < 30.0 and abs(float(d.get("contrast") or 0.0)) < MIN_DARK_STAIN_DE:
                 continue
         poly = np.asarray(d.get("polygon") or [], np.float64).reshape(-1, 2)
