@@ -8,6 +8,7 @@ import { S, emit, commit, toolById, selectedTool, select, typeInfo, isLocator, i
   frameUsable, resultFor, canEdit, unitsFor, permission, TOOL_ID_RE } from "./store.js";
 import { valueBar, statusName, barGeometry } from "./results.js";
 import { confirmDialog } from "./dialogs.js";
+import { withHelp } from "/static/js/help.js";      // lane HELP: "?" next to every parameter
 import { toolNo, toolIcon, GROUPS, groupOf, plainText } from "./icons.js";
 
 let menu = null;
@@ -501,7 +502,7 @@ function roiSection(t, dis) {
 
 function paramsSection(t, info, dis) {
   const known = new Set((info.params || []).map((p) => p.name));
-  const rows = (info.params || []).map((p) => paramField(t, p, dis));
+  const rows = (info.params || []).map((p) => withHelp(paramField(t, p, dis), "tool." + t.type, p.name));
   for (const k of Object.keys(t.params || {})) {
     if (!known.has(k)) rows.push(paramField(t, { name: k, type: "json", description: "Not in the engine catalogue for " + t.type }, dis));
   }

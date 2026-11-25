@@ -8,6 +8,7 @@ import { el, api, fmtNum, toast, progRev } from "/static/js/common.js";
 import { can, needRole, kv, button, act, dialog, helpTip, confirmBox } from "/static/js/ui.js";
 import { mountPtzPanel } from "/static/js/ptz-panel.js";
 import { devicePicker } from "/static/js/device-picker.js";
+import { withHelp } from "/static/js/help.js";        // lane HELP: "?" next to every camera setting
 
 const ORDER = ["ExposureTime", "Gain", "Brightness", "Contrast", "Gamma", "Saturation", "Sharpness",
   "WhiteBalanceTemperature", "BacklightCompensation", "Hue", "Focus", "Zoom", "Pan", "Tilt", "Iris", "Roll"];
@@ -392,7 +393,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
       kv([["Camera", (info.model || "") + (info.driver_id ? "  (" + info.driver_id + ")" : "")], ...modeRow(info),
         ["Frames received", el("span", { class: "lv-frames tnum" }, String(info.frames ?? "-"))]]),
       notes.length ? el("div", { class: "cap-note" }, notes.join(" ")) : null,
-      names.length ? el("div", { class: "stack-s" }, names.map((n) => controlRow(n, ctl[n])))
+      names.length ? el("div", { class: "stack-s" }, names.map((n) => withHelp(controlRow(n, ctl[n]), "camera.settings", n)))
         : el("div", { class: "muted" }, info.note || "This camera has no adjustable settings here."),
       names.length ? el("div", { class: "row gap-s" }, defaults) : null,
       info.error ? el("div", { class: "banner warn" }, info.error) : null].filter(Boolean));

@@ -1,0 +1,98 @@
+/* Built-in help (lane HELP, 2026-11-25): "?" icons, help pop-up, help panel, tour offer, tour overlay, /help page.
+   Theme variables only (base.css), so it follows the dark and light screen. */
+
+/* "?" next to a setting. The ? is drawn here, so the label's textContent does not change. */
+.hq { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; min-height: 0;
+  margin: 0 4px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: var(--panel-2);
+  color: var(--muted); font: 700 11px/1 var(--font); cursor: help; vertical-align: middle; flex: 0 0 auto; }
+.hq::before { content: "?"; }
+.hq:hover, .hq:focus-visible { color: var(--text); border-color: var(--accent); background: var(--sel); outline: none; }
+.hq:focus-visible { box-shadow: 0 0 0 2px var(--focus); }
+.hq-l { display: inline-flex; align-items: center; gap: 0; }
+.help-body:focus { outline: none; }
+
+.help-pop { position: fixed; z-index: 2200; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--panel); color: var(--text); box-shadow: var(--pop-shadow); font-size: 13px; line-height: 1.4; }
+.help-pop b { display: block; margin-bottom: 4px; }
+.help-pop p { margin: 0 0 8px; color: var(--muted); }
+
+/* Help panel: slides in from the right under the top bar; the page stays usable beside it. */
+.help-panel { position: fixed; z-index: 2100; top: var(--top-h); right: 0; bottom: 0; width: min(440px, 94vw);
+  display: flex; flex-direction: column; background: var(--panel); color: var(--text); border-left: 1px solid var(--line);
+  box-shadow: var(--pop-shadow); transform: translateX(100%); transition: transform .18s ease-out; }
+.help-panel.open { transform: none; }
+.help-panel[hidden] { display: none; }
+.help-head { display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 14px; background: var(--bar); color: var(--bar-text); }
+.help-head strong { font-size: 16px; }
+.help-tabs { display: flex; gap: 4px; flex: 1 1 auto; justify-content: flex-end; }
+.help-tabs .btn.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.help-x { width: 36px; height: 36px; border: 0; border-radius: var(--radius); background: transparent; color: var(--bar-text); font-size: 24px; cursor: pointer; }
+.help-x:hover { background: rgba(255,255,255,.12); }
+.help-searchrow { padding: 10px 14px; border-bottom: 1px solid var(--line-2); }
+.help-search { width: 100%; height: 38px; padding: 0 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--input-bg); color: var(--text); font: inherit; }
+.help-body { flex: 1 1 auto; overflow: auto; padding: 12px 16px 24px; }
+.help-kind { color: var(--faint); font-size: 12px; text-transform: uppercase; letter-spacing: .06em; margin-bottom: 4px; }
+.help-lead { font-size: 15px; color: var(--text); margin: 0 0 12px; }
+.help-tourline { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
+.help-foot { margin-top: 18px; font-size: 13px; }
+.help-results, .help-tours { list-style: none; margin: 0; padding: 0; }
+.help-results li button { display: block; width: 100%; text-align: left; padding: 8px 10px; margin: 0 0 4px; border: 1px solid var(--line-2);
+  border-radius: var(--radius); background: var(--panel-2); color: var(--text); font: inherit; cursor: pointer; }
+.help-results li button:hover { border-color: var(--accent); }
+.help-results small { color: var(--faint); }
+.help-results span { display: block; color: var(--muted); font-size: 13px; }
+.help-tours li { padding: 10px 0; border-bottom: 1px solid var(--line-2); }
+.help-tours li p { margin: 4px 0 8px; color: var(--muted); font-size: 13px; }
+.help-tours li.off { opacity: .6; }
+
+/* Rendered help text (panel and /help page) */
+.help-md h2 { font-size: 16px; margin: 18px 0 8px; padding-bottom: 4px; border-bottom: 1px solid var(--line-2); }
+.help-md h3 { font-size: 14px; margin: 14px 0 4px; }
+.help-md h3.hp-entry { font-family: var(--mono); font-size: 13.5px; color: var(--link); scroll-margin-top: 8px; }
+.help-md .hp-tip { margin: 0 0 4px; color: var(--text); }
+.help-md p, .help-md li { color: var(--muted); }
+.help-md ul, .help-md ol { margin: 4px 0 8px; padding-left: 20px; }
+.help-md strong { color: var(--text); }
+.help-md kbd, .help-kbd { display: inline-block; padding: 0 5px; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; font: 12px var(--mono); color: var(--text); background: var(--panel-2); }
+.help-md .hp-table { border-collapse: collapse; margin: 6px 0 10px; font-size: 13px; }
+.help-md .hp-table td, .help-md .hp-table th { border: 1px solid var(--line-2); padding: 3px 8px; text-align: left; }
+.help-flash { animation: help-flash 1.6s ease-out; }
+@keyframes help-flash { 0%, 40% { background: var(--sel); } 100% { background: transparent; } }
+
+/* First-visit tour offer */
+.help-offer { position: fixed; z-index: 2150; right: 18px; bottom: calc(var(--status-h) + 14px); width: min(380px, 92vw);
+  display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border: 1px solid var(--accent); border-radius: var(--radius);
+  background: var(--panel); color: var(--text); box-shadow: var(--pop-shadow); }
+.help-offer p { margin: 0; color: var(--muted); font-size: 13px; }
+
+/* Tour overlay: a dimmed screen with a bright window around the element of the step. */
+#tour-root { position: fixed; inset: 0; z-index: 2300; pointer-events: none; }
+#tour-root .tour-block { position: absolute; inset: 0; pointer-events: auto; background: transparent; }
+#tour-root .tour-dim { position: fixed; background: rgba(5,7,9,.55); pointer-events: none; }
+#tour-root .tour-spot { position: fixed; border: 2px solid var(--focus); border-radius: 6px; pointer-events: none; }
+#tour-root .tour-spot[hidden] { display: none; }
+#tour-root .tour-pop { position: fixed; pointer-events: auto; padding: 14px 16px 12px; border: 1px solid var(--accent); border-radius: var(--radius);
+  background: var(--panel); color: var(--text); box-shadow: var(--pop-shadow); }
+.tour-count { color: var(--faint); font-size: 12px; }
+.tour-title { margin: 4px 0 6px; font-size: 16px; }
+.tour-text { margin: 0 0 10px; color: var(--text); }
+.tour-miss { margin: -4px 0 10px; color: var(--warn); font-size: 13px; }
+.tour-btns { display: flex; gap: 6px; align-items: center; }
+.tour-btns .spacer { flex: 1 1 auto; }
+
+/* /help page */
+.help-page { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 16px; align-items: start; }
+.help-page .help-nav { position: sticky; top: 0; max-height: calc(100vh - var(--top-h) - var(--status-h) - 32px); overflow: auto;
+  background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--radius); padding: 10px; }
+.help-page .help-nav h3 { margin: 12px 4px 4px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--faint); }
+.help-page .help-nav ul { list-style: none; margin: 0; padding: 0; }
+.help-page .help-nav a { display: block; padding: 5px 8px; border-radius: 4px; color: var(--text); }
+.help-page .help-nav a:hover { background: var(--hover); text-decoration: none; }
+.help-page .help-nav a.on { background: var(--sel); color: var(--link); }
+.help-page .help-main { background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--radius); padding: 16px 22px 26px; min-width: 0; }
+.help-page .help-main h1 { margin-bottom: 4px; }
+.help-page .help-search { margin-bottom: 6px; }
+.help-page .help-tourgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; margin: 8px 0 16px; }
+.help-page .help-tourcard { border: 1px solid var(--line-2); border-radius: var(--radius); padding: 10px 12px; background: var(--panel-2); }
+.help-page .help-tourcard p { margin: 4px 0 8px; color: var(--muted); font-size: 13px; }
+@media (max-width: 900px) { .help-page { grid-template-columns: 1fr; } .help-page .help-nav { position: static; max-height: 40vh; } }
