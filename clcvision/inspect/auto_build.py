@@ -247,9 +247,9 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                                                                          "lies in view.")])]
     prog = Program(number=int(number), name=name, part_numbers=parts[:1], cameras=[main], tools=tools,
                    max_cycle_ms=60000, resources=with_new_program_options({"cad": cad_res, "options": {
-                       # SPEED3 (helper AIM): proven on the real-like PTZ simulator - same pictures' sharpness with
-                       # fewer focus steps, identical judgements with a shorter phase 2; home_ahead waits for a live check
-                       "quick_focus": True, "focus_with_move": True, "closeup_overlap": True}}), author=author)
+                       # SPEED3 (helper AIM): close-ups overlapped = identical judgements, shorter phase 2 (34 stored
+                       # sets); focus_with_move / home_ahead wait for a simulator rerun and a live check
+                       "quick_focus": True, "closeup_overlap": True}}), author=author)
     if not _teach(prog, "locator", imgs, notes):
         raise ValueError("The drawing could not be taught as the locator on the overview: " + "; ".join(notes))
     ex = execute(prog, imgs)
