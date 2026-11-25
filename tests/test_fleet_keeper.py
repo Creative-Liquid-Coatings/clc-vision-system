@@ -87,9 +87,9 @@ def test_a_busy_camera_is_retried_with_a_growing_pause_and_comes_back():
     assert "another program" in st["message"] and st["action"] == "Close it."
     f.hold_bound()
     assert tries["n"] == 1                                     # still pausing
-    time.sleep(0.06)
+    time.sleep(0.2)                                            # monotonic() ticks every ~16 ms on Windows: wait well past the pause
     assert f.hold_bound()["A"]["attempts"] == 2                # second try failed, pause doubled
-    time.sleep(0.12)
+    time.sleep(0.3)
     st = f.hold_bound()["A"]
     assert st["state"] == "open" and st["error"] is None and tries["n"] == 3
     assert [e for e, _ in f.events] == ["fleet.camera_reopened"] and f.events[0][1]["attempts"] == 2
