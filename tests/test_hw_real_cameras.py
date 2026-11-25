@@ -182,3 +182,37 @@ def test_incomplete_software_frame_is_taken_once_more_with_a_new_trigger():
     calls = iter([bad, good])
     h._grab_once = lambda timeout_ms: next(calls)
     assert h.grab(150).status == FrameStatus.INCOMPLETE
+
+
+
+# ------------------------------------------------------------------ station messages with real cameras
+def test_production_without_program_still_names_the_camera_problem(tmp_path):
+    from tests.test_runtime_fakes import Rig
+
+    rig = Rig(tmp_path, mode="run", activate=False)
+    try:
+        rig.fleet.cams[0]["identity"]["production_allowed"] = False     # a USB webcam bound to main
+        codes = [(r["code"], r["text"]) for r in rig.station.status()["not_ready_reasons"]]
+        assert codes[0][0] == 3001
+        assert any(c == 2003 and "development" in t for c, t in codes)
+    finally:
+        rig.close()
+
+
+def test_empty_frame_reports_the_drivers_reason_not_the_trigger_led(tmp_path):
+    from clcvision.acquisition.base import FrameStatus
+    from clcvision.acquisition.common import failed_frame
+    from tests.test_runtime_fakes import Rig
+
+    rig = Rig(tmp_path, mode="setup")
+    try:
+        held = ("'HD Camera' is connected but could not be opened: another program is using it (Windows lets one "
+                "program stream from a USB camera at a time).")
+        rig.fleet.grab = lambda station, role, timeout_ms=1000: failed_frame(
+            "SN0001", FrameStatus.TIMEOUT, held, code="camera-unavailable", action="Close that program, then retry.")
+        r = rig.station.trigger()
+        msg = r.tools[0].message
+        assert "another program is using it" in msg and "trigger LED" not in msg
+        assert "Close that program" in (r.tools[0].values.get("action") or r.tools[0].message + str(r.tools[0].values))
+    finally:
+        rig.close()

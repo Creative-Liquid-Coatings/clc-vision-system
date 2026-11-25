@@ -120,8 +120,13 @@ def device_from_ack(info: DiscoveryInfo, nif: netif.NetInterface, port: int = GV
     notes: list[str] = []
     link_local = info.ip.startswith("169.254.")
     if link_local:
-        notes.append("The camera uses a link-local address (169.254.x.x): no DHCP server answered and no fixed "
-                     "address is set.")
+        if (info.ip_config(True) or {}).get("persistent"):
+            # the real Cognex has a fixed (persistent) address chosen inside 169.254.x.x (2026-11-25)
+            notes.append("The camera's fixed address is a link-local one (169.254.x.x): fine on a direct cable to "
+                         "this network card.")
+        else:
+            notes.append("The camera uses a link-local address (169.254.x.x): no DHCP server answered and no fixed "
+                         "address is set.")
     suggested = None
     if not reachable:
         mac_last = int(info.mac.split(":")[-1], 16) if info.mac else 0
