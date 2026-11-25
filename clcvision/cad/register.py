@@ -169,6 +169,12 @@ def hypotheses(model: CadModel, mask: np.ndarray, focal: float, size: tuple[int,
     return found
 
 
+def reduced_size(w: int, h: int, scale: float) -> tuple[int, int]:
+    """(width, height) of an image reduced by 'scale', rounded exactly like render.silhouette_mask (an odd height such
+    as 1755 * 0.5 must give the same 878 rows on both sides, or the IoU arrays do not line up)."""
+    return round(w * scale), round(h * scale)
+
+
 def _boundary_points(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float, n: int = 260) -> np.ndarray | None:
     mask = silhouette_mask(model, pose, size, scale)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -230,7 +236,7 @@ def register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int],
     if int((observed > 0).sum()) < 0.002 * w * h:
         raise RegistrationError("no part found inside the search area (segmentation is empty)")
     scale = 0.5
-    obs_small = cv2.resize(observed, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_NEAREST)
+    obs_small = cv2.resize(observed, reduced_size(w, h, scale), interpolation=cv2.INTER_NEAREST)
     edge = cv2.morphologyEx(obs_small, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
     dist_mask = cv2.GaussianBlur(cv2.distanceTransform(255 - edge, cv2.DIST_L2, 3), (0, 0), 1.0)
     hyps = [{"coarse_iou": None, "pose": hint}] if hint is not None else hypotheses(model, observed, focal, size)
@@ -250,7 +256,7 @@ def register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int],
     iou, pose = best
     # final pull onto real image edges near the observed boundary (the segmentation is a few px soft)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    small_gray = cv2.resize(cv2.GaussianBlur(gray, (0, 0), 1.2), (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    small_gray = cv2.resize(cv2.GaussianBlur(gray, (0, 0), 1.2), reduced_size(w, h, scale), interpolation=cv2.INTER_AREA)
     edges = cv2.Canny(small_gray, 30, 90)
     band = cv2.dilate(edge, np.ones((15, 15), np.uint8))
     edges[band == 0] = 0
@@ -285,7 +291,7 @@ def candidate_poses(image: np.ndarray, model: CadModel, box: tuple[int, int, int
     if int((observed > 0).sum()) < 0.002 * w * h:
         raise RegistrationError("no part found inside the search area (segmentation is empty)")
     scale = 0.5
-    obs_small = cv2.resize(observed, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_NEAREST)
+    obs_small = cv2.resize(observed, reduced_size(w, h, scale), interpolation=cv2.INTER_NEAREST)
     edge = cv2.morphologyEx(obs_small, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
     dist_mask = cv2.GaussianBlur(cv2.distanceTransform(255 - edge, cv2.DIST_L2, 3), (0, 0), 1.0)
     out = []
@@ -300,7 +306,7 @@ def edge_refine(image: np.ndarray, model: CadModel, pose: CameraPose, box: tuple
     h, w = image.shape[:2]
     scale = 0.5
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-    small = cv2.resize(cv2.GaussianBlur(gray, (0, 0), 1.2), (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(cv2.GaussianBlur(gray, (0, 0), 1.2), reduced_size(w, h, scale), interpolation=cv2.INTER_AREA)
     edges = cv2.Canny(small, 30, 90)
     keep = np.zeros_like(edges)
     x0, y0, x1, y1 = (int(v * scale) for v in box)

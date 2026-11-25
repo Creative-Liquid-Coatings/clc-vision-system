@@ -142,3 +142,49 @@ def test_visca_errors_are_clear() -> None:
     port.silent = True
     with pytest.raises(PtzError, match="did not answer"):
         ptz.pose()
+
+
+def test_focus_bracket_waits_for_the_drive_and_fresh_frames_with_picture_latency() -> None:
+    """Pictures arrive 0.25 s late and the focus drive needs time: every bracket sample must show its own focus."""
+    import time as _t
+
+    import cv2
+    rng = np.random.default_rng(3)
+    tex = (rng.random((90, 160)) * 255).astype(np.uint8)
+    best = 6000.0
+    latency = 0.25
+
+    class Backend:
+        latency_s = latency
+
+        def __init__(self) -> None:
+            self.hist = [(_t.time(), 8000.0)]      # (time, focus position) of the drive
+            self.cmd = 8000.0
+            self.t_cmd = _t.time()
+            self.start = 8000.0
+
+        def focus_at(self, t):
+            k = min(1.0, max(0.0, (t - self.t_cmd) / 0.15))         # the drive takes 0.15 s per move
+            return self.start + (self.cmd - self.start) * k
+
+        def read(self):
+            return {"Focus": {"min": 0, "max": 16384, "step": 1, "default": 0, "auto_capable": False,
+                              "value": round(self.focus_at(_t.time())), "auto": False}}
+
+        def write(self, feats):
+            if "Focus" in feats:
+                self.start, self.cmd, self.t_cmd = self.focus_at(_t.time()), float(feats["Focus"]), _t.time()
+            return {}
+
+        def grab(self, timeout_ms=1000):
+            _t.sleep(0.02)
+            taken = _t.time() - latency
+            sigma = 0.3 + abs(self.focus_at(taken) - best) / 120.0
+            img = cv2.GaussianBlur(tex, (0, 0), sigma)
+            return Frame(image=img, frame_id=0, timestamp_ns=int(taken * 1e9), camera_serial="F",
+                         status=FrameStatus.OK)
+    ptz = FeaturePtz("F", Backend())
+    _, _, v, curve = ptz.focus_bracket(best + 300, 400, 5)
+    assert len(curve) == 5 and abs(v - best) <= 110, curve
+    sharp = [s for _, s in curve]
+    assert sharp.index(max(sharp)) == 3 and sharp[0] < sharp[2] < sharp[3]
