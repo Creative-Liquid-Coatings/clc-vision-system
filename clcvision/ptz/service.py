@@ -26,6 +26,7 @@ from typing import Any
 
 from ..inspect import data_dir_of, get_captures, get_jobs
 from ..runtime.services import ServiceError
+from . import split
 from .control import FeaturePtz, PtzError, adapter_for, ptz_capable
 from .model import PtzModel, default_model
 
@@ -92,7 +93,14 @@ class PtzService:
         if ctl is not None:
             return ctl
         cfg = self.visca_config().get(serial)
-        if cfg:
+        link = split.link_for(self.folder, serial)
+        if link:            # pictures from this camera, motors from another device (split.py, ptz/links.json)
+            try:
+                ctl = split.split_control(self, serial, link)
+            except PtzError as exc:
+                raise ServiceError("camera-unavailable", f"Camera {serial}: {exc}",
+                                   "Check the camera that moves it and data_dir/ptz/links.json.") from exc
+        elif cfg:
             ctl = self._visca_control(serial, cfg)
         else:
             try:
@@ -155,7 +163,7 @@ class PtzService:
         ranges: dict[str, Any] | None = None
         driver = rec.get("driver_id") or (rec.get("identity") or {}).get("driver_id")
         try:
-            if serial in self.visca_config():
+            if serial in self.visca_config() or split.link_for(self.folder, serial):
                 ptz = True
             elif ctl is not None:
                 ranges = ctl.ranges()
@@ -196,7 +204,8 @@ class PtzService:
                         or rec["serial"], "driver_id": rec.get("driver_id"), "present": rec.get("present"),
                         "ptz": ptz, "ranges": ranges, "calibrated": bool(m and m.calibrated),
                         "panorama": m.panorama if m else None,
-                        "via": "visca" if rec["serial"] in self.visca_config() else ("controls" if ptz else None)})
+                        "via": "visca" if rec["serial"] in self.visca_config() else
+                        ("split" if split.link_for(self.folder, rec["serial"]) else ("controls" if ptz else None))})
         return out
 
     # ------------------------------------------------------------------ models
@@ -211,7 +220,7 @@ class PtzService:
             frame = ctl.grab()
             h, w = frame.image.shape[:2]
             rec = self._record(serial) or {}
-            name = f"{(rec.get('details') or {}).get('name') or ''} {rec.get('model') or ''}"
+            name = f"{(rec.get('details') or {}).get('name') or ''} {rec.get('model') or ''} {split.describe(self, serial)}"
             m = default_model(serial, ctl.ranges(), w, h, name=name)
             if serial in self.visca_config():
                 from .visca import PAN_DEG_PER_UNIT, TILT_DEG_PER_UNIT
@@ -271,6 +280,9 @@ class PtzService:
             raise ServiceError("ptz-job-running", f"A {j[1]} is running on camera {serial}.",
                                "Wait for it to finish or cancel it first.")
         roles = self.bound_roles(serial)
+        moved_by = split.control_serial(self.folder, serial)
+        if moved_by and moved_by != serial:
+            roles += self.bound_roles(moved_by)
         if not roles:
             return
         busy, mode = self.station_state()
