@@ -120,13 +120,24 @@ class _Level:
 
         The image patch is de-rotated into the template frame: patch(q) = I(origin + R(q - ref)) for
         template coordinates q extended by radius, so the axis-aligned template slides over it."""
+        res, r = self.response(image, origin, angle_deg, radius)
+        return self.peak(res, r, origin, radius, subpixel)
+
+    def response(self, image: np.ndarray, origin: np.ndarray, angle_deg: float,
+                 radius: int) -> tuple[np.ndarray, np.ndarray]:
+        """The NCC map of score_at (and the rotation it used)."""
         h, w = self.templ.shape
         r = _rot(angle_deg)
         t = origin - r @ (self.ref + radius)
         m = np.hstack([r, t[:, None]])
         patch = cv2.warpAffine(image, m, (w + 2 * radius, h + 2 * radius),
                                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
-        res = ncc(patch, self.templ, self.mask)
+        return ncc(patch, self.templ, self.mask), r
+
+    @staticmethod
+    def peak(res: np.ndarray, r: np.ndarray, origin: np.ndarray, radius: int,
+             subpixel: bool = False) -> tuple[np.ndarray, float]:
+        """score_at's result from its NCC map."""
         iy, ix = np.unravel_index(int(np.argmax(res)), res.shape)
         dx = dy = 0.0
         if subpixel:
@@ -250,8 +261,10 @@ class PatternModel:
         def track(cand: tuple[float, float, float, float]) -> tuple[float, float, float, float] | None:
             x, y, angle, _score = cand
             best = None
-            for a in self._angles(angle, lev.step_deg):
-                hit = lev.score_at(image, np.array([x, y]) / factor, a, LOCAL_RADIUS)
+            angles = list(self._angles(angle, lev.step_deg))
+            # the angles are scored side by side (inline when the candidates already are), then taken in order
+            hits = pmap(lambda a: lev.score_at(image, np.array([x, y]) / factor, a, LOCAL_RADIUS), angles)
+            for a, hit in zip(angles, hits):
                 if hit is not None and (best is None or hit[1] > best[3]):
                     best = (float(hit[0][0] * factor), float(hit[0][1] * factor), a, hit[1])
             return best
@@ -299,6 +312,12 @@ class PatternModel:
             angle = self._clamp(angle + step * _parabola(s_minus[1], s_mid[1], s_plus[1]))
         else:
             angle = 0.0
-        hit = lev.score_at(image, origin, angle, LOCAL_RADIUS)
-        hit = lev.score_at(image, hit[0], angle, LOCAL_RADIUS, subpixel=True)
+        res, r = lev.response(image, origin, angle, LOCAL_RADIUS)
+        hit = lev.peak(res, r, origin, LOCAL_RADIUS)
+        if np.array_equal(hit[0], origin):
+            # the peak sits in the window centre, so the second look is at this very origin and angle: the same
+            # NCC map (lane SPEED: one level-0 match less per candidate, identical result)
+            hit = lev.peak(res, r, origin, LOCAL_RADIUS, subpixel=True)
+        else:
+            hit = lev.score_at(image, hit[0], angle, LOCAL_RADIUS, subpixel=True)
         return Match(float(hit[0][0]), float(hit[0][1]), float(angle), float(hit[1]))

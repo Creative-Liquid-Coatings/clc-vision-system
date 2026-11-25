@@ -21,6 +21,7 @@ import cProfile
 import io
 import json
 import math
+import os
 import pstats
 import sqlite3
 import statistics
@@ -33,8 +34,9 @@ import cv2
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+CODE = Path(os.environ.get("CLCV_BENCH_CODE") or ROOT)     # another checkout's code (before/after runs)
+if str(CODE) not in sys.path:
+    sys.path.insert(0, str(CODE))
 
 from clcvision import engine  # noqa: E402
 from clcvision.model.program import Program  # noqa: E402
@@ -180,7 +182,7 @@ def run_ab(cases: list[dict[str, Any]], repeat: int) -> dict[str, Any]:
             for mode in MODES:
                 set_mode(mode)
                 t0 = time.perf_counter()
-                ex = engine.execute(prog, images, px_per_mm=None, time_budget_ms=None)
+                ex = execute(prog, images)
                 dt = (time.perf_counter() - t0) * 1000.0
                 s = snapshot(ex)
                 if snap is None:
@@ -214,6 +216,26 @@ def summarise_ab(new: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+STATION = False      # --station: aimed programs run as the station runs them (phase 1 + phase 2 with reuse)
+
+
+def execute(prog: Program, images: dict[str, np.ndarray]) -> Any:
+    if STATION:
+        from clcvision.runtime.aim import aimed_roles, overview_program
+        aims = aimed_roles(prog)
+        if aims:
+            t0 = time.perf_counter()
+            first = engine.execute(overview_program(prog), {r: v for r, v in images.items() if r not in aims},
+                                   px_per_mm=None, time_budget_ms=None)
+            t1 = time.perf_counter()
+            ex = engine.execute(prog, images, px_per_mm=None, time_budget_ms=None,
+                                reuse={r.tool_id: r for r in first.tools})
+            ex.timings_ms["phase1"] = (t1 - t0) * 1000.0
+            ex.timings_ms["phase2"] = (time.perf_counter() - t1) * 1000.0
+            return ex
+    return engine.execute(prog, images, px_per_mm=None, time_budget_ms=None)
+
+
 def run(cases: list[dict[str, Any]], repeat: int, profile: cProfile.Profile | None,
         warm: bool = True) -> dict[str, Any]:
     out: dict[str, Any] = {}
@@ -233,7 +255,7 @@ def run(cases: list[dict[str, Any]], repeat: int, profile: cProfile.Profile | No
             t0 = time.perf_counter()
             if profile is not None and i >= first:
                 profile.enable()
-            ex = engine.execute(prog, images, px_per_mm=None, time_budget_ms=None)
+            ex = execute(prog, images)
             if profile is not None and i >= first:
                 profile.disable()
             dt = (time.perf_counter() - t0) * 1000.0
@@ -296,9 +318,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--profile", type=Path, help="write cProfile top functions (cumulative and own time) here")
     ap.add_argument("--threads", type=int, default=None, help="cv2.setNumThreads before the runs")
     ap.add_argument("--ab", action="store_true", help="interleaved seq/par runs per picture set (fair under load)")
+    ap.add_argument("--station", action="store_true", help="aimed programs: phase 1 + phase 2 with reuse")
     args = ap.parse_args(argv)
     if args.threads is not None:
         cv2.setNumThreads(args.threads)
+    global STATION
+    STATION = args.station
     wanted = {int(x) for x in args.programs.split(",") if x.strip()} or None
     cases = (cases_from_data(args.data, wanted) if args.data else []) + cases_from_sets(args.set)
     if args.limit:
