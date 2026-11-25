@@ -192,6 +192,21 @@ def _run_tool(spec: ToolSpec, ctx: ToolContext) -> ToolResult:
     return res
 
 
+def _teach_closeups(program: Program, images: dict[str, np.ndarray]) -> Program:
+    """Teaching on an aimed camera role (lane RUNTIME2, 2026-11-25): the teach session runs a cut-down copy of the
+    program (the tool's fixture chain only), without the overview tool that aims the close-up. When that aim target
+    is not in the program at all and the aimed close-up picture is supplied, the picture itself is the aimed shot:
+    the role's tools run on it like a fixed camera's. A program that has its aim target is not touched (the target's
+    verdict still gates the close-up tools), and without the close-up picture nothing changes (no image)."""
+    ids = {t.id for t in program.tools}
+    lone = {c.role for c in program.cameras
+            if c.aim is not None and c.aim.target_tool not in ids and images.get(c.role) is not None}
+    if not lone:
+        return program
+    cams = [c.model_copy(update={"aim": None}) if c.role in lone else c for c in program.cameras]
+    return program.model_copy(update={"cameras": cams})
+
+
 def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[str, float] | None = None,
             time_budget_ms: int | None = None, reuse: dict[str, ToolResult] | None = None) -> Execution:
     """Run every tool of the program on the images (camera role -> frame); see the module rules.
@@ -203,6 +218,7 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
     (reads_upstream) and whose fixture chain is taken over too are taken over (lane SPEED 2026-11-25); the others
     run: they may read aimed results."""
     started = time.perf_counter()
+    program = _teach_closeups(program, images)
     scales = role_scales(program, px_per_mm)
     aims = aim_specs(program)
     order, errors = plan(program)
