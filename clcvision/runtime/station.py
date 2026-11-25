@@ -844,6 +844,8 @@ class StationServiceImpl:
         t_home = time.perf_counter()
         home_problems = self._wait_home(aims, program)
         home_ms = _ms(t_home)
+        if home_ms >= 1.0:          # the wait for the camera's return from the last close-ups (lane SPEED: shown)
+            run.timings["home"] = home_ms
         if home_problems:
             return self._save_evidence(run, program, self._not_evaluated(run, program, home_problems), {})
         t_settings = time.perf_counter()
@@ -918,6 +920,7 @@ class StationServiceImpl:
         t0 = time.perf_counter()
         try:
             first = self._engine.execute(overview_program(program), images, px_per_mm=None, time_budget_ms=None)
+            run.timings["aim_search"] = _ms(t0)         # phase 1 (the overview tools), part of "aim"
         except Exception as exc:  # engine failure is a fault, never a crash
             log.exception("aim target search failed")
             return [reason(4002, NR_FAULT, f"Inspection engine error while looking for the aim target: "

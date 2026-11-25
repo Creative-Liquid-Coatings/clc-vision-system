@@ -16,6 +16,11 @@ Conventions: pixel-centred image coordinates, angles in degrees clockwise-positi
 A match reports where the template *reference point* (the part origin) lies and the template rotation,
 so callers get a part pose directly. cv2.pyrDown samples even pixels, so level-l coordinates map to
 level 0 by the pure factor 2**l (no half-pixel shift).
+
+Speed (lane SPEED, 2026-11-25): the angles of the top level, the candidates tracked down the pyramid and the
+candidates refined at level 0 are independent of each other, so they are scored side by side on a small thread pool
+(cv2.matchTemplate runs outside the GIL; parallel.pmap). Each piece is computed exactly as before and the pieces are put
+together in the same order, so the matches are identical.
 """
 from __future__ import annotations
 
@@ -24,6 +29,8 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
+
+from .parallel import pmap
 
 CHORD_PX = 1.0            # max displacement of the outermost template pixel between tested angles
 MIN_TOP_SIDE = 16         # smallest template side (px) allowed at the top pyramid level
@@ -179,7 +186,7 @@ class PatternModel:
         for level in range(self.top_level - 1, 0, -1):
             cands = self._track(pyramid[level], level, cands, max_candidates, drop)
         cands = cands[:FINAL_CANDIDATES] if max_matches == 1 else cands
-        matches = [m for m in (self._final(pyramid[0], c) for c in cands) if m is not None]
+        matches = [m for m in pmap(lambda c: self._final(pyramid[0], c), cands) if m is not None]
         matches.sort(key=lambda m: -m.score)
         kept: list[Match] = []
         for m in matches:
@@ -199,20 +206,27 @@ class PatternModel:
     def _top_candidates(self, top: np.ndarray, limit: int = MAX_CANDIDATES,
                         drop: float = CANDIDATE_DROP) -> list[tuple[float, float, float, float]]:
         factor = 2 ** self.top_level
-        cands: list[tuple[float, float, float, float]] = []
-        for angle, rot in zip(self.top_angles, self.top_rotated):
+
+        def at_angle(item: tuple[float, _Rotated]) -> list[tuple[float, float, float, float]]:
+            angle, rot = item
             th, tw = rot.templ.shape
             if th > top.shape[0] or tw > top.shape[1]:
-                continue
+                return []
             res = ncc(top, rot.templ, rot.mask)
             peaks = (res >= cv2.dilate(res, np.ones((3, 3), np.uint8))) & (res > 0.0)
             ys, xs = np.nonzero(peaks)
             if len(xs) == 0:
-                continue
+                return []
+            found = []
             order = np.argsort(-res[ys, xs])[:max(TOP_PEAKS_PER_ANGLE, limit)]
             for i in order:
                 origin = (np.array([xs[i], ys[i]], np.float64) + rot.offset) * factor
-                cands.append((float(origin[0]), float(origin[1]), angle, float(res[ys[i], xs[i]])))
+                found.append((float(origin[0]), float(origin[1]), angle, float(res[ys[i], xs[i]])))
+            return found
+
+        cands: list[tuple[float, float, float, float]] = []
+        for found in pmap(at_angle, zip(self.top_angles, self.top_rotated)):
+            cands.extend(found)
         return self._nms(cands, limit, drop)
 
     def _nms(self, cands: list[tuple[float, float, float, float]], limit: int = MAX_CANDIDATES,
@@ -232,15 +246,17 @@ class PatternModel:
     def _track(self, image: np.ndarray, level: int, cands, limit: int = MAX_CANDIDATES,
                drop: float = CANDIDATE_DROP):
         lev, factor = self.levels[level], 2 ** level
-        out = []
-        for x, y, angle, _score in cands:
+
+        def track(cand: tuple[float, float, float, float]) -> tuple[float, float, float, float] | None:
+            x, y, angle, _score = cand
             best = None
             for a in self._angles(angle, lev.step_deg):
                 hit = lev.score_at(image, np.array([x, y]) / factor, a, LOCAL_RADIUS)
                 if hit is not None and (best is None or hit[1] > best[3]):
                     best = (float(hit[0][0] * factor), float(hit[0][1] * factor), a, hit[1])
-            if best is not None:
-                out.append(best)
+            return best
+
+        out = [best for best in pmap(track, cands) if best is not None]
         return self._nms(out, limit, drop)
 
     def _final(self, image: np.ndarray, cand) -> Match | None:
@@ -257,7 +273,19 @@ class PatternModel:
                     cache[key] = lev.score_at(image, origin, a, LOCAL_RADIUS)
                 return cache[key]
 
+            def prefetch(*angles: float) -> None:
+                # the three scores of a hill-climb step are independent: score the missing ones side by side (each
+                # exactly as score() would; a key already scored keeps its first value, as in score())
+                todo: dict[float, float] = {}
+                for a in angles:
+                    if round(a, 9) not in cache:
+                        todo.setdefault(round(a, 9), a)
+                hits = pmap(lambda a: lev.score_at(image, origin, a, LOCAL_RADIUS), list(todo.values()))
+                for key, hit in zip(todo, hits):
+                    cache.setdefault(key, hit)
+
             for _ in range(6):                      # hill-climb to the best angle on the level-0 grid
+                prefetch(angle - step, angle, angle + step)
                 s_minus, s_mid, s_plus = score(angle - step), score(angle), score(angle + step)
                 if s_minus[1] > s_mid[1] and s_minus[1] >= s_plus[1] and angle - step >= -self.angle_range:
                     angle -= step
@@ -265,6 +293,7 @@ class PatternModel:
                     angle += step
                 else:
                     break
+            prefetch(angle - step, angle, angle + step)
             s_minus, s_mid, s_plus = score(angle - step), score(angle), score(angle + step)
             origin = s_mid[0]
             angle = self._clamp(angle + step * _parabola(s_minus[1], s_mid[1], s_plus[1]))
