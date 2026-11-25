@@ -332,6 +332,18 @@ class FleetServiceImpl(CameraSourcesMixin):
                     self._drop_handle(serial, cached)
                     raise ServiceError("snapshot-failed", f"Camera {serial}: {type(exc).__name__}: {exc}",
                                        "Retry; the camera is reopened automatically.") from exc
+        elif (key := self._bound_key(serial)) is not None:
+            # A bound camera stays open after a picture: the station needs it for its triggers, and a camera left
+            # free is taken by other programs on this PC (2026-11-25: the original app took the PTZ camera back
+            # two minutes after the station had opened it for one picture).
+            handle = self._open_serial(serial, key)
+            with lock:
+                try:
+                    frame = handle.grab(self.SNAPSHOT_TIMEOUT_MS)
+                except Exception as exc:  # noqa: BLE001
+                    self._drop_handle(serial, handle)
+                    raise ServiceError("snapshot-failed", f"Camera {serial}: {type(exc).__name__}: {exc}",
+                                       "Retry; the camera is reopened automatically.") from exc
         else:
             with lock:
                 try:
@@ -495,6 +507,76 @@ class FleetServiceImpl(CameraSourcesMixin):
         for serial, handle in handles:
             with self._serial_lock(serial):
                 _close_quietly(handle)
+
+    # ------------------------------------------------------------------ camera keeper
+    # The station keeps every bound camera open (clcvision.fleet.keeper calls hold_bound() every 2 s, and once at
+    # start): a camera left closed between triggers is taken by other programs on this PC, and a camera that drops
+    # out comes back by itself. Never interrupts an inspection: opening waits for the camera's own lock.
+    KEEP_RETRY_S = 2.0
+    KEEP_RETRY_MAX_S = 15.0
+
+    def _bound_key(self, serial: str) -> str | None:
+        with self._lock:
+            return next((b.key for _, b in sorted(self._state.bindings.items()) if b.serial == serial), None)
+
+    def _hold_state(self) -> dict[str, dict[str, Any]]:
+        hold = self.__dict__.get("_hold")
+        if hold is None:
+            hold = self.__dict__["_hold"] = {}
+        return hold
+
+    def hold_bound(self) -> dict[str, dict[str, Any]]:
+        """Open every bound camera that is not open; a camera that cannot be opened (unplugged, held by another
+        program) is tried again after 2 s, then up to every 15 s. Returns camera_hold_status()."""
+        with self._lock:
+            wanted: dict[str, str] = {}
+            for _, b in sorted(self._state.bindings.items()):
+                wanted.setdefault(b.serial, b.key)
+            cached = {s: self._handles.get(s) for s in wanted}
+        hold = self._hold_state()
+        for serial, key in wanted.items():
+            st = hold.get(serial)
+            if st is None:
+                st = hold[serial] = {"state": "new", "key": key, "since": time.time(), "error": None, "message": None,
+                                     "action": None, "attempts": 0, "next_at": 0.0, "delay": self.KEEP_RETRY_S}
+            st["key"] = key
+            handle = cached.get(serial)
+            if handle is not None and not getattr(handle, "closed", False):
+                if st["state"] != "open":
+                    st.update(state="open", since=time.time(), error=None, message=None, action=None, attempts=0,
+                              next_at=0.0, delay=self.KEEP_RETRY_S)
+                continue
+            if time.monotonic() < st["next_at"]:
+                continue
+            was_failing = st["state"] == "failing"
+            try:
+                self._open_serial(serial, key)
+            except Exception as exc:  # noqa: BLE001 - the keeper never stops; the reason is kept for the pages
+                if not was_failing:
+                    st["since"] = time.time()
+                    log.warning("camera keeper: %s (%s) is not open: %s", serial, key, exc)
+                st.update(state="failing", error=getattr(exc, "code", None) or type(exc).__name__,
+                          message=getattr(exc, "message", None) or str(exc), action=getattr(exc, "action", None),
+                          attempts=st["attempts"] + 1, next_at=time.monotonic() + st["delay"],
+                          delay=min(self.KEEP_RETRY_MAX_S, st["delay"] * 2))
+            else:
+                if was_failing:
+                    down_s = round(time.time() - st["since"], 1)
+                    log.warning("camera keeper: %s (%s) is open again after %d tries (%.1f s)", serial, key,
+                                st["attempts"], down_s)
+                    self._audit("fleet.camera_reopened", "system", {"serial": serial, "key": key,
+                                                                    "attempts": st["attempts"], "down_s": down_s},
+                                required=False)
+                st.update(state="open", since=time.time(), error=None, message=None, action=None, attempts=0,
+                          next_at=0.0, delay=self.KEEP_RETRY_S)
+        for serial in [s for s in hold if s not in wanted]:
+            hold.pop(serial, None)
+        return self.camera_hold_status()
+
+    def camera_hold_status(self) -> dict[str, dict[str, Any]]:
+        """Per bound camera: state (new / open / failing), key, since (epoch s), error, message, action, attempts."""
+        return {s: {k: v for k, v in st.items() if k not in ("next_at", "delay")}
+                for s, st in list(self._hold_state().items())}
 
     # ------------------------------------------------------------------ plug and play
     WATCH_DRIVERS: tuple[str, ...] = ("uvc",)

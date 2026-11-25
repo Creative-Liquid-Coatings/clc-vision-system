@@ -355,4 +355,10 @@ def serve(app: FastAPI, host: str = "127.0.0.1", port: int = 8780, *, log_level:
     """Run the app in the foreground until Ctrl+C / service stop."""
     config = uvicorn.Config(app, host=host, port=port, log_level=log_level, lifespan="on",
                             timeout_graceful_shutdown=5)
-    Server(config, app).run()
+    from ..fleet.keeper import start_camera_keeper   # the real server keeps its bound cameras open (2026-11-25)
+    keeper = start_camera_keeper(getattr(app.state, "ctx", None))
+    try:
+        Server(config, app).run()
+    finally:
+        if keeper is not None:
+            keeper.set()
