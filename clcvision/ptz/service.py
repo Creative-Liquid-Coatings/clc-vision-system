@@ -28,7 +28,7 @@ from ..inspect import data_dir_of, get_captures, get_jobs
 from ..runtime.services import ServiceError
 from . import split
 from .control import FeaturePtz, PtzError, adapter_for, ptz_capable
-from .model import PtzModel, default_model
+from .model import PtzModel, apply_known_usable, default_model
 
 log = logging.getLogger(__name__)
 
@@ -215,6 +215,9 @@ class PtzService:
         if m is not None:
             return m
         m = PtzModel.load(self.folder, serial)
+        if m is not None:
+            rec = self._record(serial) or {}
+            apply_known_usable(m, f"{(rec.get('details') or {}).get('name') or ''} {rec.get('model') or ''}")
         if m is None:
             ctl = ctl or self.control(serial)
             frame = ctl.grab()

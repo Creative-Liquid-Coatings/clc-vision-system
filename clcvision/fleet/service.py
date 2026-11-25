@@ -43,6 +43,9 @@ from ..model.camera import (Binding, BindingState, CameraIdentity, CameraInfo, C
 from ..runtime.services import ServiceError
 from .health import evaluate, image_metrics
 from .sources import CameraSourcesMixin
+from . import usbbusy
+from .station_defaults import IMAGING_CLASS as DEFAULT_CLASS
+from .station_defaults import StationDefaultsMixin, default_view
 from .store import CameraRecord, FleetStore, baseline_to_dict, binding_to_dict, identity_to_dict, utc_now
 
 log = logging.getLogger(__name__)
@@ -73,7 +76,7 @@ def _is_weak(identity: CameraIdentity) -> bool:
     return identity.strength == IdentityStrength.WEAK
 
 
-class FleetServiceImpl(CameraSourcesMixin):
+class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
     """FleetService backed by a DriverRegistry and <data_dir>/fleet/fleet.json."""
 
     SNAPSHOT_TIMEOUT_MS = 2000
@@ -98,6 +101,7 @@ class FleetServiceImpl(CameraSourcesMixin):
         self._watch_sig: dict[str, Any] = {}
         self._watched: set[str] = set()              # drivers whose presence the plug-in watch keeps up to date
         self._arrived: dict[str, float] = {}         # serial -> time it was plugged in while this station ran
+        self._held: dict[str, dict[str, Any]] = {}   # serial -> connected, but another program on this PC holds it
         if self._state.recovered_from:
             log.error("fleet state was corrupt; moved to %s and started empty", self._state.recovered_from)
             self._audit("fleet.state_recovered", "system", {"moved_to": self._state.recovered_from}, required=False)
@@ -146,6 +150,10 @@ class FleetServiceImpl(CameraSourcesMixin):
                     "bindings": by_serial.get(serial, []),
                     "last_health": record.last_health if record else None,
                     "last_profile": record.last_profile if record else None,
+                    "station_default": default_view(record.station_default) if record else None,
+                    "last_size": record.last_size if record else None,
+                    "held": dict(self._held[serial]) if serial in self._held else None,
+                    "name": camera_name(record, serial),
                 })
             return out
 
@@ -184,7 +192,8 @@ class FleetServiceImpl(CameraSourcesMixin):
             self._audit("fleet.bind", user, {"key": key, "serial": serial, "state": new.state.value,
                                              "reason": reason}, required=True)
             self._commit(new, event="bind", user=user)
-            return dataclasses.replace(new)
+        self._default_on_bind(serial, user)
+        return dataclasses.replace(new)
 
     def unbind(self, station: str, role: str, user: str, reason: str = "") -> None:
         """Remove a binding (camera moved away); its baseline goes with it because it described that install."""
@@ -217,7 +226,10 @@ class FleetServiceImpl(CameraSourcesMixin):
                                                            "old_state": existing.state.value}, required=True)
             self._last_frames.pop(key, None)
             self._commit(new, event="replace", user=user, old_serial=old, old_state=existing.state)
-        self._release_if_unbound(old)
+            old_rec = self._state.cameras.get(old)
+            streaming = old_rec is not None and old_rec.identity.driver_id in self.WARM_DRIVERS
+        self._release_if_unbound(old, grace=self.KEEP_WARM_S if streaming else 0.0)
+        self._default_on_bind(serial, user)
         return dataclasses.replace(new)
 
     def set_binding_state(self, station: str, role: str, state: BindingState, reason: str, user: str) -> Binding:
@@ -272,6 +284,7 @@ class FleetServiceImpl(CameraSourcesMixin):
                 frame = failed_frame(serial, status, f"{type(exc).__name__}: {exc}", code="grab-failed",
                                      action="The camera will be reopened on the next trigger; check cable and power "
                                             "if this repeats.", binding=binding.key)
+        self._note_size(serial, frame)
         if frame.camera_serial != serial:
             frame = failed_frame(serial, FrameStatus.CONFIG_MISMATCH,
                                  f"frame came from {frame.camera_serial}, binding expects {serial}",
@@ -323,7 +336,12 @@ class FleetServiceImpl(CameraSourcesMixin):
         with self._lock:
             identity = self._require_record(serial).identity
             cached = self._handles.get(serial)
+            bound = any(b.serial == serial for b in self._state.bindings.values())
         lock = self._serial_lock(serial)
+        if bound and (cached is None or getattr(cached, "closed", False)):
+            # a bound camera stays open after its test picture: the stream is warm for the first trigger (real
+            # webcam 2026-11-25: the first trigger after "Use for this station" waited 2.75 s for a starting stream)
+            cached = self._open_serial(serial, serial)
         if cached is not None and not getattr(cached, "closed", False):
             with lock:
                 try:
@@ -357,6 +375,7 @@ class FleetServiceImpl(CameraSourcesMixin):
                                        "Check that the camera is free-running or software-triggered.") from exc
                 finally:
                     _close_quietly(handle)
+        self._note_size(serial, frame)
         if frame.image.size == 0:
             # the driver knows why (waiting for a hardware trigger, packet loss, firewall...): say that
             action = str(frame.meta.get("action") or "Check trigger mode (free-run or software trigger), cable and "
@@ -663,6 +682,10 @@ class FleetServiceImpl(CameraSourcesMixin):
                 arrived = self._arrived.get(serial)
                 if record.details.get("builtin") and not arrived:
                     continue                     # the laptop's own webcam is not "a new camera"
+                if usbbusy.is_local_relay(ident.driver_id, record.details):
+                    continue                     # a relay of a camera on this PC is not a new camera (lane FIX)
+                if serial in self._held:
+                    continue                     # another program holds it: Use for this station would fail
                 new.append(_new_camera_view(record, arrived))
             new.sort(key=lambda c: (c["arrived_at"] is None, -(c["arrived_at"] or 0.0), c["serial"]))
             roles = []
@@ -677,6 +700,9 @@ class FleetServiceImpl(CameraSourcesMixin):
                               "driver_id": ident.driver_id if ident else None, "present": present,
                               "missing": present is False, "open": b.serial in self._handles,
                               **(_missing_help(ident, b.role, bool(new)) if present is False else {})})
+                held = self._held.get(b.serial)
+                if held is not None and present is not False and b.serial not in self._handles:
+                    roles[-1].update(busy=True, message=held["message"], action=held["action"])
         return {"station": station, "new_cameras": new, "roles": roles, "watching": sorted(self._watched),
                 "checked_at": utc_now()}
 
@@ -692,6 +718,143 @@ class FleetServiceImpl(CameraSourcesMixin):
         with self._lock:
             self._arrived.pop(serial, None)
         return new
+
+    def move_camera(self, station: str, role: str, serial: str, user: str) -> Binding:
+        """Move a camera from the role it has on this station to another role ("Move it from aux to main" on the
+        Cameras page): the old role is unbound (audited), then the camera takes the new role through the same path as
+        Use for this station (bind, or the audited replacement of the camera the role had). Starts PENDING."""
+        station, role = _check_name("station", station), _check_name("role", role)
+        with self._lock:
+            here = [b for b in self._state.bindings.values() if b.serial == serial and b.station == station]
+            elsewhere = [b.key for b in self._state.bindings.values() if b.serial == serial and b.station != station]
+        if elsewhere:
+            raise ServiceError("camera-in-use", f"Camera {serial} is bound to {', '.join(sorted(elsewhere))}.",
+                               "Unbind it on that station first.")
+        old = next((b for b in here if b.role != role), None)
+        if old is None:
+            return self.use_for_station(station, role, serial, user)
+        self._audit("fleet.move_camera", user, {"serial": serial, "from": old.key, "to": f"{station}/{role}"},
+                    required=True)
+        moving = self.__dict__.setdefault("_moving", set())
+        with self._lock:
+            moving.add(serial)
+        try:
+            self.unbind(station, old.role, user, reason=f"moved to role {role} by {user}")
+            return self.use_for_station(station, role, serial, user)
+        finally:
+            with self._lock:
+                moving.discard(serial)
+            self._release_if_unbound(serial)       # the new role refused it: nothing holds it open any more
+
+    # ------------------------------------------------------------------ warm stream, held cameras, picture size
+    WARM_GRAB_MS = 4000
+    WARM_DRIVERS: tuple[str, ...] = ("uvc", "netcam")      # streaming cameras whose stream needs time to start
+
+    def warm_up(self, serial: str, *, busy: Any = None) -> threading.Thread | None:
+        """Open a bound camera and take one picture in the background, so the first trigger does not wait for a
+        starting stream (real webcam 2026-11-25: 2.75 s, TIMEOUT). Never during an inspection: skipped when busy()
+        says the station is inspecting, and when the camera's lock is taken (a grab is running = already warm)."""
+        with self._lock:
+            record = self._state.cameras.get(serial)
+            driver_id = record.identity.driver_id if record is not None else None
+        if driver_id not in self.WARM_DRIVERS:
+            return None          # triggered sources (In-Sight runs its job, a watch folder waits for a file): never
+
+        def run() -> None:
+            if callable(busy) and busy():
+                return
+            lock = self._serial_lock(serial)
+            if not lock.acquire(blocking=False):
+                return
+            try:
+                if callable(busy) and busy():
+                    return
+                handle = self._open_serial(serial, serial)
+                try:
+                    frame = handle.grab(self.WARM_GRAB_MS)
+                except Exception:  # noqa: BLE001 - reopened on the next use, like grab()
+                    self._drop_handle(serial, handle)
+                    raise
+                self._note_size(serial, frame)
+            except ServiceError as exc:
+                log.info("camera %s not warmed up: %s", serial, exc.message)
+            except Exception as exc:  # noqa: BLE001 - only a convenience
+                log.info("camera %s not warmed up: %s", serial, exc)
+            finally:
+                lock.release()
+        t = threading.Thread(target=run, name=f"clcv-warm-{serial}", daemon=True)
+        t.start()
+        return t
+
+    HELD_RECHECK_S = 5.0
+
+    def recheck_held(self, station: str, roles: list[str] | None = None, *, busy: Any = None) -> None:
+        """Readiness check (runtime/station.py), never during an inspection: a bound USB camera that this station has
+        not open is opened in the background - at most every HELD_RECHECK_S per camera - so a camera another program
+        holds is reported before the first trigger (live station 2026-11-25: READY, then every grab failed), and the
+        report clears by itself once the open succeeds (the camera then stays open: a warm stream)."""
+        if callable(busy) and busy():
+            return
+        now = time.monotonic()
+        todo: list[str] = []
+        with self._lock:
+            checks = self.__dict__.setdefault("_held_checks", {})
+            for b in self._state.bindings.values():
+                if b.station != station or (roles is not None and b.role not in roles):
+                    continue
+                rec = self._state.cameras.get(b.serial)
+                if rec is None or rec.identity.driver_id != "uvc" or b.serial in self._handles:
+                    continue
+                if self._presence(b.serial, rec.identity) is False:
+                    continue
+                last = checks.get(b.serial)
+                if last is not None and (last == "running" or now - last < self.HELD_RECHECK_S):
+                    continue
+                checks[b.serial] = "running"
+                todo.append(b.serial)
+
+        def run(serial: str) -> None:
+            lock = self._serial_lock(serial)
+            try:
+                if (callable(busy) and busy()) or not lock.acquire(blocking=False):
+                    return
+                try:
+                    self._open_serial(serial, serial)
+                except ServiceError as exc:
+                    log.info("camera %s: %s", serial, exc.message)
+                except Exception as exc:  # noqa: BLE001 - only a readiness hint
+                    log.info("camera %s: open check failed: %s", serial, exc)
+                finally:
+                    lock.release()
+            finally:
+                with self._lock:
+                    self.__dict__.setdefault("_held_checks", {})[serial] = time.monotonic()
+
+        for serial in todo:
+            threading.Thread(target=run, args=(serial,), name=f"clcv-held-{serial}", daemon=True).start()
+
+    def held(self, serial: str) -> dict[str, Any] | None:
+        with self._lock:
+            h = self._held.get(serial)
+            return dict(h) if h else None
+
+    def _mark_held(self, serial: str, message: str, action: str, *, source: str) -> None:
+        with self._lock:
+            self._held[serial] = {"message": message, "action": action, "source": source, "at": utc_now()}
+
+    def _note_size(self, serial: str, frame: Frame) -> None:
+        img = getattr(frame, "image", None)
+        if not isinstance(img, np.ndarray) or img.size == 0 or img.ndim < 2:
+            return
+        size = f"{img.shape[1]}x{img.shape[0]}"
+        state = getattr(self, "_state", None)
+        if state is None:
+            return                                   # a bare fleet (tests) keeps no records
+        with self._lock:
+            record = state.cameras.get(serial)
+            if record is not None and record.last_size != size:
+                record.last_size = size
+                self._save()
 
     def ignore_camera(self, serial: str, user: str) -> bool:
         """"Not this camera": never offer it as a new camera again (it stays in the camera list)."""
@@ -735,6 +898,7 @@ class FleetServiceImpl(CameraSourcesMixin):
             self._save()
         self._push_mode(serial, chosen)
         target = chosen or choose_mode(modes)
+        self._default_follow_mode(serial, target)
         self._audit("fleet.set_mode", user, {"serial": serial, "mode": chosen, "auto": chosen is None},
                     required=False)
         applied = None
@@ -887,6 +1051,11 @@ class FleetServiceImpl(CameraSourcesMixin):
                                    "Use Replace camera if the camera was swapped.")
             with self._lock:
                 self._handles[serial] = handle
+                self._held.pop(serial, None)
+            try:
+                self._default_on_open(serial, handle)   # before any program setting is written (station_defaults.py)
+            except Exception:  # noqa: BLE001 - a missing default never blocks the camera
+                log.warning("camera %s: station default not taken", serial, exc_info=True)
             return handle
 
     def _open_error(self, identity: CameraIdentity, key: str | None, exc: Exception) -> ServiceError:
@@ -896,7 +1065,15 @@ class FleetServiceImpl(CameraSourcesMixin):
         self._seen(found, full=False)
         target = key or serial
         if any(c.identity.serial == serial for c in found):
-            return ServiceError("camera-unavailable", f"{target}: camera {serial} is connected but could not be "
+            with self._lock:
+                name = camera_name(self._state.cameras.get(serial), serial)
+            if held_by_other_program(identity, exc):
+                # one wording on the Run screen, the Cameras page and the status bar (lane FIX item 10)
+                err = ServiceError("camera-held", f"{name} is in use by another program on this PC - close that "
+                                   "program.", HELD_ACTION)
+                self._mark_held(serial, err.message, err.action, source="open")
+                return err
+            return ServiceError("camera-unavailable", f"{target}: {name} ({serial}) is connected but could not be "
                                 f"opened ({type(exc).__name__}: {exc}).",
                                 "Close other programs using the camera (pylon Viewer, the old app) and retry.")
         with self._lock:
@@ -928,8 +1105,12 @@ class FleetServiceImpl(CameraSourcesMixin):
         elif not self._production_allowed(record.identity):
             warnings.append("development camera (USB, network or test images): never passes production")
         if record is not None and record.last_profile and not record.last_profile.get("ok", True):
-            faults.append("camera settings differ from the program profile: "
-                          + ", ".join(sorted(record.last_profile.get("mismatches", {}))))
+            names = ", ".join(sorted(record.last_profile.get("mismatches", {})))
+            if record.last_profile.get("imaging_class") == DEFAULT_CLASS:
+                # the station default is a convenience, not a program requirement: never a fault
+                warnings.append("camera settings differ from its station default: " + names)
+            else:
+                faults.append("camera settings differ from the program profile: " + names)
         last = self._last_frames.get(b.key)
         if last is None:
             warnings.append("no frame grabbed yet")
@@ -1030,14 +1211,47 @@ class FleetServiceImpl(CameraSourcesMixin):
                 del self._handles[serial]
         _close_quietly(handle)
 
-    def _release_if_unbound(self, serial: str) -> None:
+    KEEP_WARM_S = 60.0
+
+    def _release_if_unbound(self, serial: str, *, grace: float = 0.0) -> None:
+        if grace > 0:
+            # switched away from a streaming camera (one-click switcher): its stream stays open for a minute, so
+            # flipping back is instant; closed then if it is still unbound (lane FIX item 11)
+            t = threading.Timer(grace, self._release_if_unbound, args=(serial,))
+            t.daemon = True
+            t.start()
+            return
         with self._lock:
             if any(b.serial == serial for b in self._state.bindings.values()):
                 return
+            if serial in self.__dict__.get("_moving", ()):
+                return                   # move_camera: bound again at once, the stream stays warm
             handle = self._handles.pop(serial, None)
         if handle is not None:
             with self._serial_lock(serial):
                 _close_quietly(handle)
+
+
+HELD_ACTION = ("Close the program that is showing this camera (a camera app, a video call or the old inspection app's "
+               "live view). The station tries again every few seconds and is ready by itself once the camera is free.")
+
+
+def camera_name(record: CameraRecord | None, serial: str) -> str:
+    """The name people know a camera by: its device name (USB), else its model, else the serial."""
+    if record is None:
+        return serial
+    d = record.details or {}
+    return str(d.get("name") or record.identity.model or serial)
+
+
+def held_by_other_program(identity: CameraIdentity, exc: BaseException) -> bool:
+    """A USB camera that is connected but cannot be opened is held by another program on this PC (Windows lets one
+    program stream from it). Other kinds say so themselves (a GigE camera controlled from another PC is not "on this
+    PC")."""
+    if identity.driver_id != "uvc":
+        return False
+    text = str(exc).lower()
+    return "another program" in text or type(exc).__name__ == "CameraUnavailableError"
 
 
 def _new_camera_view(record: CameraRecord, arrived: float | None) -> dict[str, Any]:

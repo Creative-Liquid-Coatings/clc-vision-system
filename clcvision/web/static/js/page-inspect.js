@@ -4,6 +4,10 @@
 // Deep link: /inspect?capture=<id>&tab=results|identify|program|look|deep|drawing
 import { el, api, toast, fmtNum } from "/static/js/common.js";
 import { can, needRole, button, act, mount } from "/static/js/ui.js";
+import { devicePicker } from "/static/js/device-picker.js";
+
+// the picture source as the same device chip as the Run screen (lane FIX item 11): present cameras first, live status
+let srcPicker = null;
 
 const KINDS = [["codes", "Codes"], ["labels", "Labels"], ["text", "Text"], ["outline", "Outline, tabs"], ["holes", "Holes, slots"],
   ["clips", "Clips, fasteners"], ["colors", "Colours"], ["edges", "Straight edges"], ["defects", "Surface marks"]];
@@ -58,10 +62,10 @@ async function loadSources() {
 }
 
 function renderLeft() {
-  const camSel = el("select", { id: "cam" }, S.cameras.length ? S.cameras.map((c) => el("option", { value: c.serial }, c.name + " (" + c.serial + ")"))
-    : el("option", { value: "" }, "No camera connected"));
+  if (!srcPicker) srcPicker = devicePicker({ role: "main", mode: "source", onPick: (d) => { S.source = d.serial; } });
+  const camSel = srcPicker.el;
   const take = button("Take picture", (e) => act(e.currentTarget, async () => {
-    const serial = $("cam").value;
+    const serial = S.source || srcPicker.serial || (S.cameras[0] && S.cameras[0].serial);
     if (!serial) throw new Error("Connect a camera first (Cameras page).");
     const m = await api("POST", "/api/inspect/captures/from-camera", { serial });
     await openCapture(m.id || m.capture_id || (m.capture && m.capture.id)); loadSources();

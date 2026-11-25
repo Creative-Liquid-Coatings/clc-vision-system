@@ -9,10 +9,11 @@ from fastapi import APIRouter, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 
+from ...fleet import usbbusy
 from ...model.camera import Binding, BindingState, CameraProfile
 from ...runtime.services import AppContext, ServiceError
 from ..deps import get_ctx
-from ._common import active_program_key, clean_text, require_at_least, station_id
+from ._common import active_program_key, clean_text, log, require_at_least, station_id
 from ._imaging import encode_jpeg
 from ._views import jsonable
 
@@ -63,6 +64,7 @@ class SaveSettingsBody(BaseModel):
 class UseBody(BaseModel):
     serial: str
     role: str = "main"
+    move: bool = False             # the camera has another role here: move it (audited) instead of refusing
 
 
 class ModeBody(BaseModel):
@@ -124,6 +126,108 @@ def overview(request: Request) -> dict[str, Any]:
             "states": [s.value for s in BindingState], "plug": plug}
 
 
+
+# ---------------------------------------------------------------------- one-click camera switcher (lane FIX item 11)
+_KIND = {"uvc": "usb", "gige": "gige", "pylon": "gige", "gentl": "gige", "netcam": "ip", "onvif": "ip",
+         "insight": "insight", "folder": "folder", "ptzsim": "usb", "synthetic": "test", "replay": "test"}
+
+
+def _device_rows(ctx: Any) -> list[dict[str, Any]]:
+    station = station_id(ctx)
+    rows = []
+    for c in _camera_rows(ctx):
+        idn = c.get("identity") or {}
+        serial = idn.get("serial")
+        if not serial:
+            continue
+        b = c.get("binding") if isinstance(c.get("binding"), dict) and c["binding"].get("station") in (None, station) \
+            else None
+        present = c.get("reachable") is not False and c.get("present") is not False
+        held = c.get("held") if isinstance(c.get("held"), dict) else None
+        details = c.get("details") or {}
+        relay = isinstance(details.get("url"), str) and bool(usbbusy.relay_host(details["url"]))
+        if not present:
+            status, text = "absent", "not connected"
+        elif held and not c.get("open"):
+            status, text = "held", "in use by another program on this PC"
+        elif b:
+            status, text = "bound", f"used for {b.get('role')}"
+        else:
+            status, text = "ready", "ready"
+        rows.append({"serial": serial, "name": c.get("name") or details.get("name") or idn.get("model") or serial,
+                     "model": idn.get("model"), "vendor": idn.get("vendor"), "driver": idn.get("driver_id"),
+                     "kind": "ip" if relay else _KIND.get(str(idn.get("driver_id")), "camera"),
+                     "relay": relay, "present": present, "open": bool(c.get("open")), "status": status,
+                     "status_text": ("relay of a camera on this PC; " + text) if relay else text,
+                     "role": b.get("role") if b else None, "size": c.get("last_size") or details.get("max_resolution"),
+                     "strength": idn.get("strength")})
+    order = {"bound": 0, "ready": 0, "held": 1, "absent": 2}
+    rows.sort(key=lambda r: (order.get(r["status"], 3), r["relay"], str(r["name"]).lower()))
+    return rows
+
+
+@router.get("/devices")
+def devices(request: Request) -> dict[str, Any]:
+    """The station's camera per role and every camera it can switch to, present ones first (device chip + picker)."""
+    require_at_least(request, "operator")
+    ctx = get_ctx(request)
+    rows = _device_rows(ctx)
+    by_serial = {r["serial"]: r for r in rows}
+    roles = [{"role": b.role, "serial": b.serial, "state": b.state.value if hasattr(b.state, "value") else str(b.state),
+              **{k: by_serial.get(b.serial, {}).get(k) for k in ("name", "kind", "status", "status_text", "size")}}
+             for b in ctx.fleet.bindings() if b.station == station_id(ctx)]
+    roles.sort(key=lambda r: (r["role"] != "main", r["role"]))
+    mode = None
+    try:
+        mode = (ctx.station.status() or {}).get("mode")
+    except Exception:  # noqa: BLE001 - informative only
+        log.debug("station mode unknown", exc_info=True)
+    return {"station": station_id(ctx), "mode": mode, "roles": roles, "devices": rows}
+
+
+class SwitchBody(BaseModel):
+    serial: str
+    role: str = "main"
+
+
+@router.post("/switch")
+def switch_camera(body: SwitchBody, request: Request) -> dict[str, Any]:
+    """One-click camera switch for a role (Casey 2026-11-25: "make it easy to flip between devices"): the same audited
+    path as Use for this station (replacement, or a move from another role), the station forgets the written camera
+    settings (the next inspection writes the program's settings or the camera's station default) and warms the new
+    stream. Test mode only: in Production a camera switch is refused with the reason."""
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    role = clean_text(body.role or "main", "role", max_len=40, required=True)
+    serial = clean_text(body.serial, "serial", max_len=80, required=True)
+    try:
+        mode = (ctx.station.status() or {}).get("mode")
+    except Exception:  # noqa: BLE001 - unknown mode: refuse like production
+        mode = "unknown"
+    if mode != "test":
+        raise ServiceError("switch-refused", "Switching cameras is refused: the station is in "
+                           f"{'Production' if mode == 'production' else 'an unknown mode'}.",
+                           "Put the station in Test mode on the Run screen first. A new camera must be qualified "
+                           "again before production.")
+    current = ctx.fleet.binding(station_id(ctx), role)
+    if current is not None and current.serial == serial:
+        return {**binding_view(current), "unchanged": True, "station_mode": mode}
+    other = next((x for x in ctx.fleet.bindings() if x.serial == serial and x.station == station_id(ctx)
+                  and x.role != role), None)
+    move = getattr(ctx.fleet, "move_camera", None)
+    if other is not None and callable(move):
+        b = move(station_id(ctx), role, serial, user["name"])
+    elif callable(getattr(ctx.fleet, "use_for_station", None)):
+        b = ctx.fleet.use_for_station(station_id(ctx), role, serial, user["name"])
+    else:
+        b = (ctx.fleet.accept_replacement(station_id(ctx), role, serial, user["name"]) if current is not None
+             else ctx.fleet.bind(station_id(ctx), role, serial, user["name"]))
+    _forget_station_settings(ctx)
+    _warm(ctx, serial)
+    return {**binding_view(b), "unchanged": False, "station_mode": mode,
+            "previous": current.serial if current is not None else None}
+
+
 @router.get("/watch")
 def watch(request: Request) -> dict[str, Any]:
     """Plug and play: polled by the Cameras page every few seconds (a cheap USB device list; a full look at the
@@ -140,8 +244,18 @@ def use_for_station(body: UseBody, request: Request) -> dict[str, Any]:
     ctx = get_ctx(request)
     role = clean_text(body.role or "main", "role", max_len=40, required=True)
     serial = clean_text(body.serial, "serial", max_len=80, required=True)
+    other = next((x for x in ctx.fleet.bindings() if x.serial == serial and x.station == station_id(ctx)
+                  and x.role != role), None)
+    move = getattr(ctx.fleet, "move_camera", None)
     use = getattr(ctx.fleet, "use_for_station", None)
-    if callable(use):
+    if other is not None and callable(move):
+        if not body.move:
+            # real cameras 2026-11-25: a bare 409 "Unbind it from station-1/aux first"; the page now offers the move
+            raise ServiceError("camera-in-other-role", f"This camera is already used for role '{other.role}'.",
+                               f"Move it from {other.role} to {role}: role {other.role} then has no camera, and "
+                               f"{role} starts PENDING (Test mode until it is qualified).")
+        b = move(station_id(ctx), role, serial, user["name"])
+    elif callable(use):
         b = use(station_id(ctx), role, serial, user["name"])
     else:
         current = ctx.fleet.binding(station_id(ctx), role)
@@ -156,7 +270,53 @@ def use_for_station(body: UseBody, request: Request) -> dict[str, Any]:
             mode = (station.set_mode("test", user["name"]) or {}).get("mode", "test")
     except Exception:  # noqa: BLE001 - the binding is made; the mode is shown on the Run page
         pass
+    _warm(ctx, serial)
     return {**binding_view(b), "station_mode": mode}
+
+
+def _warm(ctx: Any, serial: str) -> None:
+    """Open the newly bound camera and take one picture in the background, never while the station inspects, so
+    the first trigger does not wait for a starting stream (fleet.warm_up)."""
+    warm = getattr(ctx.fleet, "warm_up", None)
+    if not callable(warm):
+        return
+    station = getattr(ctx, "station", None)
+
+    def busy() -> bool:
+        try:
+            return bool(getattr(station, "busy", False)) if station is not None else False
+        except Exception:  # noqa: BLE001 - unknown: do not touch the camera
+            return True
+    try:
+        warm(serial, busy=busy)
+    except Exception:  # noqa: BLE001 - only a convenience
+        log.debug("camera %s: warm-up not started", serial, exc_info=True)
+
+
+@router.get("/{serial}/station-default")
+def get_station_default(serial: str, request: Request) -> dict[str, Any]:
+    """The camera's station default: the settings the station writes when a program has none for its role."""
+    require_at_least(request, "technician")
+    fn = getattr(get_ctx(request).fleet, "station_default", None)
+    return {"serial": serial, "station_default": jsonable(fn(serial)) if callable(fn) else None}
+
+
+@router.post("/{serial}/station-default")
+def save_station_default(serial: str, request: Request) -> dict[str, Any]:
+    """"Save as station default" (Cameras live view): the camera's current settings become the ones the station
+    uses for programs without camera settings (engineer+, audited)."""
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    out = _fleet_fn(ctx, "save_station_default")(serial, user["name"], source="live-view")
+    _forget_station_settings(ctx)
+    return {"serial": serial, "station_default": jsonable(out)}
+
+
+@router.delete("/{serial}/station-default")
+def clear_station_default(serial: str, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    return {"serial": serial, "cleared": bool(_fleet_fn(ctx, "clear_station_default")(serial, user["name"]))}
 
 
 @router.post("/{serial}/ignore")

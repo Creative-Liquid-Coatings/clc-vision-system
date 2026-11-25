@@ -281,8 +281,13 @@ export function mountPtzPanel(root, serial, opts = {}) {
 
   const calBtn = button("Calibrate", () => startJob("/calibrate", { levels: 5 }, "Calibration"),
     { title: "Measure the field of view at several zooms, the pan/tilt scale, backlash and settle time (about 1-2 minutes; the camera moves)." });
-  const panoBtn = button("Build panorama", () => startJob("/panorama", {}, "Panorama"),
-    { title: "Sweep everything the camera can reach and stitch it into one picture (the camera moves)." });
+  // lane PTZ request: a panorama of the whole range takes minutes; "Around the current view" covers about 3 x 3
+  // pictures centred on where the camera looks now. The full range stays inside the camera's usable range (the HD
+  // Camera's base hides tilt below -50).
+  const panoArea = el("select", { class: "ptz-pano-area", "aria-label": "Panorama area", title: "What the panorama covers" },
+    el("option", { value: "full" }, "Full range"), el("option", { value: "around" }, "Around the current view"));
+  const panoBtn = button("Build panorama", () => startJob("/panorama", panoArea.value === "around" ? { around: true } : {}, "Panorama"),
+    { title: "Sweep the chosen area and stitch it into one picture (the camera moves)." });
   const snapBtn = button("Capture view", async () => {
     try { const m = await post("/capture", {}); toast("Saved " + m.id + " (knows where the camera pointed).", "ok"); } catch (err) { fail(err); }
   }, { kind: "ghost", title: "Save the current picture with its pan / tilt / zoom (an overview for aiming and Inspect deeply)." });
@@ -341,11 +346,11 @@ export function mountPtzPanel(root, serial, opts = {}) {
             zr ? el("label", { class: "ptz-row" }, el("span", { class: "small" }, "Zoom"), zoomOut, zoom, zoomIn, zoomText) : null,
             fr ? el("label", { class: "ptz-row" }, el("span", { class: "small" }, "Focus"), af, el("span", { class: "small" }, "auto"), focus) : null,
             poseLine)),
-        el("div", { class: "row gap-s wrap" }, calBtn, panoBtn, snapBtn),
+        el("div", { class: "row gap-s wrap" }, calBtn, panoBtn, panoArea, snapBtn),
         jobBox, status].filter(Boolean));   // DOM replaceChildren would print "null"
     }
     const why = d.can_move === false ? (d.why_not || (d.error && d.error.message) || "") : "";
-    [calBtn, panoBtn].forEach((b) => { b.disabled = !!S.job || !!why; });
+    [calBtn, panoBtn, panoArea].forEach((b) => { b.disabled = !!S.job || !!why; });
     if (why) say(why, "warn");
     else if (d.error) say(d.error.message, "ng");
     applyPose(d.pose || {});

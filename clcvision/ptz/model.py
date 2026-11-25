@@ -81,6 +81,9 @@ class PtzModel:
     calibration: dict[str, Any] = field(default_factory=dict)
     panorama: str | None = None
     notes: list[str] = field(default_factory=list)
+    # the part of each axis range that shows the scene (camera units); a panorama of "the full range" stays inside it.
+    # The HD Camera's own base fills the picture below tilt about -50 (lane PTZ, 2026-11-25).
+    usable: dict[str, list[float]] = field(default_factory=dict)
 
     # ------------------------------------------------------------------ optics
     def zrange(self) -> tuple[float, float]:
@@ -235,8 +238,44 @@ KNOWN = {
     # backlash about 200 units. Over VISCA (the original app, COM6) one pan unit moved the picture 2.045 px and one
     # tilt unit 1.971 px at zoom 0 (1920 px): 0.066 / 0.068 deg per unit.
     "valuehd": {"hfov0": 57.0, "mag_max": 7.7, "zoom_max": 16384.0, "backlash_focus": 200.0,
-                "settle": {"base_ms": 700.0, "per_deg_ms": 30.0, "per_zoom_ms": 0.24}},
+                "settle": {"base_ms": 700.0, "per_deg_ms": 30.0, "per_zoom_ms": 0.24},
+                # below tilt -50 the camera looks at its own base (real HD Camera panoramas, lane PTZ 2026-11-25)
+                "usable": {"tilt": [-50.0, 90.0]}},
 }
+
+
+def apply_known_usable(m: PtzModel, name: str = "") -> PtzModel:
+    """A model saved before 'usable' existed (or calibrated from one) gets its camera type's usable range."""
+    if m.usable:
+        return m
+    prof = KNOWN.get(known_profile(name, m.serial) or "", None)
+    if prof and prof.get("usable"):
+        m.usable = {k: list(v) for k, v in prof["usable"].items()}
+    return m
+
+
+def usable_range(m: PtzModel, axis: str) -> tuple[float, float]:
+    """The axis range a panorama covers by default: the usable part of the camera's range."""
+    r = m.ranges[axis]
+    lo, hi = float(r["min"]), float(r["max"])
+    u = (m.usable or {}).get(axis)
+    if u and len(u) >= 2:
+        a, b = max(lo, min(float(u[0]), float(u[1]))), min(hi, max(float(u[0]), float(u[1])))
+        if a < b:
+            return a, b
+    return lo, hi
+
+
+def around_view(m: PtzModel, pose: dict[str, Any], zoom: float | None, tiles: float = 3.0,
+                ) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Pan and tilt ranges of a panorama "around the current view": about tiles x tiles pictures centred on where the
+    camera looks now (inside the usable range), instead of the whole range (a 2-4 minute job)."""
+    p0 = float(pose.get("pan") or 0.0)
+    t0 = float(pose.get("tilt") or 0.0)
+    hp = tiles * m.hfov(zoom) / 2.0 / max(abs(m.pan_deg_per_unit), 1e-9)
+    ht = tiles * m.vfov(zoom) / 2.0 / max(abs(m.tilt_deg_per_unit), 1e-9)
+    (pa, pb), (ta, tb) = usable_range(m, "pan"), usable_range(m, "tilt")
+    return ((max(pa, p0 - hp), min(pb, p0 + hp)), (max(ta, t0 - ht), min(tb, t0 + ht)))
 
 
 def known_profile(name: str, serial: str) -> str | None:
@@ -265,6 +304,7 @@ def default_model(serial: str, ranges: dict[str, Any], width: int, height: int, 
     if prof:
         m.backlash_focus = prof["backlash_focus"]
         m.settle = dict(prof["settle"])
+        m.usable = {k: list(v) for k, v in (prof.get("usable") or {}).items()}
     m.notes.append("Not calibrated yet: field of view and aim are estimates. Run Calibrate (about 1-2 minutes).")
     return m
 

@@ -313,6 +313,12 @@ def station_view(raw: Any) -> dict[str, Any]:
         "cycle_ms": dict(data.get("cycle_ms") or data.get("cycle") or {}),
         "last_result_id": data.get("last_result_id"),
     })
+    # the top bar's TIME is the last part's processing time: the station's statistics have no "last", so the top bar
+    # showed "- ms" while the Run screen showed the cycle (real station 2026-11-25); take it from the last result
+    last = data.get("last_result") if isinstance(data.get("last_result"), Mapping) else {}
+    if view["cycle_ms"].get("last") is None and isinstance(last.get("cycle_ms"), (int, float)) \
+            and not isinstance(last.get("cycle_ms"), bool):
+        view["cycle_ms"]["last"] = float(last["cycle_ms"])
     return view
 
 

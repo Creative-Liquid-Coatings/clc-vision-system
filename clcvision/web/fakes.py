@@ -1227,6 +1227,17 @@ class FakePlc:
 
 
 # ------------------------------------------------------------------ assembly
+def _real_engine() -> Any:
+    """The real inspection engine for Program Studio on the fake app: its tool palette (tool types), Run and Teach.
+    Without it the Studio add-tool palette was empty there (lane DEFECT, 2026-11-25). The fake station keeps its own
+    analytic engine for triggers, so the fake app's results and seeded history are unchanged."""
+    try:
+        from .. import engine
+    except Exception:  # noqa: BLE001 - a fake app without the engine still serves every other page
+        return None
+    return engine
+
+
 def build_fake_context(data_dir: Path | None = None) -> AppContext:
     """A complete AppContext. Without data_dir a private temp folder is used and removed with the context."""
     t0 = _now().replace(microsecond=0)
@@ -1246,7 +1257,8 @@ def build_fake_context(data_dir: Path | None = None) -> AppContext:
     station.plc = FakePlc(station, programs, challenges, audit)
     station.seed_history()
     ctx = AppContext(fleet=fleet, programs=programs, station=station, challenges=challenges, plc=station.plc, audit=audit,
-                     library=library, settings=Settings(data_dir=folder, station_id=STATION, port=8781))
+                     library=library, settings=Settings(data_dir=folder, station_id=STATION, port=8781),
+                     engine=_real_engine())
     if data_dir is None:
         weakref.finalize(ctx, shutil.rmtree, str(folder), True)
     return ctx

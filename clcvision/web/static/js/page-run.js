@@ -17,6 +17,7 @@ import { el, svgEl, api, fmtNum, fmtTime, badge, statusClass, triggerCount } fro
 import { can, needRole, errorBox, mount, cardHead, button, act, onLive, fmtAge, lockButton, helpTip, signIn, confirmBox, limitsText, vbar } from "/static/js/ui.js";
 import { zoomViewer, toolNo } from "/static/js/overlay.js";
 import "/static/js/run-extras.js";   // automatic trigger and part identification (lead), mounted into #rb-extras
+import { devicePicker } from "/static/js/device-picker.js";
 
 const root = document.getElementById("root");
 const $ = (id) => document.getElementById(id);
@@ -169,6 +170,11 @@ function reasonStrip(kind, chip, title, reasons, alert) {
 
 function banners(st, ch) {
   const out = [];
+  // a bound camera another program on this PC holds: its name and what to do (HD Camera + the old app, 2026-11-25)
+  // (the station's own not-ready reasons say it too since lane FIX: then the reasons strip below carries it alone)
+  const said = new Set((st.not_ready || []).map((x) => x.text));
+  const held = ((data && data.cameras_held) || []).filter((h) => !said.has(h.message));
+  if (held.length) out.push(reasonStrip("fault", "CAMERA", "Camera in use by another program", held.map((h) => ({ text: h.message, action: h.action })), true));
   if (st.trial) out.push(trialStrip(st));
   const reasons = (st.not_ready || []).filter((r) => r.bit !== 1);
   if (reasons.length && (st.mode === "production" || st.state === "FAULT")) {
@@ -1267,6 +1273,8 @@ async function load() {
     checkHold();
     loadNg();
     window.dispatchEvent(new CustomEvent("clcv:station", { detail: status }));   // top bar follows this answer
+    // the top bar TIME shows the cycle this screen shows (it said "- ms" after a restart: lane FIX)
+    if (data.result && typeof data.result.cycle_ms === "number") window.dispatchEvent(new CustomEvent("clcv:cycle", { detail: data.result.cycle_ms }));
     render();
   } catch (err) {
     if (!data) mount($("run-judge"), errorBox(err, load));
@@ -1288,6 +1296,12 @@ onLive("result", () => {
 setInterval(() => { if (document.visibilityState === "visible") load(); }, 60000);
 // while another screen or the PLC runs an inspection, ask every 3 s: if live updates drop, the trigger is back soon
 setInterval(() => { if (document.visibilityState === "visible" && !running && status && status.busy) load(); }, 3000);
+// one-click camera switcher (lane FIX item 11): the main camera as a device chip above the picture
+{
+  const slot = document.getElementById("rv-device");
+  if (slot) slot.appendChild(devicePicker({ role: "main", mode: "bind", onSwitched: () => { cams = null; load(); } }).el);
+}
+window.addEventListener("clcv:cameras", () => { cams = null; });
 setTab(tab);                                     // the tab used last on this screen
 window.dispatchEvent(new CustomEvent("clcv:run-ready"));   // station controls (lead) may hook into #rb-extras now
 load();

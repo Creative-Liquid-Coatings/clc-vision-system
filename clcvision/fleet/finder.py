@@ -25,6 +25,7 @@ from typing import Any
 from ..acquisition import gige_adapter, onvif, usbscan
 from ..acquisition.registry import FIND_LIMIT_S, PRIORITY
 from ..model.camera import CameraInfo, IdentityStrength
+from . import usbbusy
 
 KIND_LABEL = {"usb": "USB camera", "usb3": "USB3 Vision", "gige": "GigE Vision", "ip": "IP camera",
               "onvif": "ONVIF IP camera", "insight": "Cognex In-Sight", "folder": "Watch folder",
@@ -151,6 +152,13 @@ def camera_card(fleet: Any, info: CameraInfo, station: str, bound: dict[str, lis
     else:
         status = "ready"
         text = STATUS_TEXT["ready"]
+    relay = usbbusy.is_local_relay(ident.driver_id, d)
+    if relay and status in ("ready", "offline"):
+        # the old app's live relay (http://127.0.0.1:8765/api/live-relay/frame) is a camera of this PC seen through
+        # another program, not a new camera (real HD Camera, 2026-11-25)
+        text = f"Relay of a camera on this PC (served by another program at {relay})"
+        notes.append("This is not a separate camera: another program on this PC shows one of this PC's cameras "
+                     "here. Close that program and use the camera itself (its USB card).")
     if ident.strength == IdentityStrength.WEAK:
         notes.append("Test mode only: this kind of camera cannot prove which physical camera it is.")
     unproven = ident.driver_id == "insight" and not d.get("proven", False)
@@ -175,7 +183,30 @@ def camera_card(fleet: Any, info: CameraInfo, station: str, bound: dict[str, lis
             "firmware": ident.firmware, "status": status, "status_text": text, "bindings": binds,
             "identity": ident.strength.value, "production": bool(fleet._production_allowed(ident)),
             "unproven": unproven, "capabilities": capabilities(info, kind), "notes": notes, "actions": actions,
-            "also_seen_by": [labels.get(a, a) for a in (also or [])], "known": True, "present": bool(info.reachable)}
+            "also_seen_by": [labels.get(a, a) for a in (also or [])], "known": True, "present": bool(info.reachable),
+            "relay": relay, **({"kind_label": "Relay on this PC"} if relay else {})}
+
+
+def _mark_held_cards(fleet: Any, cards: list[dict[str, Any]]) -> None:
+    """USB cameras that another program on this PC holds: status in-use with what to do (see fleet/usbbusy.py)."""
+    usb = [c for c in cards if c.get("driver") == "uvc" and c.get("present") and c["status"] in ("ready", "bound")]
+    if not usb:
+        return
+    held = usbbusy.probe_held(fleet, [c["serial"] for c in usb])
+    relays = [c["relay"] for c in cards if c.get("relay")]
+    for c in usb:
+        if held.get(c["serial"]) is not True:
+            continue
+        name = c.get("model") or c["serial"]
+        message = f"{name} is in use by another program on this PC - close that program."
+        fleet._mark_held(c["serial"], message, usbbusy.HELD_NOTE, source="find")
+        c["status"] = "in-use"
+        c["held"] = True
+        c["status_text"] = usbbusy.HELD_TEXT
+        c["notes"].insert(0, usbbusy.HELD_NOTE)
+        if relays:
+            c["notes"].append("Its picture is probably the one the relay at " + ", ".join(relays) + " shows.")
+        c["actions"] = [a for a in c["actions"] if a not in ("use", "test", "live")]
 
 
 def _gige_card(dev: dict[str, Any], gige_ok: bool, gige_reason: str) -> dict[str, Any]:
@@ -324,6 +355,8 @@ def find(fleet: Any, station: str, *, options: dict[str, Any] | None = None) -> 
             seen_macs.add(info.identity.mac.lower())
         if info.identity.ip:
             seen_hosts.add(info.identity.ip)
+    if opts.get("usb_busy_probe") is not False:
+        _mark_held_cards(fleet, cards)
     gige_ok, gige_reason = gige_adapter.available()
     for dev in gige_devices:
         if str(dev.get("serial") or "") in seen_serials or str(dev.get("mac") or "").lower() in seen_macs:

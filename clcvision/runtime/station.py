@@ -509,6 +509,12 @@ class StationServiceImpl:
     def _camera_reasons(self, program: Program, purpose: str, mode: str) -> list[Reason]:
         out: list[Reason] = []
         index: dict[str, str] | None = None
+        recheck = getattr(self._fleet, "recheck_held", None)
+        if callable(recheck) and not self._busy:
+            try:          # a USB camera another program holds is found before a trigger (fleet, in the background)
+                recheck(self._station_id, [c.role for c in program.cameras], busy=lambda: self._busy)
+            except Exception:  # noqa: BLE001 - only a readiness hint
+                log.debug("held-camera check failed", exc_info=True)
         for cam in program.cameras:
             role = cam.role
             if cam.aim is not None:          # taken by the camera of the aim's overview role, checked there
@@ -538,7 +544,12 @@ class StationServiceImpl:
             if index is None:
                 index = self._camera_index()
             seen = index.get(b.serial)
-            if seen == "offline" or (seen is None and mode == "production"):
+            held = self.__dict__.get("_held_text", {}).get(b.serial) if seen == "held" else None
+            if held is not None:
+                # connected, but another program on this PC holds it (live station 2026-11-25: READY, then every
+                # grab failed); clears by itself once the fleet opens the camera
+                out.append(reason(2001, NR_CAMERA, held[0], held[1], role))
+            elif seen == "offline" or (seen is None and mode == "production"):
                 # Test mode too (night 2): an unplugged camera showed READY and every trigger failed on its grab
                 out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} (role '{role}') is not connected",
                                   "Plug the camera in (same USB port), or plug in the new camera and press 'Use for "
@@ -564,6 +575,8 @@ class StationServiceImpl:
             log.exception("fleet.cameras() failed")
             return {}
         out: dict[str, str] = {}
+        held_text: dict[str, tuple[str, str]] = {}
+        self._held_text = held_text
         for e in entries:
             if not isinstance(e, dict):
                 continue
@@ -574,6 +587,11 @@ class StationServiceImpl:
             if (e.get("reachable") is False or e.get("present") is False
                     or str(e.get("status", "ok")) in ("not-detected", "offline")):
                 out[str(serial)] = "offline"
+            elif isinstance(e.get("held"), dict) and not e.get("open"):
+                out[str(serial)] = "held"
+                held_text[str(serial)] = (str(e["held"].get("message") or f"Camera {serial} is in use by another "
+                                              "program on this PC - close that program."),
+                                          str(e["held"].get("action") or ""))
             else:
                 allowed = ident.get("production_allowed", e.get("production_allowed"))
                 out[str(serial)] = "ok" if allowed is True else "dev"
@@ -985,7 +1003,10 @@ class StationServiceImpl:
         keys: dict[str, tuple[Any, ...]] = self.__dict__.setdefault("_profile_keys", {})
         problems: list[Reason] = []
         for cam in program.cameras:
-            if not cam.features or cam.aim is not None:      # aimed roles: settings per shot (runtime/aim.py)
+            if cam.aim is not None:                          # aimed roles: settings per shot (runtime/aim.py)
+                continue
+            if not cam.features:
+                self._ensure_station_default(cam, keys)      # no program settings: the camera's own (lane FIX)
                 continue
             try:
                 b = self._fleet.binding(self._station_id, cam.role)
@@ -1050,6 +1071,38 @@ class StationServiceImpl:
                                            f"({bad})", "Open Cameras > Live view, check the settings, then retry.",
                                            cam.role))
         return problems
+
+    def _ensure_station_default(self, cam: Any, keys: dict[str, Any]) -> None:
+        """A program without camera settings for a role gets the camera's station default (fleet/station_defaults.py)
+        instead of whatever the previous program left on the camera (real Cognex 2026-11-25: a USB-PTZ program's
+        1920x1080 / 15.6 ms / gain 2 stayed for the next program). Written once per camera and default, like a
+        program profile; it never moves a camera and never makes the station not ready: a camera that does not take
+        it is only logged, because the program asked for nothing."""
+        fn = getattr(self._fleet, "station_default_profile", None)
+        if not callable(fn):
+            return
+        try:
+            b = self._fleet.binding(self._station_id, cam.role)
+            profile = fn(self._station_id, cam.role) if b is not None else None
+        except Exception:  # noqa: BLE001 - reported by the camera readiness reasons
+            log.debug("station default of role %s not available", cam.role, exc_info=True)
+            return
+        if profile is None:
+            return
+        key = ("station-default", cam.role, b.serial, profile.settings_sha256())
+        if keys.get(cam.role) == key:
+            return
+        epoch = self.__dict__.get("_settings_epoch", 0)
+        try:
+            applied = self._fleet.apply_profile(self._station_id, cam.role, profile)
+        except Exception as exc:  # noqa: BLE001 - the grab reports a camera that cannot be used
+            log.warning("station default settings for role %s not written: %s", cam.role, exc)
+            return
+        if not applied.ok:
+            log.info("station default for role %s read back differently: %s", cam.role,
+                     ", ".join(sorted(applied.mismatches)))
+        if self.__dict__.get("_settings_epoch", 0) == epoch:
+            keys[cam.role] = key
 
     def _execute(self, run: _Run, program: Program, images: dict[str, np.ndarray],
                  budget_ms: int | None) -> InspectionResult:

@@ -60,7 +60,7 @@ def test_pages_are_not_taller_than_the_window() -> None:
 def test_status_bar_shows_a_missing_camera_and_follows_binding_changes() -> None:
     shell = src("js/shell.js")
     assert '" - NOT CONNECTED"' in shell and 'classList.toggle("sb-bad", camBad)' in shell
-    assert 'camBad = !cam || cam.reachable === false;' in shell
+    assert 'camBad = !cam || cam.reachable === false || !!cam.held;' in shell   # lane FIX: held by another program
     assert 'window.addEventListener("clcv:cameras", () => loadCamera());' in shell
     assert "if (Date.now() - camLoadedAt > 10000) loadCamera();" in shell      # a status event refreshes it within seconds
     assert "}, 15000);" in shell and "120000" not in shell

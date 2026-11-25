@@ -324,6 +324,7 @@ class PanoramaBody(BaseModel):
     tilt_range: list[float] | None = None
     overlap: float = 0.3
     title: str = ""
+    around: bool = False          # "Around the current view": about 3 x 3 pictures centred on the current pose
 
 
 @router.post("/api/ptz/{serial}/panorama")
@@ -335,6 +336,10 @@ def ptz_panorama(serial: str, request: Request, body: PanoramaBody | None = None
     m = svc.model(serial, ctl)
     pr = tuple(body.pan_range[:2]) if body.pan_range and len(body.pan_range) >= 2 else None
     tr = tuple(body.tilt_range[:2]) if body.tilt_range and len(body.tilt_range) >= 2 else None
+    if body.around and pr is None and tr is None:
+        from ...ptz.model import around_view
+        pose = ctl.pose()
+        pr, tr = around_view(m, pose, body.zoom if body.zoom is not None else pose.get("zoom"))
 
     def run(jc: Any) -> dict[str, Any]:
         res = build_panorama(ctl, m, zoom=body.zoom, pan_range=pr, tilt_range=tr, overlap=body.overlap,

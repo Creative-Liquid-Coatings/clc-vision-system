@@ -130,11 +130,12 @@ async function loadCamera() {
     const cams = (d && d.cameras) || [];
     const bound = cams.filter((c) => c.binding && c.binding.role);
     const cam = bound.find((c) => c.binding.role === "main") || bound[0] || null;
-    camBad = !cam || cam.reachable === false;
+    camBad = !cam || cam.reachable === false || !!cam.held;
     if (!cam) { camText = cams.length ? "No camera bound" : "No camera"; renderCamera(); return; }
     const id = cam.identity || {};
-    camText = (id.model || id.serial || "Camera") + (bound.length > 1 ? " +" + (bound.length - 1) : "") +
-      (cam.reachable === false ? " - NOT CONNECTED" : "");
+    // another program on this PC holds the camera (HD Camera + the old app, 2026-11-25): say that, not just "BUSY"
+    camText = (cam.name || id.model || id.serial || "Camera") + (bound.length > 1 ? " +" + (bound.length - 1) : "") +
+      (cam.reachable === false ? " - NOT CONNECTED" : cam.held ? " - IN USE BY ANOTHER PROGRAM" : "");
     const s = sizeOf(cam);
     if (s) camSize = s;
     $("sb-cam").title = "Camera " + (cam.binding.role || "") + ": " + [id.vendor, id.model, id.serial].filter(Boolean).join(" ");
