@@ -1,22 +1,33 @@
 {% extends "shell.html" %}
 {% block title %}Run{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/run.css">{% endblock %}
 {% block content %}
 <h1 class="sr-only">Run</h1>
-<!-- Keyence-style run screen (night 2): the image is the hero on the left with the filmstrip under it; the right column
-     keeps the Trigger (F5), the station extras slot and the program picker on top, then the judgement, checks and
-     counters. The layout is static; page-run.js fills the slots and updates only what changed. -->
+<!-- Operation screen (night 2 layout, operation-screen pass 2026-11-25): the image is the hero on the left with a status line on
+     top (RUN, program No., trigger count, processing time and the big total judgement) and the image history under it
+     (All / NG only). The right column keeps the Trigger (F5), the station extras slot and the program picker on top,
+     then the judgement and the tabs Result | Statistics | Trend | Histogram. The layout is static; page-run.js fills the
+     slots and updates only what changed. -->
 <div id="root" class="page-run">
   <section class="run-view" aria-label="Inspection image">
+    <div class="rv-status" id="rv-status">
+      <div class="rs-line" id="rs-line"></div>
+      <div class="rs-judge" id="rs-judge" role="status" aria-live="polite"></div>
+    </div>
     <div class="rv-bar" id="rv-bar">
       <div class="rv-info" id="rv-info"></div>
       <div class="rv-tools" id="rv-tools"></div>
     </div>
     <div class="rv-stage" id="rv-stage">
+      <div class="rv-hold" id="rv-hold" role="alert" hidden></div>
       <div class="rv-busy" aria-hidden="true"><span class="spinner"></span>Inspecting...</div>
     </div>
-    <div class="filmstrip" id="filmstrip" role="list" aria-label="Last results (click one to see it)"></div>
+    <div class="fs-row">
+      <div class="fs-tools" id="fs-tools"></div>
+      <div class="filmstrip" id="filmstrip" role="list" aria-label="Last results (click one to see it; Left / Right step through them)"></div>
+    </div>
   </section>
-  <aside class="run-side" id="run-side" aria-label="Judgement, checks and counters">
+  <aside class="run-side" id="run-side" aria-label="Judgement, results and statistics">
     <div class="run-bar" id="run-bar">
       <div class="rb-row rb-trig">
         <button class="btn primary big trigger" id="btn-trigger" type="button" disabled><span class="tg-l">Trigger</span><kbd>F5</kbd></button>
@@ -28,8 +39,21 @@
     <div class="run-banners" id="run-banners"></div>
     <div class="run-judge" id="run-judge" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
     <div id="run-firstfail"></div>
-    <section class="card run-card" id="run-checks" aria-label="Checks"></section>
-    <section class="card run-card" id="run-counters" aria-label="Counters and cycle time"></section>
+    <section class="card run-card run-tabs" id="run-tabs" aria-label="Result, statistics, trend and histogram">
+      <div class="rt-head" role="tablist" aria-label="Right panel">
+        <button type="button" role="tab" id="tab-result" data-tab="result" aria-controls="run-checks" aria-selected="true">Result</button>
+        <button type="button" role="tab" id="tab-stats" data-tab="stats" aria-controls="run-stats" aria-selected="false">Statistics</button>
+        <button type="button" role="tab" id="tab-trend" data-tab="trend" aria-controls="run-trend" aria-selected="false">Trend</button>
+        <button type="button" role="tab" id="tab-hist" data-tab="hist" aria-controls="run-hist" aria-selected="false">Histogram</button>
+      </div>
+      <div class="rt-panel" id="run-checks" role="tabpanel" aria-labelledby="tab-result"></div>
+      <div class="rt-panel" id="run-stats" role="tabpanel" aria-labelledby="tab-stats" hidden>
+        <div id="run-statwin"></div>
+        <div class="rt-counters" id="run-counters"></div>
+      </div>
+      <div class="rt-panel" id="run-trend" role="tabpanel" aria-labelledby="tab-trend" hidden></div>
+      <div class="rt-panel" id="run-hist" role="tabpanel" aria-labelledby="tab-hist" hidden></div>
+    </section>
   </aside>
 </div>
 {% endblock %}
