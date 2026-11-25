@@ -4,7 +4,7 @@
 // Night 2 (2026-11-23): controller-like shell for the Creative Liquid Coatings Vision System.
 // Controller pass (2026-11-25): RUN / SETUP mode buttons, program "No.012" with a number keypad (engineer+), trigger
 // counter + processing time, RUN-mode lock for operators (lock screen with sign-in) and a kiosk screen.
-import { api, toast, el, fmtSig, fmtNum, statusClass, pad3, progNo } from "/static/js/common.js";
+import { api, toast, el, fmtSig, fmtNum, statusClass, pad3, progNo, triggerCount } from "/static/js/common.js";
 import { signIn, lockButton, dialog, confirmBox, can } from "/static/js/ui.js";
 
 const $ = (id) => document.getElementById(id);
@@ -75,15 +75,10 @@ export function renderTopbar(st) {
   if (brief) renderTopbar.hold = setTimeout(show, 1500); else show();
 }
 
-// Trigger counter (every trigger: production + test + challenge, since the last counter reset) and the processing
-// time of the last part, like the status line of a vision controller.
-function triggerCount(c) {
-  if (!c) return null;
-  const n = ["total", "test", "challenge"].map((k) => Number(c[k])).filter((v) => Number.isFinite(v));
-  return n.length ? n.reduce((a, b) => a + b, 0) : null;
-}
+// Trigger counter (common.js: every trigger since the last counter reset, production + test, the same number as the
+// Run screen's status line) and the processing time of the last part, like the status line of a vision controller.
 function renderMeter(st) {
-  const n = triggerCount(st && st.counters);
+  const n = triggerCount(st);
   $("tb-count").textContent = n === null ? "-" : String(n);
   const c = (st && st.cycle_ms) || {};
   if (!renderStatusbar.cycleSet && c.last !== null && c.last !== undefined) $("tb-ms").textContent = fmtNum(c.last, 0) + " ms";

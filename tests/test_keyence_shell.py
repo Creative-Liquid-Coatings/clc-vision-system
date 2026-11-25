@@ -95,8 +95,10 @@ def test_shell_js_shows_no_numbers_counter_and_setup_target() -> None:
     assert '$("tb-pnum").textContent = p ? progNo(p.number) : "No.---";' in top
     assert 'ts.programs.map((e) => progNo(e.number)).join(" / ")' in top               # IDENTIFY set in 3 digits too
     assert "renderMeter(st);" in top and "setSetupHref(p);" in top
-    meter = between(shell, "function triggerCount(c) {", "\n}\n")
-    assert '["total", "test", "challenge"]' in meter                                    # every trigger, not only production
+    common = src("js/common.js")
+    meter = between(common, "export function triggerCount(st) {", "\n}\n")            # one counter for top bar and Run
+    assert "[st.counters, st.test_counters]" in meter                                  # every trigger, not only production
+    assert "triggerCount(st)" in shell and "triggerCount(st)" in src("js/page-run.js")
     href = between(shell, "function setSetupHref(p) {", "\n}\n")
     assert '"/programs/" + p.number + "/studio"' in href and 'can("engineer")' in href
     assert '$("tb-ms").textContent = fmtNum(ms, 0) + " ms";' in between(shell, "function setCycle(ms) {", "\n}\n")

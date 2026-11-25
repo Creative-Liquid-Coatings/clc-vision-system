@@ -81,3 +81,12 @@ def test_the_station_keeps_the_clear_marker_and_the_sql_window_follows_it(make_s
     assert tool_stats(ctx, prog, prog.revision, 50)["count"] == 0
     rig.station.trigger(user="alice")
     assert tool_stats(ctx, prog, prog.revision, 50)["count"] == 1
+
+
+def test_bare_studio_opens_the_program_on_the_station(client):
+    r = client.get("/studio", headers=ENG, follow_redirects=False)
+    assert r.status_code == 303
+    loc = r.headers["location"]
+    assert loc == "/programs" or (loc.startswith("/programs/") and "/studio?rev=" in loc)
+    assert client.get("/studio", headers=ENG).status_code == 200
+

@@ -99,3 +99,11 @@ export function currentUser() {
 export function setUser(name, role) {
   document.cookie = "clcv_user=" + encodeURIComponent(name + "|" + role) + "; path=/; max-age=31536000; SameSite=Lax";
 }
+
+// Trigger counter, like a vision controller's: every trigger since the last counter reset, production + test. The
+// top bar and the Run screen's status line show this same number (2026-11-25: the top bar showed 0 in Test mode).
+export function triggerCount(st) {
+  if (!st) return null;
+  const n = [st.counters, st.test_counters].map((c) => Number(c && c.total)).filter((v) => Number.isFinite(v));
+  return n.length ? n.reduce((a, b) => a + b, 0) : null;
+}

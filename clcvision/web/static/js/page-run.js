@@ -13,7 +13,7 @@
 //   200 / 1000 results; fetched once per new result and only while a statistics tab is shown; charts are plain SVG).
 // - "Hold NG": a new NG freezes the main view on it until Release (Space); counters and the image history keep
 //   updating. Image history filter All / NG only. Keys: F5 trigger, Space release, Left / Right step through history.
-import { el, svgEl, api, fmtNum, fmtTime, badge, statusClass } from "/static/js/common.js";
+import { el, svgEl, api, fmtNum, fmtTime, badge, statusClass, triggerCount } from "/static/js/common.js";
 import { can, needRole, errorBox, mount, cardHead, button, act, onLive, fmtAge, lockButton, helpTip, signIn, confirmBox, limitsText, vbar } from "/static/js/ui.js";
 import { zoomViewer, toolNo } from "/static/js/overlay.js";
 import "/static/js/run-extras.js";   // automatic trigger and part identification (lead), mounted into #rb-extras
@@ -347,8 +347,9 @@ function updateCounters(st) {
 // Over the image, like a controller: RUN, program number + name, trigger count, processing time, and the big total
 // judgement of the result on the image (the newest one, a held NG or a history pick).
 function stationCount(st) {
-  const test = st.mode !== "production";
-  const c = (test ? st.test_counters : st.counters) || (test ? countRecent(sameKind(true)) : {});
+  const n = triggerCount(st);            // every trigger (production + test): the same number as the top bar
+  if (n !== null) return n;
+  const c = st.mode !== "production" ? countRecent(sameKind(true)) : {};
   return has(c.total) ? c.total : null;
 }
 

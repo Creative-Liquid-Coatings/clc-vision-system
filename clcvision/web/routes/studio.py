@@ -28,7 +28,7 @@ from typing import Any, Callable, Iterator
 
 import numpy as np
 from fastapi import APIRouter, Body, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ValidationError
 
 from ...model.geometry import Pose2D
@@ -36,6 +36,7 @@ from ...model.program import Program, ToolSpec, format_signature
 from ...model.status import ToolStatus, TotalStatus, value_is_valid
 from ...runtime.services import AppContext, ServiceError
 from ..deps import current_user, get_ctx, render, require_role
+from ._common import active_program_key
 
 log = logging.getLogger("clcvision.web.studio")
 router = APIRouter()
@@ -623,6 +624,13 @@ def _boot(request: Request, *, mode: str, number: int | None, revision: int | No
     return {"mode": mode, "number": number, "revision": revision, "engine": _engine_flags(ctx), "user": user,
             "next_number": _next_number(ctx), "error": error, "permissions": permissions(user, None),
             "near_fraction": NEAR_FRACTION}
+
+
+@router.get("/studio", include_in_schema=False)
+def studio_home(request: Request) -> RedirectResponse:
+    """SETUP: Program Studio of the program on the station, else the program list (bare /studio was a 404)."""
+    key = active_program_key(get_ctx(request))
+    return RedirectResponse(f"/programs/{key[0]}/studio?rev={key[1]}" if key else "/programs", status_code=303)
 
 
 @router.get("/programs/new/studio", response_class=HTMLResponse)
