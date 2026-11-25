@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -65,11 +66,15 @@ class Supervisor:
         self.server_stop = self.logs / "server.stop"
         self.state_path = self.logs / "supervisor.json"
         self.proc: subprocess.Popen[bytes] | None = None
-        self.log = logging.getLogger(f"clcvision.supervisor.{id(self)}")
+        # one logger per data folder, not per object: a name from id(self) was reused by a later Supervisor once the
+        # earlier one was collected, and the later one then logged into the earlier folder's file (lane FLAKY)
+        log_file = (self.logs / "supervisor.log").resolve()
+        key = hashlib.sha1(str(log_file).lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
+        self.log = logging.getLogger(f"clcvision.supervisor.{key}")
         self.log.propagate = False
         self.log.setLevel(logging.INFO)
-        if not self.log.handlers:
-            h = logging.handlers.RotatingFileHandler(self.logs / "supervisor.log", maxBytes=2 * 1024 * 1024,
+        if not any(Path(getattr(h, "baseFilename", "")) == log_file for h in self.log.handlers):
+            h = logging.handlers.RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024,
                                                      backupCount=3, encoding="utf-8")
             h.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%Y-%m-%d %H:%M:%S"))
             self.log.addHandler(h)
