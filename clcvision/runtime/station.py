@@ -44,13 +44,15 @@ from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIV
 from .aim import AimShooter, aimed_roles, off_target, overview_program, target_ok, target_point
 from .autoselect import AutoSelect
 from .autotrigger import AutoTrigger
-from .evidence import EvidenceWriter, overlay_path
+from .evidence import BackgroundEvidence, EvidenceWriter, overlay_path
 from .services import ServiceError
 
 log = logging.getLogger(__name__)
 
 STATION_TOOL_ID = "_station"
 KV_TRIAL = "station.trial_program"   # setup / trial: {number, revision, user, ts, state}
+KV_EVIDENCE_AFTER = "station.evidence_after"   # "Save pictures after the result" (lane SPEED2), default off
+FAULT_PICTURE_NOT_SAVED = 5004
 MODES = ("production", "test")
 MODE_ALIASES = {"run": "production", "setup": "test", "simulation": "test", "trial": "test"}
 DEFAULT_MODE = "test"           # a fresh install stays out of production until someone deliberately selects it
@@ -201,6 +203,7 @@ class StationServiceImpl:
         self._library = library
         self._clock = clock or utc_now
         self._evidence = evidence or EvidenceWriter(Path(settings.data_dir))
+        self._evidence_bg = BackgroundEvidence(self._evidence, self._picture_not_saved)
         self._aim = AimShooter(fleet, self._station_id)   # aimed follow-up shots (CameraRole.aim)
         self.auto_select = AutoSelect(store, audit, programs)   # optional program identification on trigger
         self._lock = threading.RLock()          # in-memory state below
@@ -298,6 +301,8 @@ class StationServiceImpl:
     def close(self) -> None:
         if hasattr(self, "auto_trigger"):
             self.auto_trigger.stop()
+        if hasattr(self, "_evidence_bg"):
+            self._evidence_bg.close(timeout_s=30.0)
         with self._lock:
             pool, self._pool = self._pool, None
         if pool is not None:
@@ -340,6 +345,8 @@ class StationServiceImpl:
             "auto_trigger": self.auto_trigger.status() if hasattr(self, "auto_trigger") else None,
             "trigger_source": self._trigger_source(),
             "test_set": self.auto_select.test_set(),
+            "evidence_after": self.evidence_after(),
+            "pictures_pending": self._evidence_bg.pending() if hasattr(self, "_evidence_bg") else 0,
             "last_result": last,
             "challenge": self._challenge_due() if self._challenges is not None else None,
             "ts": iso(self._clock()),
@@ -1249,9 +1256,60 @@ class StationServiceImpl:
         with ThreadPoolExecutor(max_workers=min(4, len(roles)), thread_name_prefix="evidence") as pool:
             return dict(zip(roles, pool.map(save, roles)))
 
+    # ------------------------------------------------------------------ evidence after the result (lane SPEED2)
+    def evidence_after(self) -> bool:
+        """Station setting "Save pictures after the result" (default off: the pictures are written before the result
+        is published, and a failed picture makes the result NOT_EVALUATED)."""
+        try:
+            return self._store.kv_get(KV_EVIDENCE_AFTER, False) is True
+        except Exception:  # noqa: BLE001 - unreadable setting: the strict default
+            return False
+
+    def set_evidence_after(self, on: bool, user: str) -> dict[str, Any]:
+        on = bool(on)
+        with self._store.transaction():
+            before = self._store.kv_get(KV_EVIDENCE_AFTER, False) is True
+            self._store.kv_set(KV_EVIDENCE_AFTER, on)
+            self._audit.log("station.evidence_after", user or "system", {"before": before, "after": on})
+        self._emit_status()
+        return {"evidence_after": on}
+
+    def _picture_not_saved(self, inspection_id: int, role: str, error: str) -> None:
+        """A picture of an already published result could not be written: latch the fault (audited); the verdict
+        stays as published."""
+        self.raise_fault(FAULT_PICTURE_NOT_SAVED, "Picture not saved",
+                         "Check the disk where pictures are stored (free space, permissions), then reset the fault. "
+                         "The result was published; its picture is missing.",
+                         plc_reset=True, details={"inspection_id": int(inspection_id), "role": role,
+                                                  "error": str(error)[:300]})
+
+    def _save_evidence_after(self, run: _Run, program: Program | None, result: InspectionResult,
+                             images: dict[str, np.ndarray]) -> InspectionResult:
+        t0 = time.perf_counter()
+        for role in images:
+            result.evidence[role] = str(self._evidence.png_path(run.iid, role, run.day))
+        render = getattr(self._engine, "render_overlays", None)
+        tools, total = list(result.tools), result.total
+
+        def overlay(role: str, image: Any) -> Any:
+            role_tools = [t for t in tools if program is not None and program.tool(t.tool_id) is not None
+                          and program.tool(t.tool_id).camera_role == role]
+            return render(image, role_tools, total=total)
+
+        try:
+            self._evidence_bg.submit(run.iid, run.day, images, overlay if callable(render) else None)
+        except Exception as exc:  # noqa: BLE001 - the writer is closed or stuck: the result still goes out
+            log.exception("pictures of %s not queued", run.iid)
+            self._picture_not_saved(run.iid, ",".join(images), f"not queued: {exc}")
+        run.timings["evidence"] = _ms(t0)
+        return result
+
     def _save_evidence(self, run: _Run, program: Program | None, result: InspectionResult,
                        images: dict[str, np.ndarray]) -> InspectionResult:
-        """Lossless PNG per role (+ overlay thumbnail). A failed PNG turns any verdict into NOT_EVALUATED."""
+        """Lossless PNG per role (+ overlay thumbnail). A failed PNG turns any verdict into NOT_EVALUATED.
+        With "Save pictures after the result" on, the pictures are written after the result is published instead."""
+        if images and self.evidence_after():
+            return self._save_evidence_after(run, program, result, images)
         t0 = time.perf_counter()
         pngs = self._encode_evidence(run, images)
         for role, image in images.items():
@@ -1416,6 +1474,7 @@ class StationServiceImpl:
     def evidence_files(self, inspection_id: int) -> dict[str, dict[str, str | None]]:
         """role -> {"image": lossless PNG, "overlay": JPEG thumbnail or None} for one result."""
         out: dict[str, dict[str, str | None]] = {}
+        self._evidence_bg.wait_for(inspection_id, 5.0)     # pictures still being written after the result
         for role, png in self.result(inspection_id).evidence.items():
             ovl = overlay_path(png)
             out[role] = {"image": png, "overlay": str(ovl) if ovl.exists() else None}
