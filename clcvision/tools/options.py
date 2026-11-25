@@ -15,9 +15,20 @@ from __future__ import annotations
 from typing import Any
 
 FAST_LOCATOR = "fast_locator"
+# aimed close-ups of a PTZ camera (read by runtime/aim.py and runtime/station.py; absent = OFF; lane SPEED3)
+QUICK_FOCUS = "quick_focus"
+FOCUS_WITH_MOVE = "focus_with_move"
+HOME_AHEAD = "home_ahead"
+CLOSEUP_OVERLAP = "closeup_overlap"
 HELP = {
     FAST_LOCATOR: "Fast locator: big locator patterns are refined on a reduced picture, then placed to a tenth of a "
                   "pixel on the full picture (several times faster on 4K cameras).",
+    FOCUS_WITH_MOVE: "Focus with the move: a close-up's first focus goes with the pan/tilt/zoom move (from above), so "
+                     "the still picture on arrival is already the first focus step.",
+    HOME_AHEAD: "Home ahead: after the last close-up the camera's return to the overview is finished and checked "
+                "while the result is worked out, so the next part does not wait for it.",
+    CLOSEUP_OVERLAP: "Close-ups overlapped: each close-up is analysed while the camera moves on to the next one (same "
+                     "results, sooner).",
 }
 
 
