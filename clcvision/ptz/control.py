@@ -46,6 +46,7 @@ TOLERANCE = {"pan": 0.5, "tilt": 0.5, "zoom": 60.0, "focus": 30.0}
 GRAB_TIMEOUT_MS = 2000
 FOCUS_STABLE = 0.06          # two frames whose sharpness agrees this closely: focus has stopped moving
 NOISE_MARGIN = 1.7           # "still" = change below STILL_LEVEL or below this many times the quietest pair seen
+FOCUS_WAIT_S = 3.0           # longest wait for the focus read-back after a focus command
 
 
 def thumbnail(img: np.ndarray) -> np.ndarray:
@@ -268,9 +269,36 @@ class FeaturePtz:
             raise PtzError(f"camera {self.serial} gave no picture: {meta.get('error') or meta.get('message') or 'no image'}")
         return frame
 
-    def stable_frame(self, max_frames: int = 10) -> tuple[Frame, float]:
-        """A frame whose sharpness agrees with the previous one (focus drive stopped)."""
+    def wait_focus(self, value: float, timeout_s: float = FOCUS_WAIT_S) -> bool:
+        """Wait (bounded) until the camera reports this focus position; True when it does (or reports none)."""
+        deadline = self._clock() + max(0.0, timeout_s)
+        while True:
+            got = self.pose().get("focus")
+            if got is None or abs(float(got) - float(value)) <= TOLERANCE["focus"]:
+                return True
+            if self._clock() >= deadline:
+                return False
+            self._sleep(0.03)
+
+    def fresh_grab(self, after_ns: int, max_frames: int = 40) -> Frame:
+        """The first frame taken at or after after_ns (wall clock): a frame from before a command shows the old state.
+        A backend's known picture latency (latency_s) is taken off the frame's timestamp; frames without a wall-clock
+        timestamp cost one dropped frame instead."""
+        lat_ns = int(float(getattr(self.backend, "latency_s", 0.0) or 0.0) * 1e9)
         frame = self.grab()
+        for _ in range(max(1, int(max_frames))):
+            ts = int(getattr(frame, "timestamp_ns", 0) or 0)
+            if abs(ts - time.time_ns()) > 3_600_000_000_000:        # not wall-clock time: drop one frame
+                return self.grab()
+            if ts - lat_ns >= after_ns:
+                return frame
+            frame = self.grab()
+        return frame
+
+    def stable_frame(self, max_frames: int = 10, after_ns: int | None = None) -> tuple[Frame, float]:
+        """A frame whose sharpness agrees with the previous one (focus drive stopped); with after_ns only frames taken
+        after that moment count."""
+        frame = self.grab() if after_ns is None else self.fresh_grab(after_ns)
         s = sharpness(frame.image)
         for _ in range(max_frames):
             nxt = self.grab()
@@ -285,6 +313,7 @@ class FeaturePtz:
         r = self.ranges().get("focus")
         if r and r.get("auto_capable"):
             self.command(autofocus=True)
+            return self.stable_frame(max_frames, after_ns=time.time_ns())
         return self.stable_frame(max_frames)
 
     def focus_bracket(self, center: float, span: float, steps: int = 5, overshoot: float = 0.0) -> tuple[Frame, float, float, list[tuple[float, float]]]:
@@ -298,11 +327,13 @@ class FeaturePtz:
         values = [self.clamp("focus", v) for v in values]
         if overshoot > 0:
             self.command(focus=values[0] + overshoot)
+            self.wait_focus(self.clamp("focus", values[0] + overshoot))
         best: tuple[Frame, float, float] | None = None
         curve: list[tuple[float, float]] = []
         for v in values:
             self.command(focus=v)
-            frame, s = self.stable_frame(6)
+            self.wait_focus(v)                       # the drive has arrived ...
+            frame, s = self.stable_frame(6, after_ns=time.time_ns())    # ... and the picture is from after that
             curve.append((v, round(s, 2)))
             if best is None or s > best[1]:
                 best = (frame, s, v)

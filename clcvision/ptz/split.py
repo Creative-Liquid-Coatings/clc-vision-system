@@ -92,12 +92,23 @@ def save_link(folder: Path, picture_serial: str, link: dict[str, Any] | None) ->
 
 # ------------------------------------------------------------------------------------------------ controls
 class DshowControls:
-    """Pan/Tilt/Zoom/Focus of a DirectShow video device by its device path (works while another program streams it)."""
+    """Pan/Tilt/Zoom/Focus of a DirectShow video device by its device path (works while another program streams it).
+
+    Coarse position echo (measured on the ValueHD HD Camera, 2026-11-25): the Pan/Tilt read-back is not the live motor
+    position but the commanded value rounded to the camera's internal 5/3-degree grid (Pan -21 reads back -20, -23 reads
+    -22), while the picture shows that the head really goes to every commanded unit (25.7 px per unit, linear). A
+    read-back that still equals the echo of our own last command therefore means "where we sent it": read() reports
+    the commanded value (and the raw report as "reported"); any other read-back (someone else moved it) is reported as
+    is. Zoom and Focus read back live and are passed through.
+    """
+
+    ECHO_AXES = ("Pan", "Tilt")
 
     def __init__(self, path: str, *, api: Any = None) -> None:
         self.path = path
         self._api = api
         self._lock = threading.Lock()
+        self._echo: dict[str, tuple[float, float]] = {}       # axis -> (commanded, reported right after)
 
     @property
     def api(self) -> Any:
@@ -109,14 +120,27 @@ class DshowControls:
     def read(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             ctl = self.api.get_controls(self.path)
-        if not ctl:
-            raise PtzError("the camera that moves this picture was not found (unplugged, or another USB port?)")
-        return {k: v for k, v in ctl.items() if k in CONTROL_NAMES}
+            if not ctl:
+                raise PtzError("the camera that moves this picture was not found (unplugged, or another USB port?)")
+            out = {k: dict(v) for k, v in ctl.items() if k in CONTROL_NAMES}
+            for axis in self.ECHO_AXES:
+                c, echo = out.get(axis), self._echo.get(axis)
+                if not c or echo is None or c.get("value") is None:
+                    continue
+                if float(c["value"]) == echo[1]:
+                    c["reported"], c["value"] = c["value"], echo[0]
+                else:
+                    self._echo.pop(axis, None)          # moved by someone else: believe the camera
+        return out
 
     def write(self, features: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            back = self.api.set_controls(self.path, dict(features))
-        return {k: v.get("value") for k, v in (back or {}).items() if k in CONTROL_NAMES}
+            back = self.api.set_controls(self.path, dict(features)) or {}
+            for axis in self.ECHO_AXES:
+                if axis in features and (back.get(axis) or {}).get("value") is not None:
+                    self._echo[axis] = (float(features[axis]), float(back[axis]["value"]))
+        return {k: (self._echo[k][0] if k in self._echo and k in features else v.get("value"))
+                for k, v in back.items() if k in CONTROL_NAMES}
 
 
 class CameraControls:

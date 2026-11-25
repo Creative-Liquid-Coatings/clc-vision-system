@@ -241,3 +241,33 @@ def test_routes_list_and_move_a_linked_camera(tmp_path, monkeypatch) -> None:
         assert svc.control("PTZSIM-01").pose()["pan"] == 7      # the motors that moved are the simulator's
     finally:
         fleet.close_all()
+
+
+def test_coarse_pan_tilt_echo_counts_as_the_commanded_position() -> None:
+    """The HD Camera reports Pan/Tilt rounded to a 5/3-degree grid (-21 -> -20) although it moves to -21."""
+    import math
+
+    class Api:
+        def __init__(self) -> None:
+            self.cmd = {"Pan": 0, "Tilt": 0, "Zoom": 0, "Focus": 10}
+
+        def report(self, v):
+            return math.floor(math.trunc(v / (5 / 3)) * (5 / 3))
+
+        def get_controls(self, path):
+            return {k: {"min": -170, "max": 170, "step": 1, "default": 0, "auto": False,
+                        "value": self.report(v) if k in ("Pan", "Tilt") else v} for k, v in self.cmd.items()}
+
+        def set_controls(self, path, values):
+            self.cmd.update({k: v for k, v in values.items() if k in self.cmd})
+            return self.get_controls(path)
+    api = Api()
+    ctl = split.DshowControls(PATH, api=api)
+    assert ctl.write({"Pan": -21, "Tilt": -41})["Pan"] == -21
+    c = ctl.read()
+    assert c["Pan"]["value"] == -21 and c["Pan"]["reported"] == -20 and c["Tilt"]["value"] == -41
+    api.cmd["Pan"] = -45                     # another program moved the head: its report is believed
+    assert ctl.read()["Pan"]["value"] == -45 and ctl.read()["Pan"]["value"] == -45
+    assert ctl.read()["Tilt"]["value"] == -41
+    ptz = FeaturePtz("NET-x", split.SplitBackend(ctl, lambda t: _frame(1, 0), settle_s=0, latency_s=0))
+    assert ptz.pose()["pan"] == -45
