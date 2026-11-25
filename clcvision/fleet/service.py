@@ -765,8 +765,11 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
         if not isinstance(img, np.ndarray) or img.size == 0 or img.ndim < 2:
             return
         size = f"{img.shape[1]}x{img.shape[0]}"
+        state = getattr(self, "_state", None)
+        if state is None:
+            return                                   # a bare fleet (tests) keeps no records
         with self._lock:
-            record = self._state.cameras.get(serial)
+            record = state.cameras.get(serial)
             if record is not None and record.last_size != size:
                 record.last_size = size
                 self._save()
