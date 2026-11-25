@@ -271,6 +271,8 @@ class Supervisor:
                         break
                     code = proc.poll()
                     if code is not None:
+                        if code > 0x7FFFFFFF:          # Windows reports a forced end as 4294967295: show -1
+                            code -= 1 << 32
                         reason = "restart requested" if code == RESTART_EXIT else f"server exited (code {code})"
                         break
                     if self.probe():
@@ -299,6 +301,8 @@ class Supervisor:
                     self.log.info("stop requested: server stopped (exit %s)", code)
                     break
                 code = proc.poll()
+                if code is not None and code > 0x7FFFFFFF:
+                    code -= 1 << 32
                 uptime = time.monotonic() - t0
                 requested = code == RESTART_EXIT
                 if requested:
