@@ -20,7 +20,7 @@ import math
 from typing import Any
 
 import numpy as np
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
 from ...acquisition.base import FrameStatus
@@ -65,10 +65,20 @@ def _meta(request: Request, cid: str) -> dict[str, Any]:
     try:
         return get_captures(get_ctx(request)).meta(cid)
     except (CaptureNotFound, KeyError, ValueError):
-        raise not_found(f"Capture {cid} not found.") from None
+        raise not_found("That picture was not found.") from None
 
 
-def _err(exc: Exception) -> ServiceError:
+JOB_LABELS = {"ptz-calibrate": "calibration", "ptz-panorama": "panorama", "scour": "deep inspection (scour)",
+              "ptz-link-test": "link test"}
+
+
+def job_label(kind: str) -> str:
+    return JOB_LABELS.get(kind, kind.replace("ptz-", "").replace("-", " "))
+
+
+def _err(exc: Exception) -> ServiceError | HTTPException:
+    if isinstance(exc, HTTPException):          # 404 for a missing picture stays a 404 (QA2 #15)
+        return exc
     if isinstance(exc, PtzError):
         return ServiceError("ptz-error", str(exc), "Check the camera and the request.")
     return service_error(exc)
@@ -89,6 +99,22 @@ def ptz_cameras(request: Request) -> list[dict[str, Any]]:
     return _svc(request).cameras()
 
 
+@router.get("/api/ptz/links")
+def ptz_links(request: Request) -> dict[str, Any]:
+    """The links table plus the choices the link dialog offers (any camera for pictures, USB cameras for moves)."""
+    from ...ptz import split
+    svc = _svc(request)
+    links = split.load_links(svc.folder)
+    cams = []
+    for rec in svc.records():
+        driver = rec.get("driver_id") or (rec.get("identity") or {}).get("driver_id")
+        name = (rec.get("details") or {}).get("name") or rec.get("model") or rec["serial"]
+        cams.append({"serial": rec["serial"], "name": name, "driver_id": driver, "usb": driver == "uvc",
+                     "present": rec.get("present"), "linked": rec["serial"] in links,
+                     "moves": next((p for p, lk in links.items() if lk.get("controls") == rec["serial"]), None)})
+    return {"links": links, "cameras": cams}
+
+
 @router.get("/api/ptz/{serial}")
 def ptz_camera(serial: str, request: Request) -> dict[str, Any]:
     svc = _svc(request)
@@ -106,14 +132,21 @@ def ptz_camera(serial: str, request: Request) -> dict[str, Any]:
     if out["bound_roles"] and mode == "production":
         out["why_not"] = "The station uses this camera in Production mode."
     elif job:
-        out["why_not"] = f"A {job[1]} is running."
+        out["why_not"] = f"The camera is busy: {job_label(job[1])} running."
+        out["job"]["label"] = job_label(job[1])
     if not ptz:
         return out
     try:
         ctl = svc.control(serial)
         out["ranges"] = ctl.ranges()
-        pose = ctl.pose()
+        # while a job moves the camera it holds the camera most of the time: report where the job last read or sent
+        # it instead of queueing behind it (QA2 #17: the pose line froze during a panorama)
+        if job and ctl.last_pose:
+            pose = {**ctl.last_pose, "from_job": True}
+        else:
+            pose = ctl.pose()
         out["pose"] = pose
+        out["motion"] = ctl.motion()
         m = svc.model(serial, ctl)
         out["model"] = m.summary()
         out["table"] = m.table(5)
@@ -147,7 +180,7 @@ def ptz_model(serial: str, request: Request) -> dict[str, Any]:
     try:
         m = svc.model(serial)
     except Exception as exc:
-        raise _err(exc) from exc
+        raise _err(exc) from (None if isinstance(exc, HTTPException) else exc)
     return {**m.to_dict(), "summary": m.summary(), "table": m.table(9)}
 
 
@@ -192,7 +225,7 @@ def ptz_move(serial: str, body: MoveBody, request: Request) -> dict[str, Any]:
     except ServiceError:
         raise
     except Exception as exc:
-        raise _err(exc) from exc
+        raise _err(exc) from (None if isinstance(exc, HTTPException) else exc)
 
 
 class WaitBody(BaseModel):
@@ -210,7 +243,7 @@ def ptz_home(serial: str, request: Request, body: WaitBody | None = None) -> dic
     except ServiceError:
         raise
     except Exception as exc:
-        raise _err(exc) from exc
+        raise _err(exc) from (None if isinstance(exc, HTTPException) else exc)
 
 
 class AimBody(BaseModel):
@@ -257,7 +290,7 @@ def ptz_aim(serial: str, body: AimBody, request: Request) -> dict[str, Any]:
     except ServiceError:
         raise
     except Exception as exc:
-        raise _err(exc) from exc
+        raise _err(exc) from (None if isinstance(exc, HTTPException) else exc)
 
 
 class CaptureBody(BaseModel):
@@ -276,7 +309,7 @@ def ptz_capture(serial: str, body: CaptureBody, request: Request) -> dict[str, A
     except ServiceError:
         raise
     except Exception as exc:
-        raise _err(exc) from exc
+        raise _err(exc) from (None if isinstance(exc, HTTPException) else exc)
     status = FrameStatus(int(getattr(frame, "status", FrameStatus.OK)))
     pose_small = {k: pose.get(k) for k in ("pan", "tilt", "zoom", "focus")}
     fm = {k: v for k, v in (frame.meta or {}).items() if isinstance(v, (str, int, float, bool)) or v is None}
@@ -411,6 +444,9 @@ def _plan_view(meta, m, ctl, choice, plan, focus) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             outlines.append(None)
     return {"tiles": len(plan["tiles"]), "seconds": estimate_seconds(m, plan, pose, focus), "zoom": plan["zoom"],
+            "unproven": bool(choice.get("unproven")), "proven_zoom": choice.get("proven_zoom"),
+            "planned_coverage": plan.get("planned_coverage"), "merged": plan.get("merged", 0),
+            "added": plan.get("added", 0),
             "px_per_deg": round(choice["px_per_deg"], 3),
             "px_per_mm": round(choice["px_per_mm"], 4) if choice["px_per_mm"] else None,
             "mosaic_size": [plan["grid"].width, plan["grid"].height], "skipped": plan["skipped"],
@@ -467,7 +503,11 @@ def scour(body: ScourBody, request: Request) -> dict[str, Any]:
                  "coverage": res["coverage"], "sharpness": res["sharpness"], "focus": res["focus"],
                  "registration": {k: v for k, v in res["registration"].items() if k != "pairs"},
                  "estimate_seconds": res["estimate_seconds"], "seconds": res["seconds"], "notes": res["notes"],
-                 "flags": [], "model_calibrated": m.calibrated}
+                 "flags": ["unproven scale"] if choice.get("unproven") else [], "model_calibrated": m.calibrated,
+                 "unproven": bool(choice.get("unproven")), "proven_zoom": choice.get("proven_zoom"),
+                 "plan": {"merged": plan.get("merged", 0), "added": plan.get("added", 0),
+                          "planned_coverage": plan.get("planned_coverage")},
+                 "motion": ctl.motion(), "move_stats": dict(getattr(ctl, "stats", {}) or {})}
         out = svc.save_capture(res["image"], kind="mosaic", user=user["name"], serial=serial, title=title,
                                parent=body.capture_id, px_per_mm=res["px_per_mm"], extra=extra,
                                source={"job": jc.job_id})
@@ -478,7 +518,8 @@ def scour(body: ScourBody, request: Request) -> dict[str, Any]:
                                                         "coverage": res["coverage"], "seconds": res["seconds"]})
         return {"capture_id": out["id"], "tiles": len(res["tiles"]), "px_per_mm": res["px_per_mm"],
                 "coverage": res["coverage"], "sharpness": res["sharpness"], "seconds": res["seconds"],
-                "estimate_seconds": res["estimate_seconds"], "notes": res["notes"], "flags": []}
+                "estimate_seconds": res["estimate_seconds"], "notes": res["notes"], "flags": extra["flags"],
+                "unproven": extra["unproven"], "plan": extra["plan"]}
 
     job = svc.submit("scour", serial, run, user=user["name"],
                      params={"serial": serial, "capture_id": body.capture_id, "detail": body.detail,
@@ -487,4 +528,166 @@ def scour(body: ScourBody, request: Request) -> dict[str, Any]:
                                                            "tiles": view["tiles"], "estimate_s": view["seconds"],
                                                            "detail": body.detail})
     return {"job_id": job.id, "estimate": {"tiles": view["tiles"], "seconds": view["seconds"]},
-            "plan": {k: view[k] for k in ("zoom", "px_per_deg", "px_per_mm", "mosaic_size", "notes", "outlines")}}
+            "plan": {k: view[k] for k in ("zoom", "px_per_deg", "px_per_mm", "mosaic_size", "notes", "outlines",
+                                          "unproven", "planned_coverage", "merged", "added")}}
+
+
+# ------------------------------------------------------------------------------------------------ split links
+# A PTZ camera whose picture and motors come through different doors (lane PTZ2): "Pictures from" any camera,
+# "Moves with" a USB camera's DirectShow controls (works while another program streams it), another camera's controls
+# or a VISCA head. Stored in data_dir/ptz/links.json (clcvision.ptz.split), keyed by the picture camera.
+class LinkBody(BaseModel):
+    picture: str | None = None          # the picture camera (default: the card's camera)
+    controls: str | None = None         # the camera that moves (None / "" / same camera with via "own": no link)
+    via: str = "dshow"                  # dshow | camera | visca | own
+    port: str | None = None             # visca only
+    baud: int = 9600
+    settle_s: float | None = None
+    latency_s: float | None = None
+    reason: str = ""
+
+
+def _link_from_body(svc: Any, serial: str, body: LinkBody) -> tuple[str, dict[str, Any] | None]:
+    from ...ptz import split
+    picture = (body.picture or serial).strip()
+    via = (body.via or "dshow").strip().lower()
+    if svc._record(picture) is None:
+        raise not_found(f"Camera {picture} is not known to this station.")
+    if via == "own" or (not body.controls and via != "visca"):
+        return picture, None
+    if via not in ("dshow", "camera", "visca"):
+        raise ServiceError("bad-link", "Moves with must be own controls, USB controls (dshow), another camera or VISCA.",
+                           "Choose how the camera is moved.")
+    link: dict[str, Any] = {"via": via}
+    if via == "visca":
+        port = (body.port or "").strip().upper()
+        if not port.startswith("COM") or not port[3:].isdigit():
+            raise ServiceError("bad-link", "VISCA needs a serial port such as COM6.", "Type the head's COM port.")
+        link.update({"port": port, "baud": int(body.baud or 9600), "controls": (body.controls or port).strip()})
+    else:
+        ctl = (body.controls or "").strip()
+        rec = svc._record(ctl)
+        if rec is None:
+            raise not_found(f"Camera {ctl} (the one that moves the picture) is not known to this station.")
+        if via == "dshow" and (rec.get("driver_id") or (rec.get("identity") or {}).get("driver_id")) != "uvc":
+            raise ServiceError("bad-link", f"Camera {ctl} is not a USB camera: it has no DirectShow controls.",
+                               "Choose a USB camera, or 'another camera's controls'.")
+        link["controls"] = ctl
+    old = split.link_for(svc.folder, picture) or {}
+    for k in ("settle_s", "latency_s"):
+        v = getattr(body, k)
+        if v is not None:
+            link[k] = max(0.0, min(5.0, float(v)))
+        elif old.get(k) is not None and old.get("controls") == link.get("controls"):
+            link[k] = old[k]
+    link.setdefault("settle_s", 0.9 if via == "dshow" else split.DEFAULT_SETTLE_S)
+    return picture, link
+
+
+@router.post("/api/ptz/{serial}/link")
+def ptz_link_save(serial: str, body: LinkBody, request: Request) -> dict[str, Any]:
+    """Save (or remove) the split link of a camera: engineer and above, audited."""
+    from ...ptz import split
+    user = require_at_least(request, "engineer")
+    svc = _svc(request)
+    picture, link = _link_from_body(svc, serial, body)
+    if svc.active_job(picture):
+        raise ServiceError("ptz-job-running", f"A PTZ job is running on camera {picture}.", "Wait for it, then save.")
+    before = split.link_for(svc.folder, picture)
+    links = split.save_link(svc.folder, picture, link)
+    if picture != serial and link is not None:
+        # the card's camera is the one that moves: its own entry (if any) would fight over the motors
+        cur = links.get(serial)
+        if cur and cur.get("controls") == link.get("controls") and serial != link.get("controls"):
+            links = split.save_link(svc.folder, serial, None)
+    svc.forget(picture)
+    svc.forget(serial)
+    _audit(request, "ptz.link", user["name"], {"camera": serial, "picture": picture, "before": before, "after": link,
+                                               "reason": (body.reason or "")[:200]})
+    return {"picture": picture, "link": link, "links": links}
+
+
+class LinkTestBody(LinkBody):
+    step: float = 3.0                    # pan units to move (a little), then back
+
+
+@router.post("/api/ptz/{serial}/link/test")
+def ptz_link_test(serial: str, body: LinkTestBody, request: Request) -> dict[str, Any]:
+    """Move a little with the proposed (or saved) link, check that the picture follows, move back. Nothing is saved;
+    the camera ends where it started. Engineer and above, audited (the camera moves)."""
+    import base64
+    import time as _t
+
+    import cv2
+
+    from ...ptz import split
+    from ...ptz.control import FeaturePtz
+    from ...ptz.model import measure
+    user = require_at_least(request, "engineer")
+    svc = _svc(request)
+    picture, link = _link_from_body(svc, serial, body)
+    svc.guard(picture)
+    if link is not None:
+        svc.guard(str(link.get("controls") or picture))
+    t0 = _t.perf_counter()
+    try:
+        if link is None:
+            ctl = svc.control(picture)
+        else:
+            ctl = split.split_control(svc, picture, link)
+        if not isinstance(ctl, FeaturePtz):
+            raise PtzError("this camera cannot be moved")
+        rng = ctl.ranges()
+        if not rng.get("pan") and not rng.get("tilt"):
+            raise PtzError("the device that moves this picture has no pan or tilt")
+        axis = "pan" if rng.get("pan") else "tilt"
+        start = ctl.pose()
+        if link is not None:
+            ctl.set_motion({"delay_s": float(link.get("settle_s", 0.9)), "readback": "echo" if link.get("via") == "dshow" else None})
+        step = max(1.0, min(10.0, abs(float(body.step or 3.0))))
+        here = float(start.get(axis) or 0.0)
+        r = rng[axis]
+        to = here + step if here + step <= r["max"] else here - step
+        f0, _ = ctl.stable_frame(3)
+        t_cmd = _t.perf_counter()
+        res = ctl.move(**{axis: to}, timeout_s=8.0)
+        moved_s = _t.perf_counter() - t_cmd
+        f1, _ = ctl.stable_frame(3)
+        back = ctl.move(**{axis: here}, timeout_s=8.0)
+        f2, _ = ctl.stable_frame(3)
+    except ServiceError:
+        raise
+    except Exception as exc:
+        raise _err(exc) from (None if isinstance(exc, HTTPException) else exc)
+
+    def small(img: Any) -> str:
+        h, w = img.shape[:2]
+        s = 320.0 / max(w, 1)
+        im = cv2.resize(img, (320, max(1, int(round(h * s)))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 70])
+        return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii") if ok else ""
+
+    a, b, c = f0.image, f1.image, f2.image
+    dx, dy, resp = measure(a, b, 0.6)
+    bx, by, rback = measure(a, c, 0.6)
+    shift = math.hypot(dx, dy)
+    back_px = math.hypot(bx, by)
+    follows = resp >= 0.05 and shift >= 3.0
+    returned = rback >= 0.05 and back_px <= max(4.0, 0.25 * shift)
+    if follows and returned:
+        verdict, text = "ok", (f"The picture followed: it moved {shift:.0f} px for {abs(to - here):g} {axis} units and "
+                               f"came back to within {back_px:.0f} px.")
+    elif not follows:
+        verdict, text = "ng", ("The picture did not follow the move: these pictures do not come from the camera that "
+                               "moved, or the picture source has stopped. Check 'Pictures from' and 'Moves with'.")
+    else:
+        verdict, text = "warn", (f"The picture followed ({shift:.0f} px) but did not come back to the start view "
+                                 f"({back_px:.0f} px off): the head may slip, or the scene changed.")
+    out = {"verdict": verdict, "text": text, "picture": picture, "link": link, "axis": axis, "from": here, "to": to,
+           "shift_px": [round(dx, 1), round(dy, 1)], "response": round(resp, 3), "back_px": round(back_px, 1),
+           "back_response": round(rback, 3), "settled": [res.settled, back.settled], "move_s": round(moved_s, 2),
+           "seconds": round(_t.perf_counter() - t0, 2), "motion": ctl.motion(),
+           "before": small(a), "after": small(b), "back": small(c)}
+    _audit(request, "ptz.link_test", user["name"], {k: out[k] for k in ("picture", "link", "verdict", "shift_px",
+                                                                       "back_px", "seconds")} | {"camera": serial})
+    return out

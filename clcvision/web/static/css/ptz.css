@@ -24,3 +24,13 @@
 .ptz-bar > span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
 .ptz-status:empty { display: none; }
 @media (max-width: 520px) { .ptz-controls { grid-template-columns: 1fr; } }
+/* Split link dialog (lane PTZ2): pictures from / moves with */
+.ptz-link-dlg { width: min(760px, 96vw); }
+.ptz-link .ptz-link-sel { width: 100%; min-width: 0; }
+.ptz-link .ptz-link-port { width: 10em; }
+.ptz-link-result:empty { display: none; }
+.ptz-link-result { display: flex; flex-direction: column; gap: 6px; }
+.ptz-link-figs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.ptz-link-fig { margin: 0; min-width: 0; }
+.ptz-link-fig img { width: 100%; display: block; border-radius: calc(var(--radius) - 2px); border: 1px solid var(--line); background: var(--panel-2); }
+@media (max-width: 520px) { .ptz-link-figs { grid-template-columns: 1fr; } }

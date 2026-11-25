@@ -35,13 +35,26 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .control import FeaturePtz, PtzError
+from .control import (
+    ECHO_TOL,
+    STILL_FRAMES,
+    STILL_LEVEL,
+    FeaturePtz,
+    PtzError,
+    change,
+    thumbnail,
+)
 from .geometry import RAD, View, focal_from_hfov, hfov_from_focal
 from .stitch import phase_shift
 
 MODEL_VERSION = 1
 STEP_FRACTION = 0.12        # calibration steps move the picture by about this fraction of its width
 MIN_RESPONSE = 0.05
+DARK_LEVEL = 25.0           # mean grey level below which a skipped zoom level is reported as "too dark"
+RATIO_SLACK = 1.6           # a measured zoom step may differ from the prior lens curve's step by at most this factor
+STRONG_RESPONSE = 0.25      # both matches at least this good: the level's f_tilt / f_pan counts towards the tilt scale
+PAN_PREFERRED = 0.5         # the pan fit is used unless its match is below this fraction of the tilt match
+LEVEL_RESPONSE = 0.1        # a zoom level counts only when at least one of its two matches reaches this
 
 
 def _now() -> str:
@@ -84,6 +97,8 @@ class PtzModel:
     # the part of each axis range that shows the scene (camera units); a panorama of "the full range" stays inside it.
     # The HD Camera's own base fills the picture below tilt about -50 (lane PTZ, 2026-11-25).
     usable: dict[str, list[float]] = field(default_factory=dict)
+    proven_zoom: float | None = None            # the longest zoom calibration really measured (None: not calibrated)
+    motion: dict[str, Any] = field(default_factory=dict)    # {"readback": "live"|"echo", "delay_s", "settle_s", ...}
 
     # ------------------------------------------------------------------ optics
     def zrange(self) -> tuple[float, float]:
@@ -191,7 +206,24 @@ class PtzModel:
                 "backlash": {"pan": round(self.backlash_pan, 3), "tilt": round(self.backlash_tilt, 3),
                              "focus": self.backlash_focus},
                 "settle": {k: round(v, 3) for k, v in self.settle.items()},
-                "validation": self.validation, "panorama": self.panorama, "notes": list(self.notes)}
+                "validation": self.validation, "panorama": self.panorama, "notes": list(self.notes),
+                "proven_zoom": self.proven_zoom, "tele_proven": self.tele_proven(),
+                "motion": {k: v for k, v in (self.motion or {}).items() if k != "moves"}}
+
+    def tele_proven(self) -> bool | None:
+        """True when calibration measured the longest zoom; None before any calibration."""
+        if not self.calibrated or self.proven_zoom is None:
+            return None
+        _zlo, zhi = self.zrange()
+        step = float((self.ranges.get("zoom") or {}).get("step") or 1)
+        return self.proven_zoom >= zhi - step
+
+    def proven(self, zoom: float | None) -> bool:
+        """Is the scale at this zoom measured (or interpolated between measured zooms)?"""
+        if zoom is None or self.proven_zoom is None or not self.calibrated:
+            return bool(self.calibrated)
+        step = float((self.ranges.get("zoom") or {}).get("step") or 1)
+        return float(zoom) <= self.proven_zoom + step
 
     def table(self, n: int = 9) -> list[dict[str, Any]]:
         zlo, zhi = self.zrange()
@@ -240,7 +272,10 @@ KNOWN = {
     "valuehd": {"hfov0": 57.0, "mag_max": 7.7, "zoom_max": 16384.0, "backlash_focus": 200.0,
                 "settle": {"base_ms": 700.0, "per_deg_ms": 30.0, "per_zoom_ms": 0.24},
                 # below tilt -50 the camera looks at its own base (real HD Camera panoramas, lane PTZ 2026-11-25)
-                "usable": {"tilt": [-50.0, 90.0]}},
+                "usable": {"tilt": [-50.0, 90.0]},
+                # over DirectShow its Pan/Tilt read-back echoes the command (5/3-deg grid) and the picture starts
+                # moving 0.6-0.9 s after a command (lane PTZREAL, 2026-11-25)
+                "motion": {"readback": "echo", "delay_s": 0.9}},
 }
 
 
@@ -305,6 +340,9 @@ def default_model(serial: str, ranges: dict[str, Any], width: int, height: int, 
         m.backlash_focus = prof["backlash_focus"]
         m.settle = dict(prof["settle"])
         m.usable = {k: list(v) for k, v in (prof.get("usable") or {}).items()}
+    low = f"{name} {serial}".lower()
+    if prof and "ptzsim" not in low and "simulator" not in low and prof.get("motion"):
+        m.motion = {**prof["motion"], "source": "known camera type (not measured)"}
     m.notes.append("Not calibrated yet: field of view and aim are estimates. Run Calibrate (about 1-2 minutes).")
     return m
 
@@ -382,10 +420,115 @@ def _fit_f(meas: float, f0: float, axis: str, pose: tuple[float, float], step: f
     return f
 
 
+# ------------------------------------------------------------------------------------------------ motion timing
+MOVE_PROBE_S = 8.0
+
+
+def _quiet(ptz: FeaturePtz, max_s: float = 6.0) -> tuple[np.ndarray, float]:
+    """Wait (bounded) until two consecutive frames agree; returns the last thumbnail and the frame-to-frame change."""
+    t_end = time.time() + max_s
+    prev = thumbnail(ptz.grab().image)
+    while True:
+        th = thumbnail(ptz.grab().image)
+        c = change(th, prev)
+        prev = th
+        if c < STILL_LEVEL or time.time() > t_end:
+            return th, c
+
+
+def time_move(ptz: FeaturePtz, *, timeout_s: float = MOVE_PROBE_S, **target_kw: Any) -> dict[str, Any]:
+    """Time one move from the pictures: when the picture starts to change after the command (delay), when it is still
+    again, and when the read-back first reports the target. A read-back on target before the picture has moved (or
+    long before it is still) is an echo of the command, not the motor position."""
+    ref, noise = _quiet(ptz)
+    thr = max(2.5, 4.0 * noise + 0.5)                 # change against the reference that means "the picture moved"
+    still_level = max(STILL_LEVEL, 2.0 * noise + 0.3)
+    t_cmd = time.time()
+    target = ptz.command(**target_kw)
+    pose_at = start_at = still_at = None
+    prev: np.ndarray | None = None
+    still = reads = frames = 0
+    while time.time() - t_cmd < timeout_s:
+        if pose_at is None and reads < 30:          # the read-back first: it must not wait behind a frame
+            reads += 1
+            p = ptz.pose()
+            axes = [a for a in ("pan", "tilt") if a in target]
+            if axes and all(p.get(a) is not None and abs(float(p[a]) - float(target[a])) <= ECHO_TOL for a in axes):
+                pose_at = time.time() - t_cmd
+        fr = ptz.grab()
+        frames += 1
+        taken = ptz.frame_taken(fr) - t_cmd
+        th = thumbnail(fr.image)
+        if start_at is None:
+            if change(th, ref) > thr:
+                start_at = max(0.0, taken)
+        elif prev is not None:
+            still = still + 1 if change(th, prev) < still_level else 0
+            if still >= STILL_FRAMES:
+                still_at = taken
+                break
+        prev = th
+    if pose_at is None or start_at is None:
+        readback = None
+    elif pose_at < start_at or pose_at < (still_at if still_at is not None else timeout_s) - 0.3:
+        readback = "echo"
+    else:
+        readback = "live"
+    return {"target": target, "delay_s": None if start_at is None else round(start_at, 3),
+            "still_s": None if still_at is None else round(still_at, 3),
+            "readback_on_target_s": None if pose_at is None else round(pose_at, 3), "readback": readback,
+            "noise": round(noise, 3), "frames": frames}
+
+
+def probe_motion(ptz: FeaturePtz, pan: float, tilt: float, step_pan: float, step_tilt: float,
+                 say: Callable[[str], None] = lambda s: None) -> dict[str, Any]:
+    """Measure the command-to-motion delay, the settle time and the read-back kind with a few small moves around
+    (pan, tilt); leaves the camera at (pan, tilt) and the result applied to ptz."""
+    moves = [{"pan": pan + step_pan}, {"pan": pan}, {"tilt": tilt + step_tilt}, {"tilt": tilt}]
+    # a split link holds back frames taken before its settle time: off while timing, or the probe measures the link
+    split_settle = getattr(ptz.backend, "settle_s", None)
+    saved_delay = ptz.delay_s
+    if split_settle is not None:
+        ptz.backend.settle_s = 0.0
+    ptz.delay_s = 0.0
+    try:
+        out = [time_move(ptz, **m) for m in moves]
+    finally:
+        if split_settle is not None:
+            ptz.backend.settle_s = split_settle
+        ptz.delay_s = saved_delay
+    delays = [m["delay_s"] for m in out if m["delay_s"] is not None]
+    stills = [m["still_s"] for m in out if m["still_s"] is not None]
+    kinds = [m["readback"] for m in out if m["readback"]]
+    res: dict[str, Any] = {"moves": out}
+    if kinds:
+        res["readback"] = "echo" if kinds.count("echo") > kinds.count("live") else "live"
+    if delays:
+        res["delay_s"] = round(max(delays) + 0.05, 3)        # the slowest start seen, plus one frame of margin
+        res["delay_median_s"] = round(float(np.median(delays)), 3)
+    if stills:
+        res["settle_s"] = round(float(np.median(stills)), 3)
+        res["settle_max_s"] = round(max(stills), 3)
+    res["measured"] = _now()
+    ptz.set_motion(res)
+    if split_settle is not None and res.get("delay_s") is not None:
+        ptz.backend.settle_s = float(res["delay_s"])
+    say(f"motion: read-back {res.get('readback') or 'unknown'}, picture moves {res.get('delay_median_s', '-')} s after "
+        f"a command (wait {res.get('delay_s', '-')} s), still after {res.get('settle_s', '-')} s")
+    return res
+
+
+# ------------------------------------------------------------------------------------------------ calibration
 def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[float, float] | None = None,
               progress: Callable[[float, str], None] | None = None, log: Callable[[str], None] | None = None,
               check: Callable[[], None] | None = None, user: str = "", timeout_s: float = 15.0) -> PtzModel:
-    """Measure the extents model of a PTZ camera (see the module text). Leaves the camera where it started."""
+    """Measure the extents model of a PTZ camera (see the module text). Leaves the camera where it started.
+
+    2026-11-25 (lane PTZ2, from the real HD Camera): first times a few small moves (command-to-motion delay, settle
+    time, live or echo read-back) so every later move settles on the picture; fits the tilt scale separately from the
+    pan scale (a tilt unit need not be a pan unit: the aspect of the two fitted focal lengths); a zoom level whose
+    picture match is weak (too dark, too plain, too blurred) is left out instead of being extrapolated from noise, and
+    the model records the longest zoom it really measured (proven_zoom), so "finest" can say it is unproven."""
     say = log or (lambda s: None)
     prog = progress or (lambda f, t: None)
     chk = check or (lambda: None)
@@ -415,10 +558,18 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
     last = {"pan": start["pan"], "tilt": start["tilt"], "zoom": start.get("zoom") or 0.0}
     unsettled = 0
 
+    zoom_now: list[float | None] = [None]       # the level's zoom: sent with every move (a camera whose owner
+    settled_ok: list[bool] = [True]              # re-applied its own view meanwhile is put back, and checked)
+
     def mv(**kw: Any) -> np.ndarray:
         nonlocal unsettled
         chk()
+        if kw.get("zoom") is not None:
+            zoom_now[0] = kw["zoom"]
+        elif zoom_now[0] is not None:
+            kw["zoom"] = zoom_now[0]
         res = ptz.move(**kw, timeout_s=timeout_s)
+        settled_ok[0] = settled_ok[0] and res.settled
         d_deg = math.hypot(kw.get("pan", last["pan"]) - last["pan"], kw.get("tilt", last["tilt"]) - last["tilt"])
         d_zoom = abs((kw.get("zoom") if kw.get("zoom") is not None else last["zoom"]) - last["zoom"])
         for k in ("pan", "tilt", "zoom"):
@@ -432,17 +583,32 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
         frame, _ = ptz.stable_frame(4)
         return frame.image
 
+    # 1. how this head moves: delay before the picture moves, settle time, live or echo read-back
+    prog(0.0, "Timing the camera's moves")
+    zkw0 = {"zoom": widest} if widest is not None else {}
+    mv(pan=p0, tilt=t0, **zkw0)
+    s_probe = max(pr["step"], min(step_w, round(0.08 * w / max(model.ppd(widest), 1e-6))))
+    try:
+        motion = probe_motion(ptz, p0, t0, s_probe, s_probe, say)
+    except PtzError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - timing is an improvement, not a requirement
+        say(f"could not time the camera's moves: {exc}")
+        motion = {}
+
     levels_out: list[dict[str, Any]] = []
     signs = {"pan": 0, "tilt": 0}
     ratio_fix = 1.0
     prev: tuple[np.ndarray, float, float, float] | None = None      # (A image, f, bore_pan, bore_tilt)
-    bl_pan: list[tuple[float, float]] = []
+    bl_pan: list[tuple[float, float]] = []          # (backlash in degrees, px per degree)
     bl_tilt: list[tuple[float, float]] = []
+    aspects: list[float] = []
     points: list[ZoomPoint] = []
+    skipped: list[dict[str, Any]] = []
     n_total = len(zooms) + 1
     for li, z in enumerate(zooms):
         chk()
-        prog(li / n_total, f"Measuring zoom {z if z is not None else '-'} ({li + 1} of {len(zooms)})")
+        prog((li + 0.3) / n_total, f"Measuring zoom {z if z is not None else '-'} ({li + 1} of {len(zooms)})")
         f_est = model.f(z) * ratio_fix
         ppu = f_est * RAD * abs(model.pan_deg_per_unit)
         s = max(pr["step"], round(STEP_FRACTION * w / ppu / pr["step"]) * pr["step"])
@@ -462,25 +628,62 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
         cr = crop_for(hfov_from_focal(w, f_est))
         bx, by, rb = measure(a, b, cr)
         dx, dy, rd = measure(a, d, cr)
-        ex, ey, re_ = measure(a, e, cr)
-        fx, fy, rf = measure(e, fimg, cr)
-        if rb < MIN_RESPONSE or rd < MIN_RESPONSE:
-            say(f"zoom {z}: weak picture match (responses {rb:.3f}, {rd:.3f}); point the camera at a textured area")
+        _ex, ey, re_ = measure(a, e, cr)
+        fx, _fy, rf = measure(e, fimg, cr)
+        brightness = float(np.mean(a))
+        lvl: dict[str, Any] = {"zoom": z, "step": [s, st], "shift_pan_px": [round(bx, 2), round(by, 2)],
+                               "shift_tilt_px": [round(dx, 2), round(dy, 2)], "responses": [round(rb, 3), round(rd, 3)],
+                               "brightness": round(brightness, 1)}
+        pan_ok, tilt_ok = rb >= MIN_RESPONSE, rd >= MIN_RESPONSE
+        if max(rb, rd) < LEVEL_RESPONSE:            # a dark or plain picture can match noise a little: not a level
+            pan_ok = tilt_ok = False
+        if not pan_ok and not tilt_ok:
+            why = "too dark" if brightness < DARK_LEVEL else "picture match too weak"
+            say(f"zoom {z}: {why} (responses {rb:.3f}, {rd:.3f}); left out - the scale here is not measured")
+            lvl["skipped"] = why
+            skipped.append({"zoom": z, "why": why, "responses": [round(rb, 3), round(rd, 3)]})
+            levels_out.append(lvl)
+            continue
         if signs["pan"] == 0:
-            signs["pan"] = -1 if bx > 0 else 1
-            signs["tilt"] = 1 if dy > 0 else -1
+            signs["pan"] = (-1 if bx > 0 else 1) if pan_ok else 1
+            signs["tilt"] = (1 if dy > 0 else -1) if tilt_ok else 1
             model.pan_deg_per_unit = abs(model.pan_deg_per_unit) * signs["pan"]
             model.tilt_deg_per_unit = abs(model.tilt_deg_per_unit) * signs["tilt"]
         f_pan = _fit_f(bx, f_est, "pan", (p0, t0), s, model, w, h, cr)
         f_tilt = _fit_f(dy, f_est, "tilt", (p0, t0), st, model, w, h, cr)
-        good = [f for f, r in ((f_pan, rb), (f_tilt, rd)) if r >= MIN_RESPONSE]
-        f_z = float(np.mean(good)) if good else f_est
+        if pan_ok and tilt_ok and min(rb, rd) >= STRONG_RESPONSE:
+            aspects.append(f_tilt / max(f_pan, 1e-9))
+        k_now = float(np.median(aspects)) if aspects else 1.0
+        # both axes measure the same lens: pan (the wider, more precise step) unless its pictures matched much worse
+        # than the tilt ones (the real HD Camera at zoom 12288: pan 0.157 against tilt 0.816, and the pan fit was
+        # 10 % off); the tilt fit counts through the tilt scale measured at the levels where both matched well
+        if pan_ok and (not tilt_ok or not aspects or rb >= STRONG_RESPONSE or rb >= PAN_PREFERRED * rd):
+            f_z, f_from = f_pan, "pan"
+        else:
+            f_z, f_from = f_tilt / k_now, "tilt"
+        lvl["f_from"] = f_from
+        # the lens curve can be off, but not by a factor: a step ratio far from the prior's is a bad match
+        expect = (model.f(z) / max(model.f(points[-1].zoom), 1e-9)) if points and z is not None else None
+        ratio = (f_z / points[-1].f_px) if points else None
+        if expect and ratio and not (expect / RATIO_SLACK <= ratio <= expect * RATIO_SLACK):
+            say(f"zoom {z}: measured scale {f_z:.0f} px is {ratio:.2f}x the previous level (lens curve: "
+                f"{expect:.2f}x) - a bad match, left out")
+            lvl["skipped"] = f"scale step {ratio:.2f}x against {expect:.2f}x expected (bad match)"
+            skipped.append({"zoom": z, "why": lvl["skipped"], "responses": [round(rb, 3), round(rd, 3)]})
+            levels_out.append(lvl)
+            continue
+        if points and z is not None and z > points[-1].zoom and f_z < points[-1].f_px * 1.02:
+            say(f"zoom {z}: measured scale {f_z:.0f} px is not above the previous level's - left out")
+            lvl["skipped"] = "scale not above the previous zoom (bad match)"
+            skipped.append({"zoom": z, "why": lvl["skipped"], "responses": [round(rb, 3), round(rd, 3)]})
+            levels_out.append(lvl)
+            continue
         ratio_fix = f_z / max(model.f(z), 1e-9)
         ppu_z = f_z * RAD
         if re_ >= MIN_RESPONSE:
-            bl_tilt.append((abs(ey) / ppu_z / abs(model.tilt_deg_per_unit), ppu_z))
+            bl_tilt.append((abs(ey) / ppu_z, ppu_z))
         if rf >= MIN_RESPONSE:
-            bl_pan.append((abs(fx) / ppu_z / abs(model.pan_deg_per_unit), ppu_z))
+            bl_pan.append((abs(fx) / ppu_z, ppu_z))
         bore_p = bore_t = 0.0
         chain: dict[str, Any] = {}
         if prev is not None:
@@ -491,7 +694,6 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
             x0, y0 = (w - sw) // 2, (h - sh) // 2
             crop = a_prev[y0:y0 + sh, x0:x0 + sw]
             ox, oy, ro = phase_shift(crop, small)
-            # where the new optical axis points, in the previous picture: its centre content sits at -offset
             px = (x0 + (sw - 1) / 2.0) - ox
             py = (y0 + (sh - 1) / 2.0) - oy
             vprev = View(w, h, f_prev, 0.0, 0.0)
@@ -505,39 +707,64 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
             chain = {"ratio": round(r, 4), "offset_px": [round(ox, 2), round(oy, 2)], "response": round(ro, 3)}
         points.append(ZoomPoint(float(z if z is not None else 0.0), f_z, bore_p, bore_t))
         prev = (a, f_z, bore_p, bore_t)
-        levels_out.append({"zoom": z, "step": [s, st], "shift_pan_px": [round(bx, 2), round(by, 2)],
-                           "shift_tilt_px": [round(dx, 2), round(dy, 2)], "responses": [round(rb, 3), round(rd, 3)],
-                           "f_pan": round(f_pan, 2), "f_tilt": round(f_tilt, 2), "f": round(f_z, 2),
-                           "hfov": round(hfov_from_focal(w, f_z), 3), "aspect_check": round(f_tilt / max(f_pan, 1e-9), 4),
-                           "backlash_px": {"pan": round(fx, 2), "tilt": round(ey, 2)}, "zoom_chain": chain})
+        lvl.update({"f_pan": round(f_pan, 2), "f_tilt": round(f_tilt, 2), "f": round(f_z, 2),
+                    "hfov": round(hfov_from_focal(w, f_z), 3), "aspect_check": round(f_tilt / max(f_pan, 1e-9), 4),
+                    "backlash_px": {"pan": round(fx, 2), "tilt": round(ey, 2)}, "zoom_chain": chain})
+        levels_out.append(lvl)
         say(f"zoom {z}: hfov {hfov_from_focal(w, f_z):.2f} deg, {ppu_z:.2f} px/deg")
+    if not points:
+        raise PtzError("No zoom level gave a usable picture match: point the camera at a lit, textured area "
+                       "(not a plain wall) and calibrate again.")
     model.points = points
+    # the tilt scale: f_tilt was fitted with the old tilt unit, so a tilt unit is (f_tilt / f_pan) old units
+    tilt_scale = float(np.median(aspects)) if aspects else 1.0
+    if aspects and abs(tilt_scale - 1.0) > 0.01:
+        model.tilt_deg_per_unit = model.tilt_deg_per_unit * tilt_scale
+        say(f"tilt scale: {abs(model.tilt_deg_per_unit):.4f} deg per tilt unit (pan {abs(model.pan_deg_per_unit):.4f})")
 
-    def pick(vals: list[tuple[float, float]]) -> float:
+    def pick(vals: list[tuple[float, float]], dpu: float) -> float:
         if not vals:
             return 0.0
         vals = sorted(vals, key=lambda v: v[1])[len(vals) // 2:]       # the most zoomed-in half: most px per unit
-        return float(np.median([v[0] for v in vals]))
+        return float(np.median([v[0] for v in vals])) / max(abs(dpu), 1e-9)
 
-    model.backlash_pan, model.backlash_tilt = pick(bl_pan), pick(bl_tilt)
-    # validation at an intermediate zoom the table did not measure
+    model.backlash_pan, model.backlash_tilt = pick(bl_pan, model.pan_deg_per_unit), pick(bl_tilt, model.tilt_deg_per_unit)
+    model.proven_zoom = max(p.zoom for p in points) if zr else None
+    # validation at an intermediate zoom the table did not measure (pan and tilt)
     validation: dict[str, Any] = {}
-    if zr and len(zooms) >= 2:
+    good_z = [p.zoom for p in sorted(points, key=lambda p: p.zoom)]
+    if zr and len(good_z) >= 2:
         prog(len(zooms) / n_total, "Checking the model at an intermediate zoom")
-        zv = float(round(((zooms[0] or 0) + (zooms[1] or 0)) / 2.0))
-        sv = max(pr["step"], round(STEP_FRACTION * w / (model.ppd(zv) * abs(model.pan_deg_per_unit)) / pr["step"]) * pr["step"])
-        mv(pan=p0 - sv, tilt=t0 - sv, zoom=zv)
-        if af:
-            ptz.autofocus_frame()
-        a = mv(pan=p0, tilt=t0)
-        b = mv(pan=p0 + sv)
+        zv = float(round((good_z[0] + good_z[1]) / 2.0))
+        ppu_v = model.ppd(zv)
+        sv = max(pr["step"], round(STEP_FRACTION * w / (ppu_v * abs(model.pan_deg_per_unit)) / pr["step"]) * pr["step"])
+        svt = max(tr["step"], round(STEP_FRACTION * h / (ppu_v * abs(model.tilt_deg_per_unit)) / tr["step"]) * tr["step"])
+        for _attempt in range(2):          # a check pose the camera did not reach is taken again, once
+            settled_ok[0] = True
+            mv(pan=p0 - sv, tilt=t0 - svt, zoom=zv)
+            if af:
+                ptz.autofocus_frame()
+            a = mv(pan=p0, tilt=t0)
+            b = mv(pan=p0 + sv)
+            d = mv(pan=p0, tilt=t0 + svt)
+            if settled_ok[0]:
+                break
+            say("the check moves did not all settle: checking again")
         cr = crop_for(model.hfov(zv))
         bx, _, rb = measure(a, b, cr)
+        _, dy, rd = measure(a, d, cr)
         f_meas = _fit_f(bx, model.f(zv), "pan", (p0, t0), sv, model, w, h, cr)
+        f_meas_t = _fit_f(dy, model.f(zv), "tilt", (p0, t0), svt, model, w, h, cr)
         err = (model.f(zv) - f_meas) / f_meas * 100.0
+        err_t = (model.f(zv) - f_meas_t) / f_meas_t * 100.0
         validation = {"zoom": zv, "predicted_px_per_deg": round(model.ppd(zv), 3),
                       "measured_px_per_deg": round(f_meas * RAD, 3), "error_pct": round(err, 2),
-                      "response": round(rb, 3), "ok": abs(err) < 3.0 and rb >= MIN_RESPONSE}
+                      "tilt_measured_px_per_deg": round(f_meas_t * RAD, 3), "tilt_error_pct": round(err_t, 2),
+                      "response": round(rb, 3), "tilt_response": round(rd, 3),
+                      "ok": abs(err) < 3.0 and rb >= MIN_RESPONSE and (rd < MIN_RESPONSE or abs(err_t) < 3.0)}
+        if not settled_ok[0]:
+            # pictures of a camera that had not arrived say nothing about the model: not a failed check
+            validation.update({"ok": None, "not_measured": "the camera did not settle at the check pose twice"})
     # settle-time model
     if len(samples) >= 3:
         arr = np.array(samples)
@@ -554,13 +781,22 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
         ptz.move(**back, timeout_s=timeout_s)
     except Exception as exc:  # noqa: BLE001 - the model is still good
         say(f"could not return to the start position: {exc}")
+    model.motion = {k: v for k, v in motion.items() if k != "moves"}
+    model.motion["moves"] = [{k: m.get(k) for k in ("delay_s", "still_s", "readback_on_target_s", "readback")}
+                             for m in motion.get("moves", [])]
     model.validation = validation
     model.calibration = {"levels": levels_out, "base": [p0, t0], "unsettled_moves": unsettled,
-                         "seconds": round(time.perf_counter() - t_start, 1), "moves": len(samples) + unsettled}
+                         "seconds": round(time.perf_counter() - t_start, 1), "moves": len(samples) + unsettled,
+                         "skipped": skipped, "tilt_scale": round(tilt_scale, 4), "aspects": [round(x, 4) for x in aspects],
+                         "move_stats": dict(getattr(ptz, "stats", {}) or {})}
     model.calibrated = _now()
     model.user = user
     model.source = "calibration"
-    model.notes = [n for n in model.notes if not n.startswith("Not calibrated")]
-    if validation and not validation.get("ok"):
+    model.notes = [n for n in model.notes if not n.startswith(("Not calibrated", "Validation", "The longest zoom"))]
+    _zlo, zhi = model.zrange()
+    if zr and model.proven_zoom is not None and model.proven_zoom < zhi - (zr.get("step") or 1):
+        model.notes.append(f"The longest zoom could not be measured (zoom {zhi:g}: {skipped[-1]['why'] if skipped else 'not measured'}): "
+                           f"the scale beyond zoom {model.proven_zoom:g} is an estimate, so 'finest' detail is unproven.")
+    if validation and validation.get("ok") is False:
         model.notes.append("Validation was outside 3 %: check that the camera looked at a textured, still scene.")
     return model

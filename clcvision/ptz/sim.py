@@ -68,6 +68,12 @@ class SimOptics:
     pan_range: tuple[int, int] = (-170, 170)
     tilt_range: tuple[int, int] = (-90, 90)
     focus_range: tuple[int, int] = (0, 16383)
+    # like the real HD Camera (2026-11-25, lane PTZ2; see real_like()): a tilt unit is not a pan unit, the Pan/Tilt
+    # read-back is an echo of the command on a coarse grid, and the longest zooms are dark
+    tilt_unit: float = 1.0              # degrees per tilt unit (the real head: about 0.88)
+    echo_grid: float | None = None      # Pan/Tilt read-back = the command rounded to this grid (units); None = live
+    dark_zoom: float | None = None      # above this zoom the picture gets darker ...
+    dark_floor: float = 0.12            # ... down to this brightness factor at zoom_max (plus some extra blur)
 
     def mag(self, zoom: float) -> float:
         k = math.log(self.mag_max) / self.zoom_max
@@ -79,6 +85,12 @@ class SimOptics:
     def boresight(self, zoom: float) -> tuple[float, float]:
         t = min(max(zoom, 0.0), self.zoom_max) / self.zoom_max
         return self.bore_pan * t, self.bore_tilt * t
+
+    def brightness(self, zoom: float) -> float:
+        if self.dark_zoom is None or zoom <= self.dark_zoom:
+            return 1.0
+        t = min(1.0, (zoom - self.dark_zoom) / max(self.zoom_max - self.dark_zoom, 1.0))
+        return 1.0 - (1.0 - self.dark_floor) * t
 
     def sharp_focus(self, zoom: float) -> float:
         """The focus value that is sharp at this zoom (scene distance fixed): high at wide angle, low zoomed in."""
@@ -137,6 +149,18 @@ class _Axis:
 
     def velocity(self, now: float) -> float:
         return self.speed * self.dir if self.t0 < now < self.arrived else 0.0
+
+
+def real_like(width: int = 1280, height: int = 720, *, latency: float = 0.75, **over: Any) -> tuple[SimOptics, SimMotion]:
+    """Optics and motion of the simulator configured like the real ValueHD HD Camera (measured 2026-11-25, lane
+    PTZREAL): Pan/Tilt read-back is an echo of the command on a 5/3-degree grid, the picture starts moving 0.6-0.9 s
+    after a command, a tilt unit is about 12 % smaller than a pan unit, and the longest zoom is too dark to measure."""
+    optics = SimOptics(width=width, height=height, tilt_unit=0.88, echo_grid=5.0 / 3.0, dark_zoom=12800.0,
+                       dark_floor=0.03)
+    motion = SimMotion(latency=latency)
+    for k, v in over.items():
+        setattr(optics if hasattr(optics, k) else motion, k, v)
+    return optics, motion
 
 
 # ------------------------------------------------------------------------------------------------ scene
@@ -441,11 +465,19 @@ class SimCamera:
         ax.t0 = ax.arrived = -1e9
 
     def reported(self) -> dict[str, Any]:
-        """What the camera reports: live integer motor positions (like the ValueHD)."""
+        """What the camera reports: live integer motor positions, or (echo_grid) the last command rounded to the
+        camera's internal grid, whatever the motors are doing (the real HD Camera over DirectShow)."""
         with self._lock:
             t = self.now()
             self._advance_af(t)
-            return {"pan": int(round(self.pan.at(t))), "tilt": int(round(self.tilt.at(t))),
+            g = self.optics.echo_grid
+            if g:
+                # like the real head: -21 reads -20, -23 reads -22 (grid steps truncated toward zero)
+                pan = int(round(int(self.pan.target / g) * g))
+                tilt = int(round(int(self.tilt.target / g) * g))
+            else:
+                pan, tilt = int(round(self.pan.at(t))), int(round(self.tilt.at(t)))
+            return {"pan": pan, "tilt": tilt,
                     "zoom": int(round(self.zoom.at(t))), "focus": int(round(self.focus.at(t))),
                     "autofocus": self.autofocus}
 
@@ -464,6 +496,8 @@ class SimCamera:
             out: dict[str, float] = {}
             for name, ax, b in (("pan", self.pan, o.backlash_pan), ("tilt", self.tilt, o.backlash_tilt)):
                 p = ax.at(t) - b / 2.0 * ax.dir
+                if name == "tilt":
+                    p *= o.tilt_unit
                 since = t - ax.arrived
                 if 0.0 <= since < 6 * m.wobble_tau and abs(ax.target - ax.p0) > 0.5:
                     p += m.wobble * math.exp(-since / m.wobble_tau) * math.sin(2 * math.pi * 6.0 * since)
@@ -507,15 +541,21 @@ class SimCamera:
         sigma = math.hypot(sigma, min(15.0, 0.25 * phys["speed"] * v.px_per_deg / 60.0))
         if phys["zoom_speed"] > 0:
             sigma = math.hypot(sigma, 2.0)
+        bright = o.brightness(phys["zoom"])
+        if bright < 1.0:
+            sigma = math.hypot(sigma, 6.0 * (1.0 - bright))
         sigma = min(sigma, 12.0)
         if sigma > 0.3:
             img = cv2.GaussianBlur(img, (0, 0), sigma)
+        if bright < 1.0:
+            img = (img.astype(np.float32) * np.float32(bright)).astype(np.uint8)
         if o.noise > 0:     # fresh noise every frame (a fixed pattern would correlate between frames)
             n = np.random.default_rng(noise_seed).standard_normal(img.shape[:2], dtype=np.float32) * np.float32(o.noise)
             img = np.clip(img.astype(np.float32) + n[..., None], 0, 255).astype(np.uint8)
         self.renders_ms.append((time.perf_counter() - t0) * 1000.0)
         del self.renders_ms[:-50]
-        return img, {"seq": seq, **rep}, phys
+        return img, {"seq": seq, **rep, "truth": {"pan": round(phys["pan"], 4), "tilt": round(phys["tilt"], 4),
+                                                  "zoom": round(phys["zoom"], 1)}}, phys
 
 
 class PtzSimHandle:
@@ -548,7 +588,7 @@ class PtzSimHandle:
         return Frame(image=img, frame_id=rep["seq"], timestamp_ns=time.time_ns(), camera_serial=self.identity.serial,
                      status=FrameStatus.NON_PRODUCTION, settings_hash=settings_hash,
                      meta={"source": "ptzsim", "device": "PTZ simulator", "size": f"{w}x{h}", "defect": None,
-                           "ptz": ptz, "autofocus": rep["autofocus"]})
+                           "ptz": ptz, "autofocus": rep["autofocus"], "sim_truth": rep.get("truth")})
 
     def grab(self, timeout_ms: int = 1000) -> Frame:
         """A fresh frame: exposed one frame interval after the call."""

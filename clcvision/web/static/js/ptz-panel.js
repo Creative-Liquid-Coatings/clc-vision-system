@@ -9,7 +9,7 @@
 // opts.liveImage an existing live <img> (Cameras page): double-click its stage to centre a point there.
 // The panel hides itself for cameras that cannot pan, tilt or zoom, and stops polling when removed from the page.
 import { el, api, toast } from "/static/js/common.js";
-import { button, helpTip } from "/static/js/ui.js";
+import { button, helpTip, can, needRole, dialog } from "/static/js/ui.js";
 
 const POLL_MS = 1500;
 const HOLD_MS = 260;
@@ -262,6 +262,7 @@ export function mountPtzPanel(root, serial, opts = {}) {
       jobText.textContent = S.job.label + ": " + (j.text || j.state);
       if (j.state === "done") {
         toast(S.job.label + " finished.", "ok");
+        say(S.job.label + " finished.", "ok");
         S.job = null; jobBox.hidden = true; refresh();
         return;
       }
@@ -279,8 +280,11 @@ export function mountPtzPanel(root, serial, opts = {}) {
   }, { kind: "ghost" });
   jobBox.appendChild(el("div", { class: "row gap-s" }, cancelBtn));
 
+  // QA2 #15/#16: calibration is an engineer action (the API refuses technicians): locked, with the reason on tap
+  const ENG = () => can("engineer");
   const calBtn = button("Calibrate", () => startJob("/calibrate", { levels: 5 }, "Calibration"),
-    { title: "Measure the field of view at several zooms, the pan/tilt scale, backlash and settle time (about 1-2 minutes; the camera moves)." });
+    { title: "Measure the field of view at several zooms, the pan and tilt scales, backlash, the delay before the camera moves and its settle time (about 2-3 minutes; the camera moves).",
+      disabled: !ENG(), why: needRole("engineer"), explain: true });
   // lane PTZ request: a panorama of the whole range takes minutes; "Around the current view" covers about 3 x 3
   // pictures centred on where the camera looks now. The full range stays inside the camera's usable range (the HD
   // Camera's base hides tilt below -50).
@@ -350,9 +354,14 @@ export function mountPtzPanel(root, serial, opts = {}) {
         jobBox, status].filter(Boolean));   // DOM replaceChildren would print "null"
     }
     const why = d.can_move === false ? (d.why_not || (d.error && d.error.message) || "") : "";
-    [calBtn, panoBtn, panoArea].forEach((b) => { b.disabled = !!S.job || !!why; });
-    if (why) say(why, "warn");
-    else if (d.error) say(d.error.message, "ng");
+    calBtn.disabled = !!S.job || !!why || !ENG();
+    panoBtn.disabled = !!S.job || !!why;
+    panoArea.disabled = !!S.job || !!why;
+    // QA2 #13: a "busy" / error line belongs to the state it describes: clear it when that state is gone
+    const stateMsg = why || (d.error ? d.error.message : "");
+    if (stateMsg) { say(stateMsg, why ? "warn" : "ng"); S.stateMsg = stateMsg; }
+    else if (S.stateMsg && status.textContent === S.stateMsg) { say(""); S.stateMsg = ""; }
+    if (m.tele_proven === false) badge.title += " - longest zoom not measured (finest detail unproven)";
     applyPose(d.pose || {});
     if (d.panorama && d.panorama.capture_id !== S.panoId) {
       S.panoId = d.panorama.capture_id;
@@ -360,7 +369,7 @@ export function mountPtzPanel(root, serial, opts = {}) {
       S.panoImg.onload = drawMap;
       S.panoImg.src = "/api/inspect/captures/" + encodeURIComponent(S.panoId) + "/preview.jpg?w=1024";
     }
-    if (d.job && !S.job) watchJob(d.job.id, d.job.kind === "ptz-calibrate" ? "Calibration" : d.job.kind === "ptz-panorama" ? "Panorama" : "Scour");
+    if (d.job && !S.job) watchJob(d.job.id, d.job.kind === "ptz-calibrate" ? "Calibration" : d.job.kind === "ptz-panorama" ? "Panorama" : "Deep inspection");
     drawMap();
   }
 
@@ -389,4 +398,94 @@ export function mountPtzPanel(root, serial, opts = {}) {
   if (opts.liveImage) aimOnDblClick(opts.liveImage.parentElement || opts.liveImage, opts.liveImage);
   refresh().then(loop);
   return { el: root, refresh, destroy };
+}
+
+// ---------------------------------------------------------------------------------------------- split link dialog
+// "Pictures from / Moves with" for one camera (lane PTZ2): the picture can come from any camera (a relay, a network
+// copy, the camera itself) while the motors are moved through a USB camera's DirectShow controls (they work while
+// another program streams that camera), another camera's controls or a VISCA head. Stored in ptz/links.json by
+// POST /api/ptz/<serial>/link (engineer and above, audited). Test moves a little, checks that the picture follows and
+// moves back; nothing is saved by Test.
+//   openPtzLink(serial, name, onSaved)
+export async function openPtzLink(serial, name, onSaved) {
+  ensureCss();
+  const enc = encodeURIComponent(serial);
+  let info;
+  try { info = await api("GET", "/api/ptz/links", undefined, { quiet: true }); }
+  catch (err) { toast((err && err.message) || "Links could not be read.", "error"); return null; }
+  const cams = info.cameras || [];
+  const links = info.links || {};
+  // the link this card already takes part in: as the picture camera, or as the camera that moves another picture
+  const asPicture = links[serial] ? serial : null;
+  const movedPicture = Object.keys(links).find((p) => (links[p] || {}).controls === serial && p !== serial) || null;
+  const pic0 = movedPicture || asPicture || serial;
+  const cur = links[pic0] || null;
+  const label = (c) => (c.name || c.serial) + "  -  " + c.serial + (c.present === false ? " (not connected)" : "");
+  const picSel = el("select", { "aria-label": "Pictures from", class: "ptz-link-sel" },
+    cams.map((c) => el("option", { value: c.serial, selected: c.serial === pic0 ? "selected" : null },
+      c.serial === serial ? "This camera (" + label(c) + ")" : label(c))));
+  const moveOpts = [el("option", { value: "own|", selected: !cur ? "selected" : null }, "Its own controls (no link)")];
+  for (const c of cams.filter((x) => x.usb)) {
+    moveOpts.push(el("option", { value: "dshow|" + c.serial, selected: cur && cur.via !== "visca" && cur.via !== "camera" && cur.controls === c.serial ? "selected" : null },
+      "USB controls of " + label(c)));
+  }
+  for (const c of cams.filter((x) => !x.usb)) {
+    moveOpts.push(el("option", { value: "camera|" + c.serial, selected: cur && cur.via === "camera" && cur.controls === c.serial ? "selected" : null },
+      "Controls of " + label(c)));
+  }
+  moveOpts.push(el("option", { value: "visca|", selected: cur && cur.via === "visca" ? "selected" : null }, "VISCA head on a serial port"));
+  const moveSel = el("select", { "aria-label": "Moves with", class: "ptz-link-sel" }, moveOpts);
+  const port = el("input", { type: "text", value: (cur && cur.port) || "", placeholder: "COM6", "aria-label": "VISCA port", class: "ptz-link-port" });
+  const portRow = el("label", { class: "f" }, "VISCA serial port", port);
+  const settle = el("input", { type: "number", min: "0", max: "5", step: "0.05", value: cur && cur.settle_s != null ? String(cur.settle_s) : "0.9", "aria-label": "Wait after a move (s)" });
+  const reason = el("input", { type: "text", value: "", placeholder: "e.g. pictures from the relay while the other program streams", "aria-label": "Reason" });
+  const result = el("div", { class: "ptz-link-result", role: "status", "aria-live": "polite" });
+  // .f labels set display, which beats the hidden attribute: hide the VISCA row with a style
+  const syncPort = () => { const v = moveSel.value.startsWith("visca|"); portRow.hidden = !v; portRow.style.display = v ? "" : "none"; };
+  moveSel.addEventListener("change", syncPort); syncPort();
+  const body = () => {
+    const [via, ctl] = moveSel.value.split("|");
+    return { picture: picSel.value, via, controls: via === "visca" ? (port.value || "").trim() : ctl, port: via === "visca" ? (port.value || "").trim() : null,
+      settle_s: settle.value === "" ? null : Number(settle.value), reason: reason.value };
+  };
+  const curText = cur ? "Now: pictures from " + pic0 + ", moved by " + (cur.via === "visca" ? "VISCA " + (cur.port || "") : (cur.via === "camera" ? "the controls of " : "the USB controls of ") + cur.controls) +
+    (cur.settle_s != null ? ", waits " + cur.settle_s + " s after a move" : "") + "." : "Now: no link - this camera's picture and its own controls.";
+  const ENG = can("engineer");
+  const testBtn = button("Test", async (e, b) => {
+    b.disabled = true;
+    result.replaceChildren(el("div", { class: "small muted" }, "Moving a little and back..."));
+    try {
+      const r = await api("POST", "/api/ptz/" + enc + "/link/test", { ...body(), step: 3 }, { quiet: true });
+      const pic = (src, cap) => el("figure", { class: "ptz-link-fig" }, el("img", { src, alt: cap }), el("figcaption", { class: "small muted" }, cap));
+      result.replaceChildren(
+        el("div", { class: "banner " + (r.verdict === "ok" ? "ok" : r.verdict === "ng" ? "ng" : "warn") }, r.text),
+        el("div", { class: "ptz-link-figs" }, pic(r.before, "Before"), pic(r.after, "After moving " + r.axis + " " + r.from + " to " + r.to), pic(r.back, "Back")),
+        el("div", { class: "small muted mono" }, "shift " + r.shift_px.join(", ") + " px, match " + r.response + ", back " + r.back_px + " px, " + r.seconds + " s"));
+    } catch (err) {
+      result.replaceChildren(el("div", { class: "banner ng" }, (err && err.message) || String(err), err && err.action ? el("div", { class: "small" }, err.action) : null));
+    } finally { b.disabled = false; }
+  }, { disabled: !ENG, why: needRole("engineer"), title: "Move a little, check that the picture follows, move back (nothing is saved)." });
+  let dlg = null;
+  const saveBtn = button("Save link", async (e, b) => {
+    b.disabled = true;
+    try {
+      const r = await api("POST", "/api/ptz/" + enc + "/link", body(), { quiet: true });
+      toast(r.link ? "Link saved: pictures from " + r.picture + "." : "Link removed: " + r.picture + " uses its own controls.", "ok");
+      if (dlg) dlg.close();
+      if (onSaved) onSaved(r);
+    } catch (err) { result.replaceChildren(el("div", { class: "banner ng" }, (err && err.message) || String(err), err && err.action ? el("div", { class: "small" }, err.action) : null)); }
+    finally { b.disabled = false; }
+  }, { kind: "primary", disabled: !ENG, why: needRole("engineer") });
+  const content = el("div", { class: "stack ptz-link" },
+    el("p", { class: "small" }, "A pan/tilt/zoom camera can take its picture from one place and be moved through another: for example the picture from a relay or network copy, and the motors through the USB camera's own controls, which keep working while another program streams it."),
+    el("div", { class: "small muted" }, curText),
+    el("label", { class: "f" }, "Pictures from", picSel),
+    el("label", { class: "f" }, "Moves with", moveSel),
+    portRow,
+    el("label", { class: "f" }, "Wait after a move (s): frames taken earlier never count as settled", settle),
+    el("label", { class: "f" }, "Reason (audit trail)", reason),
+    result);
+  dlg = dialog("PTZ link - " + (name || serial), content, [testBtn, saveBtn]);
+  dlg.classList.add("ptz-link-dlg");
+  return dlg;
 }
