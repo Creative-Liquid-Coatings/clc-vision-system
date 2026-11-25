@@ -31,12 +31,18 @@ Classical and vectorised (OpenCV / numpy), about 150-250 ms for a 1080p region o
    resolution; mono images have no stain detection (a grey stain shows as a spot or a dent).
 Sensitivity 0..1 (default 0.5) moves the threshold from 10 (0) via 6.25 (0.5) to 2.5 (1) noise units and the
 minimum contrast from 6.5 via 4 to 1.5 grey levels.
+
+Speed (lane SPEED, 2026-11-25): the scratch search, the spot and dent maps and the stains do not depend on each
+other, so they run side by side (OpenCV filters run outside the GIL); only the spot and dent selection waits for the
+areas the scratches (and spots) took, as before. Every step computes exactly what it computed one after the other.
 """
 from __future__ import annotations
 
 import math
+import threading
 import time
-from typing import Any, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Iterable
 
 import cv2
 import numpy as np
@@ -87,7 +93,7 @@ def nblur(img: np.ndarray, weight: np.ndarray, sigma: float) -> np.ndarray:
     resolution for large sigmas (the result is smooth anyway); returned at the input size."""
     f = max(1, int(sigma // 4))
     src = _down(img, f)
-    wt = _down(weight.astype(np.float32), f)
+    wt = _down(weight.astype(np.float32, copy=False), f)
     s = sigma / f
     num = cv2.GaussianBlur(cv2.multiply(src, wt), (0, 0), s, borderType=cv2.BORDER_REFLECT)
     den = cv2.GaussianBlur(wt, (0, 0), s, borderType=cv2.BORDER_REFLECT)
@@ -95,7 +101,7 @@ def nblur(img: np.ndarray, weight: np.ndarray, sigma: float) -> np.ndarray:
     if float(den.min()) < 1e-3:              # no weight nearby: fall back to the plain blur
         plain = cv2.GaussianBlur(src, (0, 0), s, borderType=cv2.BORDER_REFLECT)
         out = np.where(den < 1e-3, plain, out)
-    return _up(out.astype(np.float32), img.shape[:2])
+    return _up(out.astype(np.float32, copy=False), img.shape[:2])
 
 
 def robust_sigma(values: np.ndarray) -> float:
@@ -264,10 +270,9 @@ class _Surface:
                 h, w = self.shape
                 out = self.texture_q if f == self.fq else _up(self.texture_q, (h // f, w // f))
             elif name == "valid":
-                out = self.valid if f == 1 else _down(self.valid.astype(np.uint8), f).astype(bool)
-                if f > 1:
-                    out = cv2.resize(self.valid.astype(np.uint8), (self.shape[1] // f, self.shape[0] // f),
-                                     interpolation=cv2.INTER_NEAREST).astype(bool)
+                out = self.valid if f == 1 else cv2.resize(
+                    self.valid.astype(np.uint8), (self.shape[1] // f, self.shape[0] // f),
+                    interpolation=cv2.INTER_NEAREST).astype(bool)
             else:
                 out = _down(getattr(self, name), f)
             self._cache[key] = out
@@ -428,17 +433,22 @@ def _scratches(sf: _Surface, k: float, cmin: float, min_len: float, max_width: f
     hess: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []     # (trace, hxx - hyy, 2 hxy) on the half grid
     sigmas: list[float] = []
     # thinnest lines at full resolution, pooled onto the half grid; wider ones on the half image
-    s_full, tr_full, a_full, b_full = _line_strength(sf.flat, 1.0)
-    z_full = _znorm(s_full, sf.valid, sf.at("texture", 1))
-    zs.append(_maxpool(z_full, fh, hs))
-    hess.append(tuple(m[: hs[0] * fh: fh, : hs[1] * fh: fh] for m in (tr_full, a_full, b_full)))
-    sigmas.append(1.0)
     flat_h, valid_h, tex_h = sf.at("flat", fh), sf.at("valid", fh), sf.at("texture", fh)
-    for sigma_full in (1.6, 2.8) if fh == 2 else (1.6, 2.5):
+
+    def scale(sigma_full: float) -> tuple[np.ndarray, tuple[np.ndarray, ...], float]:
+        if sigma_full == 1.0:
+            s_full, tr_full, a_full, b_full = _line_strength(sf.flat, 1.0)
+            z_full = _znorm(s_full, sf.valid, sf.at("texture", 1))
+            return (_maxpool(z_full, fh, hs),
+                    tuple(m[: hs[0] * fh: fh, : hs[1] * fh: fh] for m in (tr_full, a_full, b_full)), 1.0)
         st, tr, a, b = _line_strength(flat_h, sigma_full / fh)
-        zs.append(_znorm(st, valid_h, tex_h))
-        hess.append((tr, a, b))
-        sigmas.append(sigma_full)
+        return _znorm(st, valid_h, tex_h), (tr, a, b), sigma_full
+
+    # the scales are independent: computed side by side (lane SPEED), collected in the same order
+    for z_s, hess_s, sigma_s in pmap(scale, (1.0, *((1.6, 2.8) if fh == 2 else (1.6, 2.5)))):
+        zs.append(z_s)
+        hess.append(hess_s)
+        sigmas.append(sigma_s)
     best = zs[0].copy()
     for z in zs[1:]:
         cv2.max(best, z, dst=best)
@@ -581,14 +591,12 @@ def _covered(taken: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> float:
     return float(taken[ys, xs].mean()) if xs.size else 0.0
 
 
-def _spots(sf: _Surface, k: float, cmin: float, min_area: int, taken_h: np.ndarray, min_len: float,
-           px_per_mm: float | None) -> list[dict[str, Any]]:
-    """Band-pass at half resolution (blur 1.2 / 2 / 3.5 px minus the local background), each in its own noise
-    units; compact components (not line-like)."""
+def _spot_maps(sf: _Surface, k: float, min_area: int) -> tuple[Any, ...]:
+    """The maps _spots selects from; they do not depend on the scratches found (computed beside them)."""
     fh = sf.fh
     flat_h, valid_h, tex_h, w_h = sf.at("flat", fh), sf.at("valid", fh), sf.at("texture", fh), sf.at("weight", fh)
     lbg = nblur(flat_h, w_h, 12.0 / fh)
-    zbest = dbest = None
+    zbest = None
     d_scales: list[np.ndarray] = []
     z_scales: list[np.ndarray] = []
     for s_full in (1.2, 2.0, 3.5):
@@ -598,16 +606,23 @@ def _spots(sf: _Surface, k: float, cmin: float, min_area: int, taken_h: np.ndarr
         d_scales.append(d)
         z_scales.append(z)
         if zbest is None:
-            zbest, dbest = z, d
+            zbest = z
         else:
-            upd = np.abs(z) > np.abs(zbest)
-            zbest = np.where(upd, z, zbest)
-            dbest = np.where(upd, d, dbest)
+            zbest = np.where(np.abs(z) > np.abs(zbest), z, zbest)
     labels, stats = _blobs(zbest, valid_h, k, max(2, int(round(min_area / (fh * fh)))))
     # edge steepness (grey per full-res px): spots have sharp rims, dents and shading are smooth
     sm = cv2.GaussianBlur(flat_h, (0, 0), 1.5 / fh)
     grad = cv2.magnitude(cv2.Sobel(sm, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(sm, cv2.CV_32F, 0, 1, ksize=3))
     grad *= np.float32(1.0 / (8.0 * fh))
+    return zbest, d_scales, z_scales, labels, stats, grad
+
+
+def _spots(sf: _Surface, k: float, cmin: float, min_area: int, taken_h: np.ndarray, min_len: float,
+           px_per_mm: float | None, maps: tuple[Any, ...] | None = None) -> list[dict[str, Any]]:
+    """Band-pass at half resolution (blur 1.2 / 2 / 3.5 px minus the local background), each in its own noise
+    units; compact components (not line-like). maps: _spot_maps(sf, k, min_area) when already computed."""
+    fh = sf.fh
+    zbest, d_scales, z_scales, labels, stats, grad = maps if maps is not None else _spot_maps(sf, k, min_area)
     out: list[dict[str, Any]] = []
     for x0, y0, comp in _components(labels, stats):
         ys, xs = np.nonzero(comp)
@@ -647,12 +662,12 @@ def _spots(sf: _Surface, k: float, cmin: float, min_area: int, taken_h: np.ndarr
     return out
 
 
-def _dents(sf: _Surface, k: float, cmin: float, taken_q: np.ndarray, min_area: int,
-           px_per_mm: float | None) -> list[dict[str, Any]]:
+def _dent_maps(sf: _Surface, k: float, min_area: int) -> tuple[Any, ...] | None:
+    """The maps _dents selects from (None: nowhere to look); independent of the scratches and spots found."""
     fq = sf.fq
     small, vq, wq, tq = sf.at("flat", fq), sf.at("valid", fq), sf.at("weight", fq), sf.at("texture", fq)
     if not vq.any():
-        return []
+        return None
     sc = max(2.0, sf.bg_sigma / fq / 2.0)
     d = cv2.subtract(cv2.GaussianBlur(small, (0, 0), 4.0 / fq), nblur(small, wq, sc))
     noise = max(robust_sigma(_sub(d, vq, 1)), 0.05)
@@ -662,9 +677,21 @@ def _dents(sf: _Surface, k: float, cmin: float, taken_q: np.ndarray, min_area: i
     vq = cv2.erode(vq.view(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rad + 1,) * 2),
                    borderType=cv2.BORDER_CONSTANT, borderValue=0).view(bool)
     if not vq.any():
-        return []
+        return None
     z = cv2.divide(d, tq, scale=1.0 / noise)
     labels, stats = _blobs(z, vq, k, max(3, int(round(min_area / (fq * fq)))), join=1)
+    return d, z, labels, stats
+
+
+def _dents(sf: _Surface, k: float, cmin: float, taken_q: np.ndarray, min_area: int,
+           px_per_mm: float | None, maps: Any = False) -> list[dict[str, Any]]:
+    """maps: _dent_maps(sf, k, min_area) when already computed."""
+    fq = sf.fq
+    if maps is False:
+        maps = _dent_maps(sf, k, min_area)
+    if maps is None:
+        return []
+    d, z, labels, stats = maps
     out: list[dict[str, Any]] = []
     for x0, y0, comp in _components(labels, stats):
         ys, xs = np.nonzero(comp)
@@ -746,11 +773,37 @@ def find_defects(image: np.ndarray, mask: np.ndarray | None = None, *, px_per_mm
     sf = _Surface(image, mask, margin)
     if sf.valid.any():
         cmin *= min(1.0, max(0.35, sf.ref / 128.0))    # dark surfaces: contrasts are smaller in grey levels
-    tm: dict[str, float] = {"prepare": (time.perf_counter() - t0) * 1000.0}
     found: list[dict[str, Any]] = []
+    tm: dict[str, float] = {}
+    if sf.valid.any():
+        h, w = sf.shape
+        img = np.asarray(image)
+        colour = img.ndim == 3 and img.shape[2] == 3 and img.dtype == np.uint8
+        need: list[tuple[str, int]] = []           # the shared maps the steps read, made once up front
+        if wanted & {"scratch", "spot", "dent"}:
+            need += [("texture", 1), ("flat", sf.fh), ("valid", sf.fh), ("texture", sf.fh)]
+        if wanted & {"spot", "dent"}:
+            need += [("weight", sf.fh)]
+        if "dent" in wanted:
+            need += [("flat", sf.fq), ("valid", sf.fq), ("weight", sf.fq), ("texture", sf.fq)]
+        if "stain" in wanted and colour:
+            fs = sf.fq if min(h, w) >= 400 else sf.fh
+            need += [("weight", fs), ("valid", fs)]
+        pmap(lambda nf: sf.at(*nf), list(dict.fromkeys(need)))
+    tm["prepare"] = (time.perf_counter() - t0) * 1000.0
     if sf.valid.any():
         h, w = sf.shape
         taken = np.zeros((h, w), np.uint8)
+        jobs: dict[str, Callable[[], Any]] = {}
+        if wanted & {"scratch", "spot", "dent"}:
+            jobs["scratch"] = lambda: _scratches(sf, k, cmin, min_len, max_w, px_per_mm)
+        if wanted & {"spot", "dent"}:
+            jobs["spot"] = lambda: _spot_maps(sf, k, min_area)
+        if "dent" in wanted:
+            jobs["dent"] = lambda: _dent_maps(sf, k, 10 * min_area)
+        if "stain" in wanted:
+            jobs["stain"] = lambda: _stains(sf, k, cmin, 3 * min_area, px_per_mm)
+        got = _run_jobs(jobs, tm)
 
         def paint(recs: list[dict[str, Any]], grow: int) -> None:
             for r in recs:
@@ -760,34 +813,68 @@ def find_defects(image: np.ndarray, mask: np.ndarray | None = None, *, px_per_mm
                     cv2.polylines(taken, [pts], True, 1, 1 + 2 * grow)
 
         t = time.perf_counter()
-        if wanted & {"scratch", "spot", "dent"}:
-            scratches = _scratches(sf, k, cmin, min_len, max_w, px_per_mm)
+        if "scratch" in got:
+            scratches = got["scratch"]
             paint(scratches, 3)
             if "scratch" in wanted:
                 found += scratches
-        tm["scratch"] = (time.perf_counter() - t) * 1000.0
-        t = time.perf_counter()
-        if wanted & {"spot", "dent"}:
+        if "spot" in got:
             spots = _spots(sf, k, cmin, min_area, _maxpool(taken, sf.fh, (h // sf.fh, w // sf.fh)).astype(bool),
-                           min_len, px_per_mm)
+                           min_len, px_per_mm, got["spot"])
             paint(spots, 2)
             if "spot" in wanted:
                 found += spots
-        tm["spot"] = (time.perf_counter() - t) * 1000.0
-        t = time.perf_counter()
-        if "dent" in wanted:
+        if "dent" in got:
             found += _dents(sf, k, 0.5 * cmin, _maxpool(taken, sf.fq, (h // sf.fq, w // sf.fq)).astype(bool),
-                            10 * min_area, px_per_mm)
-        tm["dent"] = (time.perf_counter() - t) * 1000.0
-        t = time.perf_counter()
-        if "stain" in wanted:
-            found += _stains(sf, k, cmin, 3 * min_area, px_per_mm)
-        tm["stain"] = (time.perf_counter() - t) * 1000.0
+                            10 * min_area, px_per_mm, got["dent"])
+        if "stain" in got:
+            found += got["stain"]
+        tm["select"] = (time.perf_counter() - t) * 1000.0
     found.sort(key=lambda r: (-r["score"], -r["area_px"]))
     tm["total"] = (time.perf_counter() - t0) * 1000.0
     if timings is not None:
         timings.update({key: round(v, 2) for key, v in tm.items()})
     return found[:_MAX_DEFECTS]
+
+
+_THREADS = 4
+_POOL: ThreadPoolExecutor | None = None
+_POOL_LOCK = threading.Lock()
+
+
+def pmap(fn: Callable[[Any], Any], items: Iterable[Any]) -> list[Any]:
+    """tools.parallel.pmap, imported late: clcvision.tools imports this module (surface tools)."""
+    from ..tools.parallel import pmap as _pmap
+    return _pmap(fn, items)
+
+
+def _run_jobs(jobs: dict[str, Callable[[], Any]], tm: dict[str, float]) -> dict[str, Any]:
+    """Runs the independent steps side by side; results by name, ms per step into tm. An exception is raised for
+    the first step (in jobs order) that failed, as the one-after-the-other order would have raised it."""
+    def timed(fn: Callable[[], Any]) -> tuple[Any, float, BaseException | None]:
+        t = time.perf_counter()
+        try:
+            return fn(), (time.perf_counter() - t) * 1000.0, None
+        except Exception as exc:  # noqa: BLE001 - re-raised below in the step order
+            return None, (time.perf_counter() - t) * 1000.0, exc
+
+    global _POOL
+    if len(jobs) < 2 or _THREADS <= 1:
+        done = {name: timed(fn) for name, fn in jobs.items()}
+    else:
+        with _POOL_LOCK:
+            if _POOL is None:
+                _POOL = ThreadPoolExecutor(max_workers=_THREADS, thread_name_prefix="clcv-defects")
+            pool = _POOL
+        futures = {name: pool.submit(timed, fn) for name, fn in jobs.items()}
+        done = {name: f.result() for name, f in futures.items()}
+    out: dict[str, Any] = {}
+    for name, (res, ms, exc) in done.items():
+        if exc is not None:
+            raise exc
+        out[name] = res
+        tm[name] = ms
+    return out
 
 
 def summarize(defects: list[dict[str, Any]]) -> dict[str, Any]:

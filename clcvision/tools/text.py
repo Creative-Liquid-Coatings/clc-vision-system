@@ -100,16 +100,24 @@ class OcrError(Exception):
     """Tesseract is missing, failed or timed out. The tool reports ERROR (fail closed)."""
 
 
+_FOUND: tuple[str, str] | None = None   # (PATH it was found with, tesseract path)
+
+
 def find_tesseract() -> str | None:
-    """Path of tesseract(.exe): the CLCV_TESSERACT variable, then PATH, then the usual install folders. Not
-    cached, so a station that loses its OCR install reports it on the next read instead of failing later."""
+    """Path of tesseract(.exe): the CLCV_TESSERACT variable, then PATH, then the usual install folders. The path
+    found is reused while PATH is unchanged and the file is still there (searching PATH cost about 25 ms per read,
+    lane SPEED 2026-11-25), so a station that loses its OCR install still reports it on the next read."""
+    global _FOUND
     configured = os.environ.get(TESSERACT_ENV)
     if configured:
         return configured if os.path.isfile(configured) else None
-    found = shutil.which("tesseract")
-    if found:
-        return found
-    return next((p for p in TESSERACT_PATHS if os.path.isfile(p)), None)
+    path_env = os.environ.get("PATH", "")
+    cached = _FOUND
+    if cached is not None and cached[0] == path_env and os.path.isfile(cached[1]):
+        return cached[1]
+    found = shutil.which("tesseract") or next((p for p in TESSERACT_PATHS if os.path.isfile(p)), None)
+    _FOUND = (path_env, found) if found else None
+    return found
 
 
 @dataclass(frozen=True)

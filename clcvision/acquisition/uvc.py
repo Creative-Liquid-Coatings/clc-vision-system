@@ -321,6 +321,7 @@ class UVCStreamHandle:
 
     FRESH_FRAMES = 2            # grab() returns the 2nd frame that arrives after the call: exposed after the trigger
     START_GRACE_S = 2.0         # a (re)opened DirectShow stream may take ~1.5 s to deliver its first frame
+    STARTING_WAIT_S = 4.0       # a grab while the stream is still starting waits this long for its fresh frames
     RECONNECT_AFTER_S = 3.0     # no frame for this long: release the camera and reopen it by its device path
     FIRST_BACKOFF_S = 1.0
     MAX_BACKOFF_S = 10.0
@@ -356,6 +357,8 @@ class UVCStreamHandle:
         self._arrivals: list[float] = []             # monotonic arrival times of the last frames (measured fps)
         self._grab_ms: list[float] = []              # trigger-to-frame times of the last grabs
         self._ctl_cache: dict[str, dict[str, Any]] | None = None
+        self._stream_t0 = time.monotonic()           # when the stream last (re)started, and the frame count then
+        self._stream_seq0 = 0
         self._start_reader()
 
     @property
@@ -365,6 +368,7 @@ class UVCStreamHandle:
     # ------------------------------------------------------------------ reader
     def _start_reader(self) -> None:
         self._last_ok = time.monotonic() + self.START_GRACE_S
+        self._stream_t0, self._stream_seq0 = time.monotonic(), self._seq
         self._run = True
         self._thread = threading.Thread(target=self._reader, name=f"clcv-uvc-{self._index}", daemon=True)
         self._thread.start()
@@ -439,6 +443,7 @@ class UVCStreamHandle:
         self._ctl_cache = None
         self._backoff, self._next_try = self.FIRST_BACKOFF_S, 0.0
         self._last_ok = time.monotonic() + self.START_GRACE_S
+        self._stream_t0, self._stream_seq0 = time.monotonic(), self._seq
         self._reconnects += 1
         self._error = ""
         if self._ctl_features:
@@ -475,6 +480,12 @@ class UVCStreamHandle:
         deadline = t0 + max(0.1, timeout_ms / 1000.0)
         with self._cond:
             start = self._seq
+            if (start - self._stream_seq0 < self.FRESH_FRAMES and not self._error
+                    and t0 < self._stream_t0 + self.STARTING_WAIT_S):
+                # the stream is still starting (just opened, a test picture or a reconnect): its first frames take up
+                # to ~2 s, which is not a camera fault. Wait for them instead of failing the part as TIMEOUT (lane HW
+                # 2026-11-25: first trigger after switching to the laptop webcam, 2.75 s). The fresh-frame rule stays.
+                deadline = max(deadline, self._stream_t0 + self.STARTING_WAIT_S)
             target = start + self.FRESH_FRAMES
             while self._seq < target:
                 left = deadline - time.monotonic()
