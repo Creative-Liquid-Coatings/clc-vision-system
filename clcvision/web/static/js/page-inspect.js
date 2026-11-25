@@ -504,7 +504,9 @@ async function loadDrawings() {
     if (hit) S.drawSel = hit.id;
   }
   if (S.cap && !S.compare) {
-    try { S.compare = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-compare.json", undefined, { quiet: true }); } catch { S.compare = null; }
+    // QA3: ask only when the picture has a compare (a 404 in the console on every Drawing tab before)
+    const has = JSON.stringify(S.cap.artifacts || []).includes("drawing-compare.json");
+    try { S.compare = has ? await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-compare.json", undefined, { quiet: true }) : null; } catch { S.compare = null; }
   }
   if (S.tab === "drawing") renderTab();
 }
@@ -512,7 +514,8 @@ const areaParam = () => (S.closed && S.poly.length >= 3 ? S.poly.map((p) => Math
 function drawingTab() {
   if (S.drawings === undefined) return el("div", { class: "ins-note" }, "Loading drawings...");
   if (S.drawings === null) return el("div", { class: "ins-warn" }, "Drawing compare is not available in this build.");
-  const label = (d) => (d.title || d.filename || d.id) + (d.format ? " - " + d.format : "");
+  const FORMAT = { dxf: "DXF", svg: "SVG", picture: "Picture", cad3d: "3D CAD", step: "STEP (source)" };   // same words as Drawings
+  const label = (d) => (d.title || d.filename || d.id) + (d.format ? " - " + (FORMAT[d.format] || d.format) : "");
   const sel = el("select", { onchange: (e) => { S.drawSel = e.target.value; renderTab(); } },
     el("option", { value: "" }, S.drawings.length ? "Pick a drawing" : "No drawings yet"),
     S.drawings.map((d) => el("option", { value: d.id, selected: d.id === S.drawSel }, label(d))));
@@ -527,7 +530,7 @@ function drawingTab() {
   const dw = S.drawings.find((d) => d.id === S.drawSel);
   const viewer = S.cap && S.drawSel ? "/drawings?capture=" + encodeURIComponent(S.cap.id) + "&drawing=" + encodeURIComponent(S.drawSel) + (areaParam() ? "&area=" + encodeURIComponent(areaParam()) : "") : null;
   const out = [el("div", { class: "ins-sec" }, el("h3", {}, "Engineering drawing"), el("div", { class: "ins-row" }, sel),
-    dw && dw.format === "cad3d" ? el("div", { class: "ins-note" }, "3D CAD drawing: the compare lines the part up in 3D and checks the hand (about 15-20 s).") : null,
+    dw && dw.format === "cad3d" ? el("div", { class: "ins-note" }, "3D CAD drawing: the compare lines the part up in 3D and checks the hand (about 30-60 s).") : null,
     el("div", { class: "ins-row" },
       button("Compare", (e) => act(e.currentTarget, async () => {
         if (!S.cap) throw new Error("Pick a picture first.");

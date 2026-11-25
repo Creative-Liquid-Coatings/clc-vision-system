@@ -49,7 +49,7 @@ def evaluate(free: int, total: int, s: ops_settings.OpsSettings | None = None) -
     free_gb = free / 1e9
     pct = 100.0 * free / total if total > 0 else 0.0
     crit_gb = max(s.disk_crit_gb, _env_min_gb())
-    where = f"{free_gb:.1f} GB free of {total / 1e9:.0f} GB ({pct:.1f} %)"
+    where = f"{free_gb:.1f} GB free of {total / 1e9:.0f} GB, {pct:.1f} %"     # QA3: no nested brackets in the banner
     if pct < s.disk_crit_pct or free_gb < crit_gb:
         level, text, action = "critical", f"{CRITICAL_TEXT} ({where}).", CRITICAL_ACTION
     elif pct < s.disk_warn_pct or free_gb < s.disk_warn_gb:

@@ -218,3 +218,19 @@ def test_deep_inspect_title_and_snapshot_size_header():
     assert 'f"Deep inspect of {' in (routes / "ptz.py").read_text(encoding="utf-8")
     assert "Scour of" not in (routes / "ptz.py").read_text(encoding="utf-8")
     assert 'headers["X-Frame-Size"] = f"{frame.image.shape[1]}x{frame.image.shape[0]}"' in (routes / "cameras.py").read_text(encoding="utf-8")
+
+
+def test_inspect_drawing_tab_words_and_no_404_probe():
+    ins = src("js/page-inspect.js")
+    assert 'const has = JSON.stringify(S.cap.artifacts || []).includes("drawing-compare.json");' in ins
+    assert 'cad3d: "3D CAD"' in ins and "(about 30-60 s)" in ins and "(about 15-20 s)" not in ins
+
+
+def test_disk_texts_have_no_nested_brackets():
+    from clcvision.ops import disk
+    crit = disk.evaluate(int(50e9), int(2000e9))
+    warn = disk.evaluate(int(150e9), int(2000e9))
+    ok = disk.evaluate(int(1000e9), int(2000e9))
+    assert crit["level"] == "critical" and "%))" not in crit["text"] and crit["text"].endswith("GB free of 2000 GB, 2.5 %).")
+    assert warn["level"] == "warn" and warn["text"] == "Disk space is getting low: 150.0 GB free of 2000 GB, 7.5 %."
+    assert ok["text"] == "Disk OK: 1000.0 GB free of 2000 GB, 50.0 %."
