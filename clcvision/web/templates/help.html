@@ -1,0 +1,14 @@
+{% extends "shell.html" %}
+{% block title %}Help{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1>Help</h1><div class="muted small">Every screen, tool and camera setting explained, and short guided tours. Press <kbd class="help-kbd">F1</kbd> on any screen for its help.</div></div>
+</div>
+<div id="help-root" class="help-page" aria-live="polite">
+  <nav class="help-nav" id="help-nav" aria-label="Help topics">
+    <input type="search" id="help-q" class="help-search" placeholder="Search help" aria-label="Search help">
+    <div id="help-list"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+  </nav>
+  <article class="help-main" id="help-main"></article>
+</div>
+{% endblock %}

@@ -1,0 +1,390 @@
+{
+ "tours": [
+  {
+   "id": "run",
+   "title": "Run screen",
+   "role": "operator",
+   "offer_for": [
+    "operator",
+    "quality"
+   ],
+   "page": "run",
+   "path": "/run",
+   "topic": "page.run",
+   "summary": "The operation screen in one minute: picture, judgement, trigger, checks, statistics, Hold NG and the image history.",
+   "steps": [
+    {
+     "selector": "#rv-stage",
+     "title": "The picture",
+     "text": "The last picture of the part. Every check draws its window with its number: green OK, red NG, grey not evaluated."
+    },
+    {
+     "selector": "#rs-line",
+     "title": "Status line",
+     "text": "Mode (TEST or PRODUCTION), program number and name, trigger count and processing time."
+    },
+    {
+     "selector": "#rs-judge",
+     "title": "Total judgement",
+     "text": "OK or NG for the last part. On NG it shows the first failing check and what to do."
+    },
+    {
+     "selector": "#btn-trigger",
+     "title": "Trigger",
+     "text": "Takes a picture and inspects it now (F5). In Production the PLC triggers instead."
+    },
+    {
+     "selector": "#rv-device",
+     "title": "Camera",
+     "text": "The camera in use and its state. A red dot means it is not delivering pictures: call the technician."
+    },
+    {
+     "selector": "#run-tabs",
+     "title": "Result, statistics, trend, histogram",
+     "text": "The checks of the last part, the counts since the last Clear statistics, and the trend and spread of the selected check."
+    },
+    {
+     "selector": "#run-checks",
+     "title": "Every check",
+     "text": "Number, name, value, limits and OK / NG of each check. Click a check to show its window and its trend."
+    },
+    {
+     "selector": ".hold-tg",
+     "title": "Hold NG",
+     "text": "When on, the screen stays on the newest NG until you press Release (Space), so an NG cannot scroll away."
+    },
+    {
+     "selector": "#filmstrip",
+     "title": "Image history",
+     "text": "The last parts. Click one to look at it; NG only shows just the rejects. Left / Right arrows step through them."
+    },
+    {
+     "selector": "#tb-help",
+     "title": "Help",
+     "text": "Press ? or F1 on any screen for its help. You can restart this tour from the help panel."
+    }
+   ]
+  },
+  {
+   "id": "add-camera",
+   "title": "Add a camera",
+   "role": "technician",
+   "offer_for": [
+    "technician"
+   ],
+   "page": "cameras",
+   "path": "/cameras",
+   "topic": "page.cameras",
+   "summary": "Find a camera, bind it to the station, open its live view and check the connection.",
+   "steps": [
+    {
+     "selector": "button",
+     "title": "Find cameras",
+     "text": "One scan finds USB, GigE Vision, IP, ONVIF and In-Sight cameras. Plug the camera in first.",
+     "text_match": "Find cameras"
+    },
+    {
+     "selector": ".add-tiles",
+     "title": "Other kinds of camera",
+     "text": "Cameras that discovery cannot see: an IP camera by its address, a GigE camera on another subnet, a watch folder."
+    },
+    {
+     "selector": "button",
+     "title": "Use for this station",
+     "text": "Binds the camera to a role (main, side ...). It starts PENDING: Test mode only until it is qualified.",
+     "text_match": "Use for this station"
+    },
+    {
+     "selector": "button",
+     "title": "Live view",
+     "text": "Frame and focus the part with the focus meter, set exposure, then save the settings.",
+     "text_match": "Live view"
+    },
+    {
+     "selector": "button",
+     "title": "Diagnostics",
+     "text": "No picture? Diagnostics checks subnet, packet size, firewall and USB mode and says what to fix.",
+     "text_match": "Diagnostics"
+    }
+   ]
+  },
+  {
+   "id": "new-part",
+   "title": "Set up a new part",
+   "role": "engineer",
+   "offer_for": [
+    "engineer",
+    "admin"
+   ],
+   "page": "setup",
+   "path": "/setup",
+   "topic": "page.setup",
+   "summary": "The guided six steps from camera to a draft program on trial.",
+   "steps": [
+    {
+     "selector": ".qs-steps",
+     "title": "Six steps",
+     "text": "Camera, master pictures, part position, checks, test, save. You can go back to any step."
+    },
+    {
+     "selector": "#qs-live, #qs-liveph",
+     "title": "Live picture",
+     "text": "The part should fill most of the picture, sharp and evenly lit. Fix the camera first if it is not."
+    },
+    {
+     "selector": "#qs-name",
+     "title": "Program name",
+     "text": "The name operators see on the Run screen. The number is given when you save."
+    },
+    {
+     "selector": "button",
+     "title": "Next step",
+     "text": "Takes you to the master pictures: take several pictures of good parts, placed slightly differently.",
+     "text_match": "Next"
+    },
+    {
+     "selector": "#tb-help",
+     "title": "Help on every step",
+     "text": "F1 explains the step you are on. Everything here runs in Test mode: nothing reaches production."
+    }
+   ]
+  },
+  {
+   "id": "studio-first",
+   "title": "Your first program in Studio",
+   "role": "engineer",
+   "offer_for": [],
+   "page": "studio",
+   "path": "/programs/{active}/studio",
+   "topic": "page.studio",
+   "summary": "Tools, windows, parameters, limits, testing on stored pictures, save and approve.",
+   "steps": [
+    {
+     "selector": "#st-steps",
+     "title": "The setup steps",
+     "text": "Image capture, master image, position adjustment, tool settings, judgement / output, test run."
+    },
+    {
+     "selector": "#st-tools",
+     "title": "Tool list",
+     "text": "Tools run in this order (T001 first). Start with a locate tool, then add the checks with +."
+    },
+    {
+     "selector": "#st-viewport",
+     "title": "Picture and window",
+     "text": "Draw and move the selected tool's window here. The mouse wheel zooms."
+    },
+    {
+     "selector": "#st-props",
+     "title": "Tool settings",
+     "text": "Region, Detection, Judgement and Output of the selected tool. Every parameter has a ? with its meaning."
+    },
+    {
+     "selector": "#st-props",
+     "title": "Detection: the parameters",
+     "text": "Each parameter has a ? next to its name: hover it for one sentence, More (or F1) for typical values and what too high or too low does.",
+     "before": [
+      {
+       "click": ".pf-tab",
+       "text_match": "Detection"
+      }
+     ]
+    },
+    {
+     "selector": "#btn-autodetect",
+     "title": "Auto-detect",
+     "text": "Proposes tools from the master picture: codes, labels, clips, holes."
+    },
+    {
+     "selector": "#st-results",
+     "title": "Results on this picture",
+     "text": "Run tries the current (unsaved) program on the picture: every tool with its value, limits and OK / NG."
+    },
+    {
+     "selector": "#btn-save",
+     "title": "Save draft",
+     "text": "Saves a new draft revision. Drafts can be tried on the station, never run in Production."
+    },
+    {
+     "selector": "#btn-verify",
+     "title": "Verify",
+     "text": "Runs every picture of the regression set and shows what changed."
+    },
+    {
+     "selector": "#btn-approve",
+     "title": "Approve and activate",
+     "text": "Quality approves the revision; then Activate makes it the one used in Production."
+    }
+   ]
+  },
+  {
+   "id": "inspect-ptz",
+   "title": "Inspect a part with the PTZ camera",
+   "role": "technician",
+   "offer_for": [],
+   "page": "inspect",
+   "path": "/inspect",
+   "topic": "page.inspect",
+   "summary": "Panorama, drawing the area, Analyse, Deep inspect, Zoom in and read, Identify, Drawing and Make program.",
+   "steps": [
+    {
+     "selector": "#left .dev-chip",
+     "title": "Pick the camera",
+     "text": "PTZ cameras are listed first. Click the chip to switch."
+    },
+    {
+     "selector": "button",
+     "title": "PTZ panorama",
+     "text": "Sweeps everything the camera can reach into one overview picture.",
+     "text_match": "PTZ panorama"
+    },
+    {
+     "selector": "button",
+     "title": "Take picture",
+     "text": "Or take one full-resolution picture of the current view.",
+     "text_match": "Take picture"
+    },
+    {
+     "selector": "#view",
+     "title": "Draw the area",
+     "text": "Click round the part to draw the area (double-click closes it). Mouse wheel zooms, drag pans."
+    },
+    {
+     "selector": "button",
+     "title": "Analyse",
+     "text": "Maps everything inside the area: codes, labels, text, holes, clips, colours and marks.",
+     "text_match": "Analyse"
+    },
+    {
+     "selector": "#tabs button",
+     "title": "Deep inspect",
+     "text": "The PTZ camera zooms in tile by tile over the area and stitches one sharp, detailed picture.",
+     "text_match": "Deep inspect"
+    },
+    {
+     "selector": "#tabs button",
+     "title": "Results",
+     "text": "Every feature found. A label too small to read offers Zoom in and read: the camera aims, zooms and reads it.",
+     "text_match": "Results"
+    },
+    {
+     "selector": "#tabs button",
+     "title": "Identify",
+     "text": "Which known part this is, with the evidence in plain words.",
+     "text_match": "Identify"
+    },
+    {
+     "selector": "#tabs button",
+     "title": "Drawing",
+     "text": "Compare with the engineering drawing: missing or extra features, outline deviation, OK / NG.",
+     "text_match": "Drawing"
+    },
+    {
+     "selector": "#tabs button",
+     "title": "Make program",
+     "text": "Builds a draft program with a check for each feature you accept. Never activated by itself.",
+     "text_match": "Make program"
+    }
+   ]
+  },
+  {
+   "id": "reports",
+   "title": "Shift reports",
+   "role": "technician",
+   "offer_for": [
+    "quality"
+   ],
+   "page": "reports",
+   "path": "/reports",
+   "topic": "page.reports",
+   "requires": {
+    "route": "/reports"
+   },
+   "pending": "lane REPORTS: selectors written from the task text; adjust after the merge",
+   "summary": "Period, KPIs, NG Pareto, Cp / Cpk, trends and export.",
+   "steps": [
+    {
+     "selector": "#root",
+     "title": "Pick the period",
+     "text": "This shift, last shift, today, this week or your own dates; then the program.",
+     "text_match": "shift"
+    },
+    {
+     "selector": "#root",
+     "title": "Parts, OK, NG, yield",
+     "text": "The tiles count every part of the period; NG is every part that was not OK.",
+     "text_match": "Yield"
+    },
+    {
+     "selector": "#root",
+     "title": "NG Pareto",
+     "text": "NG causes ranked: start with the biggest bar.",
+     "text_match": "Pareto"
+    },
+    {
+     "selector": "#root",
+     "title": "Cp / Cpk",
+     "text": "Process capability of each measured value: green 1.33 and above, yellow 1.00-1.33, red below 1.00.",
+     "text_match": "Cpk"
+    },
+    {
+     "selector": "#root",
+     "title": "Export",
+     "text": "Download CSV for Excel or a printable PDF for the shift meeting.",
+     "text_match": "PDF"
+    }
+   ]
+  },
+  {
+   "id": "auto-program",
+   "title": "Build a full program",
+   "role": "engineer",
+   "offer_for": [],
+   "page": "programs",
+   "path": "/programs",
+   "topic": "feature.auto-program",
+   "requires": {
+    "static": "js/auto-program.js"
+   },
+   "pending": "lane AUTO: selectors written from the task text; adjust after the merge",
+   "summary": "One click from a good part to a draft program: identify, plan the sites, PTZ close-ups, teach, review, save.",
+   "steps": [
+    {
+     "selector": "button",
+     "title": "New program from a part",
+     "text": "Starts the wizard. Put a known good part in view of the camera first.",
+     "text_match": "New program from a part"
+    },
+    {
+     "selector": "[role=dialog], dialog",
+     "title": "The wizard",
+     "text": "Camera, identify, sites, capture and teach, review, save draft. Cancel at any time.",
+     "before": [
+      {
+       "click": "button",
+       "text_match": "New program from a part"
+      }
+     ]
+    },
+    {
+     "selector": "[role=dialog], dialog",
+     "title": "Identify",
+     "text": "The CAD outline is drawn on the overview with the part number, hand and confidence. Not this part lets you choose.",
+     "text_match": "Identify"
+    },
+    {
+     "selector": "[role=dialog], dialog",
+     "title": "Sites",
+     "text": "Each planned check: clips, holes, label, outline. Switch off what you do not need.",
+     "text_match": "Sites"
+    },
+    {
+     "selector": "[role=dialog], dialog",
+     "title": "Save draft",
+     "text": "The program is saved as a draft: open it in Studio or try it on the station.",
+     "text_match": "draft"
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,40 @@
+{
+ "anchors": [
+  {
+   "selector": ".hold-tg, #rv-hold",
+   "topic": "feature.ng-hold"
+  },
+  {
+   "selector": "#tab-stats, #run-stats",
+   "topic": "feature.statistics"
+  },
+  {
+   "selector": ".dev-chip",
+   "topic": "feature.device-picker"
+  },
+  {
+   "selector": "#btn-settings",
+   "topic": "feature.program-settings"
+  },
+  {
+   "selector": "#st-judge",
+   "topic": "feature.judgement"
+  },
+  {
+   "selector": ".ptz-panel, .ptz",
+   "topic": "feature.ptz-panel"
+  },
+  {
+   "selector": ".live-grid",
+   "topic": "feature.live-view"
+  },
+  {
+   "selector": "#tb-mode, .mode-chip",
+   "topic": "feature.modes"
+  },
+  {
+   "selector": "#tb-user, .tb-user",
+   "topic": "feature.roles"
+  }
+ ]
+}
