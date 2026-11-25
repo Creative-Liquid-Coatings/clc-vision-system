@@ -22,7 +22,14 @@ from clcvision.fleet import FleetServiceImpl
 from clcvision.ptz import split
 from clcvision.ptz.control import FeaturePtz, HandleBackend
 from clcvision.ptz.geometry import Grid
-from clcvision.ptz.model import PtzModel, ZoomPoint, calibrate, default_model, probe_motion, time_move
+from clcvision.ptz.model import (
+    PtzModel,
+    ZoomPoint,
+    calibrate,
+    default_model,
+    probe_motion,
+    time_move,
+)
 from clcvision.ptz.panorama import ptz_map_for
 from clcvision.ptz.scour import choose_detail, plan_scour, run_scour
 from clcvision.ptz.sim import PtzSimDriver, SimOptics, real_like
@@ -51,7 +58,7 @@ def real():
 
 # ------------------------------------------------------------------------------------------------ the simulator
 def test_real_like_sim_echoes_the_command_and_moves_late() -> None:
-    drv, cam, optics, ptz = _real(ts=2)
+    _drv, cam, optics, ptz = _real(ts=2)
     ptz.command(pan=21, tilt=-23)
     rep = ptz.pose()
     assert rep["pan"] == 20 and rep["tilt"] == -22          # the 5/3-degree echo, immediately
@@ -61,7 +68,7 @@ def test_real_like_sim_echoes_the_command_and_moves_late() -> None:
 
 # ------------------------------------------------------------------------------------------------ settling
 def test_move_settles_by_picture_after_the_delay_with_an_echo_readback() -> None:
-    drv, cam, optics, ptz = _real(ts=4)
+    _drv, cam, optics, ptz = _real(ts=4)
     for pan, tilt in ((20, -10), (-15, 12), (5, 0)):
         res = ptz.move(pan=pan, tilt=tilt, zoom=4000, timeout_s=10)
         truth = res.frame.meta["sim_truth"]
@@ -74,7 +81,7 @@ def test_move_settles_by_picture_after_the_delay_with_an_echo_readback() -> None
 
 
 def test_echo_one_grid_step_off_is_accepted_after_a_resend_not_a_timeout() -> None:
-    drv, cam, optics, ptz = _real(ts=4)
+    _drv, cam, _optics, ptz = _real(ts=4)
     ptz.set_motion({"delay_s": 0.25})                       # delay known, read-back kind not
     res = ptz.move(pan=21, timeout_s=6)                     # echo reads 20: one grid step off, forever
     assert res.settled and res.settle_ms < 5000 and ptz.readback == "echo"
@@ -82,7 +89,7 @@ def test_echo_one_grid_step_off_is_accepted_after_a_resend_not_a_timeout() -> No
 
 
 def test_probe_measures_delay_settle_and_readback_kind() -> None:
-    drv, cam, optics, ptz = _real(ts=2)                     # 0.75 s sim delay = 0.375 s of wall time
+    _drv, _cam, _optics, ptz = _real(ts=2)                     # 0.75 s sim delay = 0.375 s of wall time
     ptz.move(pan=0, tilt=0, zoom=0, timeout_s=10)
     res = probe_motion(ptz, 0.0, 0.0, 6.0, 6.0)
     assert res["readback"] == "echo"
@@ -257,7 +264,7 @@ def test_panel_locks_calibrate_and_clears_stale_status() -> None:
 
 
 def test_link_routes_save_list_and_roles(env) -> None:
-    synth = [x["serial"] for x in as_(env, "operator").get("/api/ptz/cameras").json() if x["serial"] != SER][0]
+    synth = next(x["serial"] for x in as_(env, "operator").get("/api/ptz/cameras").json() if x["serial"] != SER)
     c = as_(env, "technician")
     r = c.post(f"/api/ptz/{SER}/link", json={"picture": synth, "via": "camera", "controls": SER})
     assert r.status_code == 403 or r.json().get("error") == "forbidden"
@@ -293,7 +300,7 @@ def test_link_test_moves_a_little_and_back(env, monkeypatch) -> None:
     end = c.get(f"/api/ptz/{SER}").json()["pose"]
     assert end["pan"] == start["pan"] and end["tilt"] == start["tilt"]
     # pictures from a camera that does not move with these motors: the picture does not follow
-    synth = [x["serial"] for x in c.get("/api/ptz/cameras").json() if x["serial"] != SER][0]
+    synth = next(x["serial"] for x in c.get("/api/ptz/cameras").json() if x["serial"] != SER)
     svc = get_ptz(env.ctx)
     guard = svc.guard
     monkeypatch.setattr(svc, "guard", lambda serial, *a, **k: None if serial == synth else guard(serial, *a, **k))

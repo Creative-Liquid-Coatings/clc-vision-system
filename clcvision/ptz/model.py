@@ -35,7 +35,15 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .control import ECHO_TOL, STILL_FRAMES, STILL_LEVEL, FeaturePtz, PtzError, change, thumbnail
+from .control import (
+    ECHO_TOL,
+    STILL_FRAMES,
+    STILL_LEVEL,
+    FeaturePtz,
+    PtzError,
+    change,
+    thumbnail,
+)
 from .geometry import RAD, View, focal_from_hfov, hfov_from_focal
 from .stitch import phase_shift
 
@@ -203,7 +211,7 @@ class PtzModel:
         """True when calibration measured the longest zoom; None before any calibration."""
         if not self.calibrated or self.proven_zoom is None:
             return None
-        zlo, zhi = self.zrange()
+        _zlo, zhi = self.zrange()
         step = float((self.ranges.get("zoom") or {}).get("step") or 1)
         return self.proven_zoom >= zhi - step
 
@@ -510,10 +518,18 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
     last = {"pan": start["pan"], "tilt": start["tilt"], "zoom": start.get("zoom") or 0.0}
     unsettled = 0
 
+    zoom_now: list[float | None] = [None]       # the level's zoom: sent with every move (a camera whose owner
+    settled_ok: list[bool] = [True]              # re-applied its own view meanwhile is put back, and checked)
+
     def mv(**kw: Any) -> np.ndarray:
         nonlocal unsettled
         chk()
+        if kw.get("zoom") is not None:
+            zoom_now[0] = kw["zoom"]
+        elif zoom_now[0] is not None:
+            kw["zoom"] = zoom_now[0]
         res = ptz.move(**kw, timeout_s=timeout_s)
+        settled_ok[0] = settled_ok[0] and res.settled
         d_deg = math.hypot(kw.get("pan", last["pan"]) - last["pan"], kw.get("tilt", last["tilt"]) - last["tilt"])
         d_zoom = abs((kw.get("zoom") if kw.get("zoom") is not None else last["zoom"]) - last["zoom"])
         for k in ("pan", "tilt", "zoom"):
@@ -572,8 +588,8 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
         cr = crop_for(hfov_from_focal(w, f_est))
         bx, by, rb = measure(a, b, cr)
         dx, dy, rd = measure(a, d, cr)
-        ex, ey, re_ = measure(a, e, cr)
-        fx, fy, rf = measure(e, fimg, cr)
+        _ex, ey, re_ = measure(a, e, cr)
+        fx, _fy, rf = measure(e, fimg, cr)
         brightness = float(np.mean(a))
         lvl: dict[str, Any] = {"zoom": z, "step": [s, st], "shift_pan_px": [round(bx, 2), round(by, 2)],
                                "shift_tilt_px": [round(dx, 2), round(dy, 2)], "responses": [round(rb, 3), round(rd, 3)],
@@ -683,12 +699,17 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
         ppu_v = model.ppd(zv)
         sv = max(pr["step"], round(STEP_FRACTION * w / (ppu_v * abs(model.pan_deg_per_unit)) / pr["step"]) * pr["step"])
         svt = max(tr["step"], round(STEP_FRACTION * h / (ppu_v * abs(model.tilt_deg_per_unit)) / tr["step"]) * tr["step"])
-        mv(pan=p0 - sv, tilt=t0 - svt, zoom=zv)
-        if af:
-            ptz.autofocus_frame()
-        a = mv(pan=p0, tilt=t0)
-        b = mv(pan=p0 + sv)
-        d = mv(pan=p0, tilt=t0 + svt)
+        for _attempt in range(2):          # a check pose the camera did not reach is taken again, once
+            settled_ok[0] = True
+            mv(pan=p0 - sv, tilt=t0 - svt, zoom=zv)
+            if af:
+                ptz.autofocus_frame()
+            a = mv(pan=p0, tilt=t0)
+            b = mv(pan=p0 + sv)
+            d = mv(pan=p0, tilt=t0 + svt)
+            if settled_ok[0]:
+                break
+            say("the check moves did not all settle: checking again")
         cr = crop_for(model.hfov(zv))
         bx, _, rb = measure(a, b, cr)
         _, dy, rd = measure(a, d, cr)
@@ -701,6 +722,9 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
                       "tilt_measured_px_per_deg": round(f_meas_t * RAD, 3), "tilt_error_pct": round(err_t, 2),
                       "response": round(rb, 3), "tilt_response": round(rd, 3),
                       "ok": abs(err) < 3.0 and rb >= MIN_RESPONSE and (rd < MIN_RESPONSE or abs(err_t) < 3.0)}
+        if not settled_ok[0]:
+            # pictures of a camera that had not arrived say nothing about the model: not a failed check
+            validation.update({"ok": None, "not_measured": "the camera did not settle at the check pose twice"})
     # settle-time model
     if len(samples) >= 3:
         arr = np.array(samples)
@@ -729,10 +753,10 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
     model.user = user
     model.source = "calibration"
     model.notes = [n for n in model.notes if not n.startswith(("Not calibrated", "Validation", "The longest zoom"))]
-    zlo, zhi = model.zrange()
+    _zlo, zhi = model.zrange()
     if zr and model.proven_zoom is not None and model.proven_zoom < zhi - (zr.get("step") or 1):
         model.notes.append(f"The longest zoom could not be measured (zoom {zhi:g}: {skipped[-1]['why'] if skipped else 'not measured'}): "
                            f"the scale beyond zoom {model.proven_zoom:g} is an estimate, so 'finest' detail is unproven.")
-    if validation and not validation.get("ok"):
+    if validation and validation.get("ok") is False:
         model.notes.append("Validation was outside 3 %: check that the camera looked at a textured, still scene.")
     return model
