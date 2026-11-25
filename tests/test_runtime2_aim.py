@@ -286,3 +286,17 @@ def test_a_shot_without_a_focus_bracket_waits_for_the_autofocus():
     got = aimmod.sharpness(frame.image)
     truth = frame.meta.get("truth") or {}
     assert got >= 0.85 * ref, (got, ref, shot.to_dict(), truth)
+
+
+def test_the_wait_for_a_still_picture_covers_the_measured_command_delay():
+    m = PtzModel(serial="PTZ0001", width=OV_W, height=OV_H, ranges={}, points=[ZoomPoint(0.0, PAN_PX / RAD)],
+                 tilt_deg_per_unit=-TILT_PX / PAN_PX, calibrated=CAL, validation={"ok": True},
+                 motion={"readback": "echo", "delay_s": 0.75})
+    slept: list[float] = []
+    s = aimmod.AimShooter(PtzFleet(world()), "station-1", sleep=slept.append, models=lambda role: m)
+    assert s.motion_delay_ms("main") == pytest.approx(800.0)
+    cam, home = _roles()
+    frame, shot = s.shoot(cam, home, LABEL_AT, (OV_H, OV_W))
+    assert frame is not None and slept and slept[0] == pytest.approx(0.8)    # not the AimSpec's 0.5 s
+    uncal = PtzModel.from_dict({**m.to_dict(), "calibrated": None})            # an assumed delay is not used
+    assert aimmod.AimShooter(PtzFleet(world()), "station-1", models=lambda r: uncal).motion_delay_ms("main") == 0.0

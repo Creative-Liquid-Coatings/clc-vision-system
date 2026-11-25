@@ -325,6 +325,22 @@ class AimShooter:
         """Send a camera back to its overview settings (a tour cut short); the next wait_home confirms it."""
         return self._start_homing(role, home, aim)
 
+    def motion_delay_ms(self, role: str) -> float:
+        """The command-to-motion delay a calibration measured for this camera (PtzModel.motion["delay_s"]), in ms;
+        0 without a calibrated model. Pictures from before it still show the old view, so the wait for a still
+        picture never ends earlier (simulator like the real camera at 0.75 s: the bracket ran before the head moved;
+        through the station's own picture path the real HD Camera starts ~0.1 s after a command, lane PTZ2)."""
+        if self._models is None:
+            return 0.0
+        try:
+            model = self._models(role)
+            if model is None or not getattr(model, "calibrated", None):
+                return 0.0
+            delay = (getattr(model, "motion", None) or {}).get("delay_s")
+            return 0.0 if delay is None else max(0.0, float(delay) * 1000.0 + 50.0)
+        except Exception:  # noqa: BLE001 - no delay known: the AimSpec's own wait
+            return 0.0
+
     def model_for(self, aim: AimSpec, home: CameraRole, shape: tuple[int, ...]) -> tuple[Any | None, str]:
         """(the PTZ model that aims this shot, or None; why a model of this camera is not used)."""
         if self._models is None:
@@ -361,7 +377,8 @@ class AimShooter:
         try:
             self._apply(aim.camera_role, cam, features)
             moved = True
-            frame, waited = self._wait_still(aim.camera_role, aim.settle_ms, aim.max_settle_ms)
+            min_ms = max(float(aim.settle_ms), self.motion_delay_ms(aim.camera_role))
+            frame, waited = self._wait_still(aim.camera_role, min_ms, aim.max_settle_ms)
             shot.settle_ms = round(waited, 1)
             if frame is None:
                 shot.error = f"image still moving {waited:.0f} ms after turning to the target"
@@ -375,7 +392,7 @@ class AimShooter:
                 log.warning("aimed shot %s: the camera did not reach %s; sending the move again", cam.role,
                             _describe(missed))
                 self._apply(aim.camera_role, cam, features)
-                frame, waited2 = self._wait_still(aim.camera_role, aim.settle_ms, aim.max_settle_ms)
+                frame, waited2 = self._wait_still(aim.camera_role, min_ms, aim.max_settle_ms)
                 shot.settle_ms = round(waited + waited2, 1)
                 if frame is None:
                     shot.error = f"image still moving {waited2:.0f} ms after sending the move again"
