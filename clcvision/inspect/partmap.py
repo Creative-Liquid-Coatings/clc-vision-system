@@ -183,6 +183,12 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
             if note:
                 scene.notes.append(note)
             timings["stage1_cached"] = round((time.perf_counter() - t) * 1000.0, 1)
+            # the same timing entries as a fresh map (0 ms: taken from the cache), so the saved part map has the same
+            # shape whether or not this picture was mapped before in this process
+            for name, used in (("outline", need_mask), ("codes", run_codes), ("labels", run_labels),
+                               ("label_codes", bool(scene.labels) and run_label_codes)):
+                if used:
+                    timings.setdefault(name, 0.0)
             _start_outline_jobs(pool, scene, kinds, futs, timings, errors)
         else:
             f_seg = pool.submit(_timed, "outline", lambda: outline.segment(scene), timings, errors) \
