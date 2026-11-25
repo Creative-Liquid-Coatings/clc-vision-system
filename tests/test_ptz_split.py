@@ -271,3 +271,11 @@ def test_coarse_pan_tilt_echo_counts_as_the_commanded_position() -> None:
     assert ctl.read()["Tilt"]["value"] == -41
     ptz = FeaturePtz("NET-x", split.SplitBackend(ctl, lambda t: _frame(1, 0), settle_s=0, latency_s=0))
     assert ptz.pose()["pan"] == -45
+
+
+
+def test_cad_register_reduced_size_matches_the_silhouette_raster() -> None:
+    """Real scour mosaic 2458 x 1755 px: register() reduced it to 877 rows, the silhouette raster to 878 (ValueError)."""
+    from clcvision.cad.register import reduced_size
+    for w, h in ((2458, 1755), (1920, 1080), (1229, 877), (3, 5)):
+        assert reduced_size(w, h, 0.5) == (round(w * 0.5), round(h * 0.5))
