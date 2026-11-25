@@ -155,7 +155,8 @@ def test_tour_page_detection(tmp_path):
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")
 @pytest.mark.parametrize("rel", ["js/overlay.js", "js/help.js", "js/page-reports.js", "js/auto-program.js", "js/ui.js",
                                  "js/page-inspect.js", "js/page-cameras.js", "js/page-plc.js", "js/device-picker.js",
-                                 "js/page-run.js", "studio/navigator.js", "studio/studio.js", "studio/dialogs.js"])
+                                 "js/page-run.js", "studio/navigator.js", "studio/studio.js", "studio/dialogs.js",
+                                 "js/page-diagnostics.js", "js/ptz-panel.js"])
 def test_changed_modules_parse(rel, tmp_path):
     copy = tmp_path / (Path(rel).stem + ".mjs")
     copy.write_text(src(rel), encoding="utf-8")
@@ -234,3 +235,49 @@ def test_disk_texts_have_no_nested_brackets():
     assert crit["level"] == "critical" and "%))" not in crit["text"] and crit["text"].endswith("GB free of 2000 GB, 2.5 %).")
     assert warn["level"] == "warn" and warn["text"] == "Disk space is getting low: 150.0 GB free of 2000 GB, 7.5 %."
     assert ok["text"] == "Disk OK: 1000.0 GB free of 2000 GB, 50.0 %."
+
+
+# ------------------------------------------------------------------- continuation after merging CAM2 and SPEED2
+def test_diagnostics_has_the_save_pictures_after_switch():
+    js = src("js/page-diagnostics.js")
+    # the state comes with the station status; a station without the setting is never asked (no 409 per refresh)
+    assert 'typeof st.evidence_after !== "boolean"' in js and "Not available on this station." in js
+    assert 'api("POST", "/api/station/evidence-after", { on: want })' in js
+    assert 'api("GET", "/api/station/evidence-after"' not in js
+    assert 'can("engineer") ? {} : { disabled: true, why: needRole("engineer") }' in js
+    assert 'confirmBox("Save pictures after the result?"' in js and "pictures_pending" in js
+    topic = (STATIC.parents[1] / "help" / "content" / "pages" / "diagnostics.md").read_text(encoding="utf-8")
+    assert "### Save pictures after the result" in topic
+
+
+def test_evidence_after_route_and_status(app, monkeypatch):
+    st = app.state.ctx.station
+    state = {"on": False}
+    monkeypatch.setattr(st, "evidence_after", lambda: state["on"], raising=False)
+
+    def set_after(on, user):
+        state["on"] = bool(on)
+        return {"evidence_after": state["on"]}
+
+    monkeypatch.setattr(st, "set_evidence_after", set_after, raising=False)
+    _status_with(app, monkeypatch, evidence_after=False, pictures_pending=0)
+    c = TestClient(app)
+    c.post("/api/me", json={"name": "Tess", "role": "technician"})
+    assert c.post("/api/station/evidence-after", json={"on": True}).status_code in (403, 409)
+    assert state["on"] is False
+    c.post("/api/me", json={"name": "Erin", "role": "engineer"})
+    assert c.post("/api/station/evidence-after", json={"on": True}).json()["evidence_after"] is True
+    assert state["on"] is True
+    d = c.get("/api/diagnostics").json()
+    assert d["station"]["evidence_after"] is False      # status() is patched above; the page reads this key
+
+
+def test_ptz_live_picture_does_not_poll_a_locked_page_and_backs_off():
+    js = src("js/ptz-panel.js")
+    assert "if (document.body.dataset.locked || document.hidden) { S.liveTimer = setTimeout(tick, 2000); return; }" in js
+    assert "Math.min(10000, 1500 * S.liveFails)" in js
+
+
+def test_fast_locator_field_reads_as_a_switch():
+    js = src("studio/dialogs.js")
+    assert '"Find big position patterns faster"' in js and "0.1 px" not in js

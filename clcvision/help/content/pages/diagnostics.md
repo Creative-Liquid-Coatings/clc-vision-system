@@ -17,6 +17,12 @@ tip: Every condition that blocks production, with the action that clears it.
 ### Subsystems
 tip: Cameras, PLC, program store, results database, disk and software modules; a section that failed to load says so.
 
+### Save pictures after the result
+tip: Off (normal): the pictures are saved before the OK/NG goes out. On: the OK/NG goes out first, a little faster.
+- Off: a part whose picture cannot be saved is NOT EVALUATED.
+- On: the result is sent first and the pictures are saved right after it. If a picture cannot be saved, the station stops with the fault "Picture not saved".
+- Changing it needs an engineer; every change goes into the audit trail.
+
 ## Usual steps
 1. Read the first reason and its action; fix it; the list refreshes by itself.
 2. Camera problems: Cameras page, Diagnostics on that camera.

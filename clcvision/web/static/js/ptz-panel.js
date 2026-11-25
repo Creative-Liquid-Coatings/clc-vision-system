@@ -302,10 +302,13 @@ export function mountPtzPanel(root, serial, opts = {}) {
     const img = el("img", { class: "ptz-live", alt: "Live picture of " + serial + " (double-click to centre a point)" });
     const tick = () => {
       if (S.dead) return;
+      // QA3: a page locked for this role (operator on Build a full program) or a hidden tab does not fetch live
+      // pictures, and a camera that refuses (409 in use / lost) is asked less often (1.5 s, 3 s, ... up to 10 s).
+      if (document.body.dataset.locked || document.hidden) { S.liveTimer = setTimeout(tick, 2000); return; }
       const next = "/api/cameras/live/" + enc + ".jpg?w=640&q=70&t=" + Date.now();
       const pre = new Image();
-      pre.onload = () => { img.src = pre.src; S.liveTimer = setTimeout(tick, 250); };
-      pre.onerror = () => { S.liveTimer = setTimeout(tick, 1500); };
+      pre.onload = () => { S.liveFails = 0; img.src = pre.src; S.liveTimer = setTimeout(tick, 250); };
+      pre.onerror = () => { S.liveFails = (S.liveFails || 0) + 1; S.liveTimer = setTimeout(tick, Math.min(10000, 1500 * S.liveFails)); };
       pre.src = next;
     };
     tick();

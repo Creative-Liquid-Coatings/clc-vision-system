@@ -1,6 +1,6 @@
 // Diagnostics: "Why not ready?" first, then every subsystem. Sections that failed to load say so.
-import { el, api, fmtTime, fmtNum } from "/static/js/common.js";
-import { empty, errorBox, mount, card, table, kv, lamp, stateBadge, onLive, fmtAge } from "/static/js/ui.js";
+import { el, api, fmtTime, fmtNum, toast } from "/static/js/common.js";
+import { empty, errorBox, mount, card, table, kv, lamp, stateBadge, onLive, fmtAge, button, can, needRole, confirmBox, helpTip } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 
@@ -16,6 +16,38 @@ function conditions(d) {
     el("div", {}, el("strong", {}, c.label)),
     el("div", {}, c.ok ? el("span", { class: "ok-text small" }, "OK") : el("div", {}, el("div", { class: "why" }, c.reason || "Not satisfied"),
       c.action ? el("div", { class: "act" }, "Action: " + c.action) : null)))));
+}
+
+// Lane QA3 (2026-11-25): the station setting "Save pictures after the result" (lane SPEED2, POST
+// /api/station/evidence-after) had no switch anywhere. It lives here, next to the evidence storage it changes.
+// The state comes with the station status (status.evidence_after); a station without the setting is not asked at all
+// (no red 409 in the console on every refresh).
+const PICS_HELP = "Off (normal): the pictures are saved before the OK/NG result goes out; a part whose picture cannot be " +
+  "saved is NOT EVALUATED. On: the OK/NG result goes out first and the pictures are saved right after it (faster cycle); " +
+  "if a picture cannot be saved, the station stops with the fault 'Picture not saved'.";
+let pics = null;          // {evidence_after, help} | {missing: text}
+
+function picsRow(st) {
+  if (typeof st.evidence_after !== "boolean") return ["Save pictures after the result", el("span", { class: "muted small" }, "Not available on this station.")];
+  pics = { help: PICS_HELP, ...(pics || {}), evidence_after: st.evidence_after };
+  const on = !!pics.evidence_after;
+  const flip = button(on ? "Turn off" : "Turn on", async (e, b) => {
+    const want = !on;
+    if (want && !(await confirmBox("Save pictures after the result?", pics.help || "", "Turn on"))) return;
+    b.disabled = true;
+    try {
+      const out = await api("POST", "/api/station/evidence-after", { on: want });
+      pics = { ...pics, ...out };
+      st.evidence_after = !!out.evidence_after;
+      toast(out.evidence_after ? "Pictures are now saved right after the result." : "Pictures are now saved before the result (normal).", "ok");
+      load();
+    } catch (err) { /* api() showed it */ } finally { b.disabled = false; }
+  }, can("engineer") ? {} : { disabled: true, why: needRole("engineer") });
+  flip.dataset.qa = "evidence-after";
+  const waiting = Number(st.pictures_pending || 0);
+  return ["Save pictures after the result", el("span", { class: "row-inline" },
+    el("strong", {}, on ? "On" : "Off (normal)"), " ", flip, " ",
+    helpTip("", pics.help || ""), waiting > 0 ? el("span", { class: "muted small" }, " " + waiting + " picture(s) waiting to be saved") : null)];
 }
 
 function sectionError(d, name) {
@@ -47,11 +79,12 @@ function render(d) {
         ["Data folder", el("span", { class: "mono" }, disk.path || "-")],
         ["Free", disk.free_gb !== undefined ? fmtNum(disk.free_gb, 1) + " GB of " + fmtNum(disk.total_gb, 1) + " GB (" + fmtNum(disk.free_pct, 1) + " %)" : "-"],
         ["Status", disk.level ? stateBadge(disk.level === "ok" ? "OK" : disk.level === "warn" ? "WARNING" : "FAULT") : "-"],
-        ["Action", disk.action || "-"]])),
+        ["Action", disk.action || "-"], picsRow(st)])),
       card("Audit chain", sectionError(d, "audit"), kv([
         ["Status", chain.ok === true ? stateBadge("OK") : chain.ok === false ? el("span", { class: "badge s-ng" }, "BROKEN at " + chain.first_bad) : "-"],
         ["Entries", chain.entries ?? "-"]]))),
-    el("div", { class: "grid-2 collapse-md" },
+    // QA3: in half a column the Notes column wrapped one word per line at 1366 (driver names pushed out of view)
+    el("div", { class: "stack" },
       card("Drivers", sectionError(d, "drivers"), table([
         { label: "Driver", render: (x) => el("strong", {}, x.label) }, { label: "Installed", render: (x) => lamp(x.installed, !x.installed) },
         { label: "Ready", render: (x) => lamp(x.ready, x.installed && !x.ready) }, { label: "Version", render: (x) => x.version },

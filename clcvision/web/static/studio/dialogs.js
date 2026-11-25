@@ -175,7 +175,10 @@ export async function settingsDialog() {
       field("Name", f.name),
       field("Part numbers", f.parts, "comma separated", true),
       field("Max cycle time (ms)", f.cycle, "results slower than this are flagged"),
-      field("Fast locator", f.fast, "Big locator patterns are found on a reduced picture, then placed to 0.1 px on the full picture: several times faster on 4K cameras."),
+      // QA3: the checkbox sat alone in the middle of the column; it now reads as a switch with its words beside it
+      field("Fast locator", el("span", { style: { display: "flex", gap: "8px", alignItems: "center", minHeight: "36px" } }, f.fast,
+        el("span", {}, "Find big position patterns faster")),
+        "A smaller copy of the picture is searched first, then the pattern is placed exactly on the full picture. Same result, several times faster on 4K cameras."),
       field("Revision note", f.revnote, null, true),
       field("Notes", f.notes, null, true)),
     el("h3", {}, "Camera roles"),
