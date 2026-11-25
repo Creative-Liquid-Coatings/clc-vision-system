@@ -114,7 +114,7 @@ def merge_reading(pm: dict[str, Any], fid: str, reading: dict[str, Any], info: d
         s["part_numbers"] = sorted(set(list(s.get("part_numbers") or []) + reading["part_numbers"]))
     line = (f"Zoomed in on {fid}: read {reading['text']!r}." if reading.get("read")
             else f"Zoomed in on {fid}: still not readable.")
-    s["zoom_reads"] = list(s.get("zoom_reads") or []) + [line]
+    s["zoom_reads"] = [x for x in s.get("zoom_reads") or [] if not x.startswith(f"Zoomed in on {fid}:")] + [line]
     return pm
 
 
@@ -130,14 +130,3 @@ def _inside(pt: Any, poly: Any) -> bool:
         if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / ((y2 - y1) or 1e-12):
             inside = not inside
     return inside
-
-
-def crop_box(center: tuple[float, float], feature_px: float, factor: float, size: tuple[int, int]) -> list[list[float]]:
-    """The area of the close-up to analyse: the feature grown 1.8x round the picture centre where it now sits."""
-    w, h = size
-    half = max(40.0, 0.9 * feature_px * factor)
-    cx, cy = center
-    x0, y0 = max(0.0, cx - half), max(0.0, cy - half)
-    x1, y1 = min(w - 1.0, cx + half), min(h - 1.0, cy + half)
-    return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
-

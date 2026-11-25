@@ -15,6 +15,7 @@ from __future__ import annotations
 import difflib
 import json
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -172,6 +173,8 @@ def cad_library(ctx: Any = None, folder: Any = None) -> Any:
     candidates = []
     if folder:
         candidates.append(Path(folder))
+    elif os.environ.get("CLCV_CAD_DIR"):            # the same override the Drawings page uses
+        candidates.append(Path(os.environ["CLCV_CAD_DIR"]))
     if ctx is not None and getattr(ctx, "settings", None) is not None:
         candidates.append(Path(getattr(ctx.settings, "data_dir", ".") or ".") / "cad_models")
     for c in candidates:

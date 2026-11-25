@@ -301,14 +301,13 @@ def zoom_read(body: ZoomReadBody, request: Request) -> dict[str, Any]:
         cid2 = cap["id"] if isinstance(cap, dict) else str(getattr(cap, "id", cap))
         img2 = frame.image
         jc.progress(0.6, "Reading the close-up")
-        hh, ww = img2.shape[:2]
-        area = zoomread.crop_box((ww / 2.0, hh / 2.0), feature_px, zplan["factor"], (ww, hh))
-        pm2 = analyze(img2, region=area, options={"kinds": ["codes", "labels", "text"], "read_text": True},
+        # the whole close-up: the feature fills up to half of it (a tight crop made the label too big a share of the
+        # area for the label finder on the simulator's 4x close-up)
+        pm2 = analyze(img2, region=None, options={"kinds": ["codes", "labels", "text"], "read_text": True},
                       capture_id=cid2)
         store.save_json(cid2, PARTMAP, pm2)
         reading = zoomread.reading_of(pm2)
-        info = {"capture_id": cid2, "zoom": zplan["zoom"], "factor": zplan["factor"], "need": need,
-                "area": area}
+        info = {"capture_id": cid2, "zoom": zplan["zoom"], "factor": zplan["factor"], "need": need}
         fresh = store.load_json(cid, PARTMAP)
         if isinstance(fresh, dict):
             zoomread.merge_reading(fresh, fid, reading, info)
@@ -321,7 +320,7 @@ def zoom_read(body: ZoomReadBody, request: Request) -> dict[str, Any]:
                 if old.get(k):
                     new[k] = old[k]
             extra = [old["clip_sites"]] if old.get("clip_sites") else []
-            new["text"] = " ".join([str(new.get("text") or "").rstrip()] + extra + list(old.get("zoom_reads") or []))
+            new["text"] = " ".join([str(new.get("text") or "").rstrip()] + extra + list(new.get("zoom_reads") or []))
             fresh["summary"] = new
             store.save_json(cid, PARTMAP, fresh)
             store.save_image(cid, OVERLAY, render_overlay(store.image(cid), fresh))

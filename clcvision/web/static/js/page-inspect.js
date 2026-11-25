@@ -155,6 +155,13 @@ function draw() {
       g.font = "11px " + cssVar("--font"); g.fillStyle = g.strokeStyle; g.fillText(s.id + " " + s.status, q[0] + r + 3, q[1] + 4);
     }
   }
+  // deep inspect: planned tiles (faint) and the tiles taken so far (numbered), on the overview
+  if (S.tilePlan && S.tilePlan.length) { g.lineWidth = 1; g.strokeStyle = "rgba(140,140,140,0.6)"; g.setLineDash([3, 3]); for (const o of S.tilePlan) { if (o && o.length > 2) { path(o, true); g.stroke(); } } g.setLineDash([]); }
+  for (const t of S.tiles || []) {
+    if (!t.outline || t.outline.length < 3) continue;
+    g.lineWidth = 2; g.strokeStyle = cssVar("--ok"); g.fillStyle = "rgba(46,160,67,0.10)"; path(t.outline, true); g.fill(); g.stroke();
+    const q = toScreen(t.outline[0]); g.font = "11px " + cssVar("--font"); g.fillStyle = cssVar("--ok"); g.fillText(String(t.tile + 1), q[0] + 3, q[1] + 12);
+  }
   if (S.poly.length) {
     g.lineWidth = 2; g.strokeStyle = cssVar("--accent"); path(S.poly, S.closed); g.stroke();
     if (S.closed) { g.fillStyle = "rgba(59,143,232,0.06)"; g.fill(); }
@@ -232,15 +239,17 @@ function renderTools() {
 }
 
 // ------------------------------------------------------------------ jobs
-function watchJob(id, label, onDone) {
+function watchJob(id, label, onDone, onPartial) {
   if (!id) return;
+  let since = 0;
   S.job = { id, label }; renderTools();
   const box = $("job"); box.hidden = false; box.className = "ins-job";
   const bar = el("i"); const txt = el("span", {}, label + ": starting");
   const cancel = button("Cancel", async () => { try { await api("POST", "/api/jobs/" + encodeURIComponent(id) + "/cancel", {}); } catch { /* shown */ } }, { kind: "sm" });
   mount(box, el("strong", {}, label), el("span", { class: "bar" }, bar), txt, cancel);
   const tick = async () => {
-    let j; try { j = await api("GET", "/api/jobs/" + encodeURIComponent(id), undefined, { quiet: true }); } catch { setTimeout(tick, 1000); return; }
+    let j; try { j = await api("GET", "/api/jobs/" + encodeURIComponent(id) + "?partial_since=" + since, undefined, { quiet: true }); } catch { setTimeout(tick, 1000); return; }
+    if (onPartial && j.partial && j.partial.length) { since = j.partial_next || since + j.partial.length; onPartial(j.partial, j); }
     bar.style.width = Math.round((j.progress || 0) * 100) + "%"; txt.textContent = j.text || j.state;
     if (["done", "error", "cancelled", "failed"].includes(j.state)) {
       S.job = null; renderTools(); cancel.remove();
@@ -324,10 +333,21 @@ function deepTab() {
     button("Start deep inspect", (e) => act(e.currentTarget, async () => {
       const r = await api("POST", "/api/inspect/scour", { serial: ptzCam.serial, capture_id: S.cap.id, polygon: S.poly, detail: S.deep.detail, overlap: 0.25, focus: "auto" });
       S.deep.est = r.estimate || null; renderTab();
-      watchJob(r.job_id || (r.job && r.job.id), "Deep inspect", async (res) => { if (res && res.capture_id) { await openCapture(res.capture_id); loadSources(); } });
-    }), { kind: "primary", disabled: !!why || !can("technician") }),
+      S.tiles = []; S.tilesOf = (r.estimate && r.estimate.tiles) || 0; S.tilePlan = (r.plan && r.plan.outlines) || []; draw();
+      watchJob(r.job_id || (r.job && r.job.id), "Deep inspect", async (res) => {
+        S.tiles = []; S.tilePlan = [];
+        if (!(res && res.capture_id)) return;
+        await openCapture(res.capture_id); loadSources();            // the stitched mosaic
+        const poly = S.cap && S.cap.extra && S.cap.extra.polygon;
+        if (poly && poly.length >= 3) { S.poly = poly.map((p) => [p[0], p[1]]); S.closed = true; draw(); }
+        toast("Mosaic of " + res.tiles + " tiles ready: mapping it now", "ok");
+        await analyse(null);                                       // the part map of the mosaic
+      }, (items) => { for (const t of items) S.tiles.push(t); draw(); renderTab(); });
+    }), { kind: "primary", disabled: !!why || !can("technician") || !!S.job }),
     why ? el("div", { class: "ins-warn" }, why) : null,
-    S.deep.est ? el("div", { class: "ins-note" }, "Estimate: " + S.deep.est.tiles + " tiles, about " + Math.round(S.deep.est.seconds) + " s.") : null));
+    S.deep.est ? el("div", { class: "ins-note" }, "Estimate: " + S.deep.est.tiles + " tiles, about " + Math.round(S.deep.est.seconds) + " s.") : null,
+    S.tiles && S.tiles.length ? el("div", { class: "ins-tiles" }, S.tiles.map((t) => el("span", { class: "ins-tile" + (t.sharpness != null && t.sharpness < 0.5 ? " soft" : ""),
+      title: "Tile " + (t.tile + 1) + ": row " + t.row + ", column " + t.col + ", sharpness " + t.sharpness + (t.retried ? ", refocused" : "") }, String(t.tile + 1)))) : null));
   return out;
 }
 
@@ -355,6 +375,7 @@ function select(id, centre) {
     S.view.x = v.clientWidth / 2 - f.center[0] * S.view.k; S.view.y = v.clientHeight / 2 - f.center[1] * S.view.k; draw();
   }
   if (S.tab !== "results") { S.tab = "results"; renderTabs(); renderTab(); }
+  else renderSelBox();
   const row = document.querySelector('.ins-feat[data-id="' + id + '"]'); if (row) row.scrollIntoView({ block: "nearest" });
 }
 
@@ -368,7 +389,7 @@ function resultsTab() {
   const selF = S.sel && S.pm.features.find((x) => x.id === S.sel);
   return [
     el("div", { class: "ins-summary" }, s.text || ""),
-    selF && READABLE.includes(selF.type) ? zoomBlock(selF) : null,
+    el("div", { id: "selbox" }, selF && READABLE.includes(selF.type) ? zoomBlock(selF) : null),
     (s.hints || []).length || (s.notes || []).length ? el("ul", { class: "ins-hints" }, [...(s.notes || []), ...(s.hints || [])].map((h) => el("li", {}, h))) : null,
     S.pm.outline ? el("label", { class: "ins-check" }, el("input", { type: "checkbox", checked: !S.hidden.has("outline"), onchange: (e) => { toggle("outline", !e.target.checked); } }), "Part outline") : null,
     ORDER.filter((k) => groups[k]).map((k) => el("div", { class: "ins-group" },
@@ -391,6 +412,11 @@ function unreadable(f) {
   const d = f.details || {};
   return !f.content || (d.module_px && d.module_px < 3) || (d.text_note && /too small/.test(d.text_note));
 }
+function renderSelBox() {
+  const box = $("selbox"); if (!box || !S.pm) return;
+  const f = S.sel && S.pm.features.find((x) => x.id === S.sel);
+  box.replaceChildren(...(f && READABLE.includes(f.type) ? [zoomBlock(f)] : []));
+}
 function zoomBlock(f) {
   const d = f.details || {}; const z = d.zoom_read; const adv = S.zoomAdvice && S.zoomAdvice.id === f.id ? S.zoomAdvice : null;
   const ptzCam = (S.ptz || []).find((c) => c.ptz && S.cap && S.cap.source && c.serial === S.cap.source.camera);
@@ -398,7 +424,7 @@ function zoomBlock(f) {
   const canPtz = !!(ptzCam && ptzPose);
   const go = button(canPtz ? "Zoom in and read" : "How much closer?", (e) => act(e.currentTarget, async () => {
     const r = await api("POST", "/api/inspect/zoom-read", { capture_id: S.cap.id, feature_id: f.id });
-    S.zoomAdvice = { id: f.id, ...r }; renderTab();
+    S.zoomAdvice = { id: f.id, ...r }; renderSelBox();
     if (r.job_id) watchJob(r.job_id, "Zoom in and read", async (res) => {
       S.pm = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/partmap");
       S.zoomAdvice = { id: f.id, ...r, result: res }; renderTab(); draw();
@@ -442,11 +468,12 @@ function identifyTab() {
       const rows = Object.values(reg.candidates).sort((a, b) => b.hand_score - a.hand_score);
       out.push(el("div", { class: "ins-sec" }, el("h3", {}, "3D drawing check"),
         el("div", { class: reg.decided ? "ins-summary" : "ins-warn" }, reg.message),
-        el("table", { class: "ins-reg" }, el("tr", {}, ["Drawing", "Hand", "Overlap", "Holes", "Clip sites", "Hand score"].map((h) => el("th", {}, h))),
-          rows.map((c) => el("tr", { class: c.part_number === reg.best && reg.decided ? "best" : "" }, el("td", {}, c.part_number), el("td", {}, c.hand || ""),
-            el("td", {}, fmtNum(c.iou, 2)), el("td", {}, c.holes_seen + " / " + (c.holes || []).length),
-            el("td", {}, (c.sites || []).map((s) => s.id + (s.visible ? " faces camera" : " faces away") + (s.clip_seen ? ", clip seen" : "")).join("; ")),
-            el("td", {}, fmtNum(c.hand_score, 1))))),
+        el("table", { class: "ins-reg" }, el("tr", {}, ["Drawing", "Overlap", "Holes", "Clip sites (side, clip)"].map((h) => el("th", {}, h))),
+          rows.map((c) => el("tr", { class: c.part_number === reg.best && reg.decided ? "best" : "", title: "Hand score " + fmtNum(c.hand_score, 1) + "\n" + [...c.evidence, ...c.against].join("\n") },
+            el("td", {}, c.part_number + " " + (c.hand || "")), el("td", {}, fmtNum(c.iou, 2)), el("td", {}, c.holes_seen + "/" + (c.holes || []).length),
+            el("td", {}, (c.sites || []).map((s) => el("div", { class: s.visible === !!s.clip_seen ? "" : "against" },
+              s.id + ": " + (s.visible ? "front" : "back") + (s.clip_seen ? ", clip" : ", none"))))))),
+        el("div", { class: "ins-note" }, "front = the clip tower faces the camera for that drawing; a clip seen where the tower would be at the back speaks against it."),
         el("div", { class: "ins-timing" }, "3D registration " + Math.round((reg.timings_ms || {}).total_ms || 0) + " ms")));
     }
     if (S.pm && S.pm.clip_sites) out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Clip sites of the drawing"),
