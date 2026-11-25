@@ -130,6 +130,14 @@ def test_probe_ignores_a_start_hidden_by_a_stalled_call() -> None:
     assert ptz.delay_s == res["delay_s"]
 
 
+def test_a_weak_level_whose_pan_and_tilt_disagree_is_not_a_level() -> None:
+    from clcvision.ptz.model import weak_axes_disagree
+    assert weak_axes_disagree(0.109, 0.073, 12323.0, 10702.0)          # live HD Camera, zoom 12288 (lane LIVE1)
+    assert not weak_axes_disagree(0.109, 0.073, 10600.0, 10702.0)      # weak but consistent: kept
+    assert not weak_axes_disagree(0.157, 0.816, 12000.0, 10500.0)      # one strong match: the existing pan/tilt rule
+    assert not weak_axes_disagree(0.56, 0.62, 4655.0, 4765.0)          # strong level
+
+
 # ------------------------------------------------------------------------------------------------ calibration
 def test_calibration_on_the_real_like_camera(real) -> None:
     m, o = real.model, real.optics

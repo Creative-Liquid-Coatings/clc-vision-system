@@ -53,6 +53,7 @@ MIN_RESPONSE = 0.05
 DARK_LEVEL = 25.0           # mean grey level below which a skipped zoom level is reported as "too dark"
 RATIO_SLACK = 1.6           # a measured zoom step may differ from the prior lens curve's step by at most this factor
 STRONG_RESPONSE = 0.25      # both matches at least this good: the level's f_tilt / f_pan counts towards the tilt scale
+WEAK_AGREE = 0.08           # both matches weak: pan and tilt must give the same scale within this share, or no level
 PAN_PREFERRED = 0.5         # the pan fit is used unless its match is below this fraction of the tilt match
 LEVEL_RESPONSE = 0.1        # a zoom level counts only when at least one of its two matches reaches this
 
@@ -487,6 +488,17 @@ def time_move(ptz: FeaturePtz, *, timeout_s: float = MOVE_PROBE_S, **target_kw: 
             "noise": round(noise, 3), "frames": frames}
 
 
+def weak_axes_disagree(r_pan: float, r_tilt: float, f_pan: float, f_tilt_scaled: float) -> bool:
+    """Both picture matches weak (< STRONG_RESPONSE) and the pan and tilt fits disagree by more than WEAK_AGREE: the
+    level's scale is not known. Live HD Camera 2026-11-25 (lane LIVE1), zoom 12288 on the dark part: pan 0.109 gave
+    12323 px, tilt 0.073 gave 10702 px; the pan value was taken (+17 % against the 10480 px measured three times before)
+    and the 'best' deep inspect placed its 19 tiles from it: 4 of 52 pairs registered, a doubled date sticker."""
+    if max(r_pan, r_tilt) >= STRONG_RESPONSE or min(r_pan, r_tilt) < MIN_RESPONSE:
+        return False
+    lo = max(min(f_pan, f_tilt_scaled), 1e-9)
+    return abs(f_pan - f_tilt_scaled) / lo > WEAK_AGREE
+
+
 DELAY_WINDOW_S = 0.5          # a start time known only within more than this is an upper bound, not a measurement
 
 
@@ -680,6 +692,14 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
         if pan_ok and tilt_ok and min(rb, rd) >= STRONG_RESPONSE:
             aspects.append(f_tilt / max(f_pan, 1e-9))
         k_now = float(np.median(aspects)) if aspects else 1.0
+        if pan_ok and tilt_ok and aspects and weak_axes_disagree(rb, rd, f_pan, f_tilt / k_now):
+            why = (f"weak match: pan and tilt give scales {f_pan:.0f} and {f_tilt / k_now:.0f} px "
+                   f"(responses {rb:.3f}, {rd:.3f})")
+            say(f"zoom {z}: {why}; left out - the scale here is not measured")
+            lvl["skipped"] = why
+            skipped.append({"zoom": z, "why": why, "responses": [round(rb, 3), round(rd, 3)]})
+            levels_out.append(lvl)
+            continue
         # both axes measure the same lens: pan (the wider, more precise step) unless its pictures matched much worse
         # than the tilt ones (the real HD Camera at zoom 12288: pan 0.157 against tilt 0.816, and the pan fit was
         # 10 % off); the tilt fit counts through the tilt scale measured at the levels where both matched well
