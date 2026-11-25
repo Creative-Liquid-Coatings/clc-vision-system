@@ -386,6 +386,12 @@ class StationServiceImpl:
     def _prepare_cameras(self, program: Program) -> None:
         """Write the program's camera settings when it is armed instead of on the first trigger, so the first part
         does not wait for the changeover. Skipped while an inspection runs; the trigger checks again and reports."""
+        busy = [b.serial for b in (self._binding_or_none(c.role) for c in program.cameras if c.aim is None)
+                if b is not None and self._ptz_job(b.serial)]
+        if busy:
+            log.info("camera settings for P%s r%s not written when armed: %s in use by a PTZ job", program.number,
+                     program.revision, ", ".join(busy))
+            return
         if not self._trigger_lock.acquire(blocking=False):
             return
         try:
@@ -445,7 +451,9 @@ class StationServiceImpl:
     def _reasons(self, program: Program | None, prog_reasons: list[Reason], purpose: str) -> list[Reason]:
         """Live not-ready reasons for a production or challenge trigger (engineering triggers are not gated)."""
         if purpose == ENGINEERING:
-            return [] if self._initialized else [reason(0, NR_STARTING, "Station is starting")]
+            if not self._initialized:
+                return [reason(0, NR_STARTING, "Station is starting")]
+            return self._ptz_job_reasons(program)     # never mid-PTZ-job, even in Test mode
         out: list[Reason] = []
         if not self._initialized:
             out.append(reason(0, NR_STARTING, "Station is starting", "Wait for start-up to finish"))
@@ -545,7 +553,13 @@ class StationServiceImpl:
                 index = self._camera_index()
             seen = index.get(b.serial)
             held = self.__dict__.get("_held_text", {}).get(b.serial) if seen == "held" else None
-            if held is not None:
+            job = self._ptz_job(b.serial)
+            if job:
+                # a PTZ job (calibration, panorama, ...) moves this camera: a trigger now would write the program's
+                # view in the middle of it and judge a picture of wherever the job points (lane PTZ2 open item 1)
+                out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} (role '{role}') is in use by a PTZ job ({job})",
+                                  "Wait for the job to finish or cancel it on the camera's PTZ page", role))
+            elif held is not None:
                 # connected, but another program on this PC holds it (live station 2026-11-25: READY, then every
                 # grab failed); clears by itself once the fleet opens the camera
                 out.append(reason(2001, NR_CAMERA, held[0], held[1], role))
@@ -917,6 +931,39 @@ class StationServiceImpl:
         # (the wait for the camera's return from the last close-ups is not inspection time either; lane REVIEW F9)
         budget = max(1, int(program.max_cycle_ms - ((time.perf_counter() - run.t0) * 1000.0 - settings_ms - home_ms)))
         return AutoSelect.record(self._execute(run, program, images, budget), decision)
+
+    def _ptz_job_reasons(self, program: Program | None) -> list[Reason]:
+        """A role whose camera a PTZ job holds: not ready, in every mode (a test trigger would write the program's
+        view in the middle of the job and judge a picture of wherever it points)."""
+        out: list[Reason] = []
+        for cam in (program.cameras if program is not None else []):
+            if cam.aim is not None:
+                continue
+            b = self._binding_or_none(cam.role)
+            job = self._ptz_job(b.serial) if b is not None else None
+            if job:
+                out.append(reason(2001, NR_CAMERA, f"Camera {b.serial} (role '{cam.role}') is in use by a PTZ job "
+                                  f"({job})", "Wait for the job to finish or cancel it on the camera's PTZ page",
+                                  cam.role))
+        return out
+
+    def _binding_or_none(self, role: str) -> Any:
+        try:
+            return self._fleet.binding(self._station_id, role)
+        except Exception:  # noqa: BLE001 - no binding
+            return None
+
+    def _ptz_job(self, serial: str) -> str | None:
+        """The PTZ job that holds this camera now (fleet.ptz_job), or None. While one does, the station neither writes
+        camera settings nor triggers on it (lane RUNTIME2, PTZ2 open item 1)."""
+        probe = getattr(self._fleet, "ptz_job", None)
+        if not callable(probe):
+            return None
+        try:
+            job = probe(serial)
+        except Exception:  # noqa: BLE001 - only a readiness hint
+            return None
+        return job if isinstance(job, str) and job else None
 
     def _ptz_model(self, role: str) -> Any:
         """The saved PTZ model (data_dir/ptz/<serial>.json) of the camera bound to a role, or None; reloaded when the

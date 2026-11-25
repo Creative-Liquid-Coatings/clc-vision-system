@@ -196,11 +196,15 @@ def _teach_closeups(program: Program, images: dict[str, np.ndarray]) -> Program:
     """Teaching on an aimed camera role (lane RUNTIME2, 2026-11-25): the teach session runs a cut-down copy of the
     program (the tool's fixture chain only), without the overview tool that aims the close-up. When that aim target
     is not in the program at all and the aimed close-up picture is supplied, the picture itself is the aimed shot:
-    the role's tools run on it like a fixed camera's. A program that has its aim target is not touched (the target's
-    verdict still gates the close-up tools), and without the close-up picture nothing changes (no image)."""
+    the role's tools run on it like a fixed camera's. Only a program with no tool on the aim's overview role at all
+    qualifies (the cut-down copy): a full program whose aim points at a missing tool stays a configuration error, a
+    program that has its aim target is not touched (the target's verdict still gates the close-up tools), and
+    without the close-up picture nothing changes (no image)."""
     ids = {t.id for t in program.tools}
+    roles = {t.camera_role for t in program.tools}
     lone = {c.role for c in program.cameras
-            if c.aim is not None and c.aim.target_tool not in ids and images.get(c.role) is not None}
+            if c.aim is not None and c.aim.target_tool not in ids and c.aim.camera_role not in roles
+            and images.get(c.role) is not None}
     if not lone:
         return program
     cams = [c.model_copy(update={"aim": None}) if c.role in lone else c for c in program.cameras]
