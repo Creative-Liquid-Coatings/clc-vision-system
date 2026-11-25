@@ -186,6 +186,17 @@ def test_block_id_order_wraps_without_zero():
 
 # ------------------------------------------------------------------------------------------- emulator streams
 
+# Receiver timing for the full-size streams (lane SPEED2, 2026-11-25). The emulator and the receiver are two threads of
+# this test process sending a 1080p / 5 MP frame as one burst over loopback; on a loaded PC (80-100 % CPU) the receiver
+# thread is starved and its wall-clock limits (20 ms packet timeout, 25 ms between resend rounds, 4 rounds, 0.4 s per
+# block) declared packets missing that were still queued in its 32 MB socket buffer: spurious resends (loss 9 % > 5 %)
+# and incomplete 5 MP frames. A starved thread is not a lossy link, so these tests give the receiver the patience a
+# real station's dedicated NIC gets for free. What they prove is unchanged: the emulator still drops 1-2 % and
+# reorders 1 %, every frame must be complete and bit-exact, resends must have happened and the measured loss must stay
+# in the same band.
+LOADED_PC_STREAM = {"packet_timeout_s": 0.25, "resend_interval_s": 0.25, "max_resend_rounds": 8, "block_timeout_s": 4.0}
+
+
 def _open(emu, **kw):
     drv = GigEVisionDriver(interfaces=["127.0.0.1"], gvcp_port=emu.gvcp_port, discovery_timeout_s=0.3, **kw)
     drv.discover()
@@ -194,10 +205,10 @@ def _open(emu, **kw):
 
 def test_mono8_1920x1080_with_loss_and_reordering_is_bit_exact():
     with GigEEmulator(width=1920, height=1080, loss_rate=0.02, reorder_rate=0.01, seed=3) as emu:
-        _, handle = _open(emu)
+        _, handle = _open(emu, stream_options=LOADED_PC_STREAM)
         try:
             for _ in range(3):
-                frame = handle.grab(3000)
+                frame = handle.grab(10000)
                 assert frame.status == GOOD, frame.meta
                 assert frame.image.shape == (1080, 1920) and frame.meta["resent"] > 0
                 assert np.array_equal(frame.image, emu.expected_values(frame.frame_id))
@@ -211,13 +222,13 @@ def test_mono8_1920x1080_with_loss_and_reordering_is_bit_exact():
 def test_bayer_2448x2048_with_loss_is_bit_exact():
     with GigEEmulator(width=2448, height=2048, sensor="BayerRG", model="GV-EMU-2448C", loss_rate=0.01,
                       seed=5) as emu:
-        _, handle = _open(emu)
+        _, handle = _open(emu, stream_options=LOADED_PC_STREAM)
         try:
             applied = handle.apply_profile(CameraProfile(role="r", imaging_class="c",
                                                          features={"PixelFormat": "BayerRG8"}))
             assert applied.ok
             for _ in range(2):
-                frame = handle.grab(5000)
+                frame = handle.grab(10000)
                 assert frame.status == GOOD, frame.meta
                 assert frame.image.shape == (2048, 2448, 3) and frame.meta["pixel_format"] == "BayerRG8"
                 expected, _ = convert(emu.expected_payload(frame.frame_id), 2448, 2048, "BayerRG8")
