@@ -315,7 +315,7 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                 progress: Callable[[float, str], None] | None = None, capture_kind: str | None = None,
                 use_partmap: Any = "auto", area_margin: float = AREA_MARGIN,
                 hint_text: str | list[str] | None = None, start_poses: dict[str, Any] | None = None,
-                fast: bool = True) -> dict[str, Any]:
+                fast: bool = True, cancel_check: Callable[[], None] | None = None) -> dict[str, Any]:
     """Compare the part in 'image' with a 3D drawing (see the module doc).
 
     region: the area drawn round the part (picture px) - grown by 'area_margin' x its size before the part is
@@ -413,7 +413,7 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         reg = None
         if hint is not None:
             try:
-                reg = register(img, cand, box, focal=focal, mask=mask, hint=hint, fast=quick)
+                reg = register(img, cand, box, focal=focal, mask=mask, hint=hint, fast=quick, check=cancel_check)
             except RegistrationError:
                 reg = None
             if reg is not None and n_c == 0 and reg.iou < START_MIN_IOU:
@@ -425,7 +425,7 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                 start_used[cand.part_number] = str(how)
         if reg is None:
             try:
-                reg = register(img, cand, box, focal=focal, mask=mask, fast=fast)
+                reg = register(img, cand, box, focal=focal, mask=mask, fast=fast, check=cancel_check)
             except RegistrationError as exc:
                 tried.append((0.0, cand, exc))
                 continue

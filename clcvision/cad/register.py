@@ -18,7 +18,7 @@ import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -438,8 +438,12 @@ def _result_key(image: np.ndarray, model: CadModel, box: tuple[int, int, int, in
 
 
 def register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int], *, focal: float | None = None,
-             hint: CameraPose | None = None, mask: np.ndarray | None = None, fast: bool = False) -> Registration:
+             hint: CameraPose | None = None, mask: np.ndarray | None = None, fast: bool = False,
+             check: Callable[[], None] | None = None) -> Registration:
     """Rigid pose of 'model' for the part inside 'box' (full-frame px). Raises RegistrationError when it fails.
+
+    check (lane CADFIX): called between the steps (after the segmentation, the view search's candidate fits, before
+    the edge refinement); it raises to stop - the job's Cancel. A step already running finishes first.
 
     Speed (lane SPEED2, 2026-11-25; identical poses and scores): each pose is rendered once (_Views), the fit's
     residual is computed without the general projection's overhead, and the same image + drawing + area + start pose
@@ -466,7 +470,7 @@ def register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int],
             _RESULTS.move_to_end(key)
     if hit is not None:
         return Registration(hit.pose, hit.iou, hit.edge_fit_px, (time.perf_counter() - t0) * 1000.0, dict(hit.info))
-    reg = (_register_fast if fast else _register)(image, model, box, focal_used, hint, mask, t0)
+    reg = (_register_fast if fast else _register)(image, model, box, focal_used, hint, mask, t0, check)
     with _RESULTS_LOCK:
         _RESULTS[key] = reg
         while len(_RESULTS) > RESULT_CACHE:
@@ -482,13 +486,20 @@ def _fit_hypothesis(model: CadModel, pose: CameraPose, dist_mask: np.ndarray, ob
     return _iou(model, fitted, obs_small, size, scale, views), fitted
 
 
+def _stop(check: Callable[[], None] | None) -> None:
+    if check is not None:
+        check()
+
+
 def _register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int], focal: float,
-              hint: CameraPose | None, mask: np.ndarray | None, t0: float) -> Registration:
+              hint: CameraPose | None, mask: np.ndarray | None, t0: float,
+              check: Callable[[], None] | None = None) -> Registration:
     h, w = image.shape[:2]
     size = (w, h)
     observed = mask if mask is not None else segment_part(image, box)
     if int((observed > 0).sum()) < 0.002 * w * h:
         raise RegistrationError("no part found inside the search area (segmentation is empty)")
+    _stop(check)
     scale = 0.5
     obs_small = cv2.resize(observed, reduced_size(w, h, scale), interpolation=cv2.INTER_NEAREST)
     edge = cv2.morphologyEx(obs_small, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
@@ -506,11 +517,13 @@ def _register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int]
     # their order below, exactly as the one-after-the-other loop (each fit is the same computation; the renders do
     # not depend on the per-model cache - lane SPEED2). Fits after the first good one (> 0.93) are discarded.
     todo = hyps[:6]
+    _stop(check)
     fitted = (_workers.pmap(_fit_hypothesis, [(model, hyp["pose"], dist_mask, obs_small, size, scale) for hyp in todo])
               if len(todo) > 1 and _workers.PROCS > 1 else None)
     best: tuple[float, CameraPose] | None = None
     tried = []
     for n_h, hyp in enumerate(todo):
+        _stop(check)
         iou, pose = fitted[n_h] if fitted is not None else fit_one(hyp)
         tried.append(round(iou, 3))
         if best is None or iou > best[0]:
@@ -519,6 +532,7 @@ def _register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int]
             break
     assert best is not None
     iou, pose = best
+    _stop(check)
     # final pull onto real image edges near the observed boundary (the segmentation is a few px soft)
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
     small_gray = cv2.resize(cv2.GaussianBlur(gray, (0, 0), 1.2), reduced_size(w, h, scale), interpolation=cv2.INTER_AREA)
@@ -558,18 +572,20 @@ def _distance_maps(image: np.ndarray, observed: np.ndarray, scale: float) -> tup
 
 
 def _register_fast(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int], focal: float,
-                   hint: CameraPose | None, mask: np.ndarray | None, t0: float) -> Registration:
+                   hint: CameraPose | None, mask: np.ndarray | None, t0: float,
+                   check: Callable[[], None] | None = None) -> Registration:
     if hint is None:
         # no start pose: the full view search (side by side, identical to fast=False). A quarter-size coarse search
         # was tried (lane SPEED3): 2-3x faster, but on poorly segmented pictures (overlap ~0.75) it ends in other
         # local fits than the full search and Identify's hand changed on 4 of 22 stored pictures.
-        return _register(image, model, box, focal, hint, mask, t0)
+        return _register(image, model, box, focal, hint, mask, t0, check)
     h, w = image.shape[:2]
     size = (w, h)
     observed = mask if mask is not None else segment_part(image, box)
     if int((observed > 0).sum()) < 0.002 * w * h:
         raise RegistrationError("no part found inside the search area (segmentation is empty)")
     scale = 0.5
+    _stop(check)
     obs_small, dist_mask, edge = _distance_maps(image, observed, scale)
     views = _Views(model, size, scale, fast=True)
     tried: list[float] = []

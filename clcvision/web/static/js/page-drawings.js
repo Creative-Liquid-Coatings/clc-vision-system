@@ -398,8 +398,11 @@ async function startCompare(btn, tol, mirror) {
   const t0 = Date.now();
   const cancel = button("Cancel", async (e, b) => {
     b.disabled = true;
-    try { await api("POST", "/api/jobs/" + enc(r.job_id) + "/cancel", {}, { quiet: true }); } catch (err) { b.disabled = false; toast(err.message || "Could not cancel.", "error"); }
-  }, { title: "Stop this comparison" });
+    try {
+      await api("POST", "/api/jobs/" + enc(r.job_id) + "/cancel", {}, { quiet: true });
+      const pt = document.getElementById("cmp-ptext"); if (pt) pt.textContent = "Cancelling... (finishes the current step)";
+    } catch (err) { b.disabled = false; toast(err.message || "Could not cancel.", "error"); }
+  }, { title: "Stop this comparison (the step running now finishes first)" });
   const bar = el("div", { class: "cmp-run" }, el("div", { class: "row gap-s cmp-run-head" }, el("div", { class: "small muted", id: "cmp-ptext" }, "Starting..."), cancel),
     el("div", { class: "cmp-progress" }, el("div", { id: "cmp-pbar" })));
   mount("cmp-progress", bar);
@@ -410,7 +413,8 @@ async function startCompare(btn, tol, mirror) {
     try { j = await api("GET", "/api/jobs/" + enc(r.job_id), undefined, { quiet: true }); } catch (err) { finish(); setVerdictTile(); mount("cmp-progress", errorBox(err)); return; }
     const pb = document.getElementById("cmp-pbar"), pt = document.getElementById("cmp-ptext");
     if (pb) pb.style.width = Math.round((j.progress || 0) * 100) + "%";
-    if (pt) pt.textContent = j.text || j.state;
+    // lane CADFIX: the 3D fit stops between its steps - say so while the current one finishes
+    if (pt) pt.textContent = j.cancel_requested && j.state === "running" ? "Cancelling... (finishes the current step)" : (j.text || j.state);
     if (j.state === "done") {
       finish();
       await loadCompare();

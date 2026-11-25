@@ -257,12 +257,13 @@ function watchJob(id, label, onDone, onPartial) {
   S.job = { id, label }; renderTools();
   const box = $("job"); box.hidden = false; box.className = "ins-job";
   const bar = el("i"); const txt = el("span", {}, label + ": starting");
-  const cancel = button("Cancel", async () => { try { await api("POST", "/api/jobs/" + encodeURIComponent(id) + "/cancel", {}); } catch { /* shown */ } }, { kind: "sm" });
+  const cancel = button("Cancel", async () => { try { await api("POST", "/api/jobs/" + encodeURIComponent(id) + "/cancel", {}); txt.textContent = "Cancelling... (finishes the current step)"; } catch { /* shown */ } }, { kind: "sm" });
   mount(box, el("strong", {}, label), el("span", { class: "bar" }, bar), txt, cancel);
   const tick = async () => {
     let j; try { j = await api("GET", "/api/jobs/" + encodeURIComponent(id) + "?partial_since=" + since, undefined, { quiet: true }); } catch { setTimeout(tick, 1000); return; }
     if (onPartial && j.partial && j.partial.length) { since = j.partial_next || since + j.partial.length; onPartial(j.partial, j); }
-    bar.style.width = Math.round((j.progress || 0) * 100) + "%"; txt.textContent = j.text || j.state;
+    bar.style.width = Math.round((j.progress || 0) * 100) + "%";
+    txt.textContent = j.cancel_requested && j.state === "running" ? "Cancelling... (finishes the current step)" : (j.text || j.state);
     if (["done", "error", "cancelled", "failed"].includes(j.state)) {
       S.job = null; renderTools(); cancel.remove();
       if (j.state === "done") { box.className = "ins-job done"; bar.style.width = "100%"; txt.textContent = label + " finished"; await onDone(j.result); setTimeout(() => { if (!S.job) box.hidden = true; }, 2500); }
