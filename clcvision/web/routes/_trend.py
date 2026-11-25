@@ -56,7 +56,8 @@ def _json_label(key: str) -> str | None:
     return '$.values."' + key + '"'
 
 
-def _rows_sql(store: Any, program: Program, revision: int, limit: int, keys: dict[str, str | None]) -> list[Row]:
+def _rows_sql(store: Any, program: Program, revision: int, limit: int, keys: dict[str, str | None],
+             after_id: int = 0) -> list[Row]:
     cases: list[str] = []
     params: list[Any] = []
     for tool_id, key in keys.items():
@@ -67,18 +68,20 @@ def _rows_sql(store: Any, program: Program, revision: int, limit: int, keys: dic
         params += [tool_id, path, path]
     value = ("CASE json_extract(t.value, '$.tool_id') " + " ".join(cases) + " END") if cases else "NULL"
     sql = ("WITH r AS (SELECT id, ts, total, cycle_ms, is_test, json FROM results "
-           "WHERE program = ? AND revision = ? AND challenge_part IS NULL ORDER BY id DESC LIMIT ?) "
+           "WHERE program = ? AND revision = ? AND challenge_part IS NULL AND id > ? ORDER BY id DESC LIMIT ?) "
            "SELECT r.id, r.ts, r.total, r.cycle_ms, r.is_test, json_extract(t.value, '$.tool_id') AS tool, "
            "json_extract(t.value, '$.status') AS st, " + value + " AS v "
            "FROM r LEFT JOIN json_each(r.json, '$.tools') AS t ORDER BY r.id, t.key")
-    rows = store._query(sql, [int(program.number), int(revision), int(limit), *params])
+    rows = store._query(sql, [int(program.number), int(revision), int(after_id), int(limit), *params])
     return [(int(x[0]), str(x[1] or ""), int(x[2]), x[3], bool(x[4]), x[5], x[6], x[7]) for x in rows]
 
 
-def _rows_generic(ctx: AppContext, program: Program, revision: int, limit: int, keys: dict[str, str | None]) -> list[Row]:
+def _rows_generic(ctx: AppContext, program: Program, revision: int, limit: int, keys: dict[str, str | None],
+                 after_id: int = 0) -> list[Row]:
     filters = {"program": program.number, "program_number": program.number, "revision": revision, "challenge": False}
     results = [r for r in ctx.station.results(limit=limit, offset=0, filters=filters)
-               if r.program_number == program.number and r.program_revision == revision and r.challenge_part is None]
+               if r.program_number == program.number and r.program_revision == revision and r.challenge_part is None
+               and r.inspection_id > after_id]
     out: list[Row] = []
     for r in sorted(results[:limit], key=lambda x: x.inspection_id):
         t = r.timings_ms or {}
@@ -110,17 +113,19 @@ def tool_stats(ctx: AppContext, program: Program, revision: int, limit: int) -> 
     """The /api/stats/tools answer (see the module docstring)."""
     limit = max(1, min(MAX_LIMIT, int(limit)))
     keys = judged_keys(program)
+    marker = getattr(ctx.station, "stats_cleared", None)
+    after_id = int(((marker(program.number) if callable(marker) else None) or {}).get("after_id") or 0)
     store = getattr(ctx.station, "_store", None)
     rows: list[Row] | None = None
     source = "generic"
     if store is not None and callable(getattr(store, "_query", None)):
         try:
-            rows = _rows_sql(store, program, revision, limit, keys)
+            rows = _rows_sql(store, program, revision, limit, keys, after_id)
             source = "sql"
         except sqlite3.Error:
             log.warning("tool statistics: SQL path failed, falling back to the result list", exc_info=True)
     if rows is None:
-        rows = _rows_generic(ctx, program, revision, limit, keys)
+        rows = _rows_generic(ctx, program, revision, limit, keys, after_id)
 
     order = {t.id: i for i, t in enumerate(program.tools)}
     series: dict[str, list[list[Any]]] = {t.id: [] for t in program.tools}

@@ -1267,6 +1267,32 @@ class StationServiceImpl:
             raise ServiceError("bad-filter", f"Invalid result filter: {exc}",
                                "Use total=OK|NG|NOT_EVALUATED..., ISO dates for since/until.") from exc
 
+    def count_results(self, filters: dict[str, Any] | None = None) -> int:
+        try:
+            return int(self._store.count_results(filters))
+        except (KeyError, ValueError) as exc:
+            raise ServiceError("bad-filter", f"Invalid result filter: {exc}",
+                               "Use total=OK|NG|NOT_EVALUATED..., ISO dates for since/until.") from exc
+
+    # ------------------------------------------------------------------ statistics window ("Clear statistics")
+    def stats_cleared(self, program: int) -> dict[str, Any] | None:
+        """The last 'clear statistics' of a program: {after_id, at, by} or None. Statistics count only results with a
+        larger id; stored results and evidence are never touched."""
+        marks = self._store.kv_get("station.stats_cleared") or {}
+        mark = marks.get(str(int(program))) if isinstance(marks, dict) else None
+        return dict(mark) if isinstance(mark, dict) else None
+
+    def clear_stats(self, program: int, user: str) -> dict[str, Any]:
+        newest = self._store.query_results(1, 0, {"program": int(program)})
+        mark = {"after_id": int(newest[0].inspection_id) if newest else 0, "by": user,
+                "at": self._clock().isoformat(timespec="seconds")}
+        with self._store.transaction():
+            marks = dict(self._store.kv_get("station.stats_cleared") or {})
+            marks[str(int(program))] = mark
+            self._store.kv_set("station.stats_cleared", marks)
+            self._audit.log("station.stats_clear", user, {"program": int(program), **mark})
+        return dict(mark)
+
     def result(self, inspection_id: int) -> InspectionResult:
         r = self._store.get_result(int(inspection_id))
         if r is None:

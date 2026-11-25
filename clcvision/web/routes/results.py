@@ -9,9 +9,12 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import io
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import FileResponse, Response
@@ -38,15 +41,18 @@ def build_filters(total: str | None, program: int | None, source: str | None, fl
     f: dict[str, Any] = {}
     if total:
         key = total.strip().upper()
-        if key.isdigit() and int(key) in TotalStatus._value2member_map_:
+        if key == "NOT_OK":       # every judgement but OK (NG, not evaluated, ...): the image history's "NG only"
+            f["total"] = [int(s) for s in TotalStatus if s != TotalStatus.OK]
+        elif key.isdigit() and int(key) in TotalStatus._value2member_map_:
             f["total"] = int(key)
         elif key in TotalStatus.__members__:
             f["total"] = int(TotalStatus[key])
         else:
             raise ServiceError("bad_filter", f"Unknown total status '{total}'.",
-                               "Use one of: " + ", ".join(TotalStatus.__members__) + ".")
+                               "Use one of: " + ", ".join(TotalStatus.__members__) + ", NOT_OK.")
     if program is not None:
-        f["program_number"] = program
+        f["program"] = program            # the station's database reads "program" (it was ignored there; 2026-11-25)
+        f["program_number"] = program     # the stand-in station of the tests reads this one
     if source:
         f["source"] = source.strip()
     if flag:
@@ -77,12 +83,16 @@ def get_result(ctx: AppContext, inspection_id: int) -> InspectionResult:
 def list_results(request: Request, limit: int = Query(50, ge=1, le=MAX_PAGE), offset: int = Query(0, ge=0),
                  total: str | None = None, program: int | None = None, source: str | None = None,
                  flag: str | None = None, first_fail: str | None = None, since: str | None = None,
-                 until: str | None = None) -> dict[str, Any]:
+                 until: str | None = None, count: bool = False) -> dict[str, Any]:
     ctx = get_ctx(request)
     filters = build_filters(total, program, source, flag, first_fail, since, until)
     rows = ctx.station.results(limit=limit + 1, offset=offset, filters=filters)   # one extra row = "has more"
-    return {"items": [result_summary(r) for r in rows[:limit]], "limit": limit, "offset": offset,
-            "has_more": len(rows) > limit, "filters": filters}
+    out = {"items": [result_summary(r) for r in rows[:limit]], "limit": limit, "offset": offset,
+           "has_more": len(rows) > limit, "filters": filters}
+    if count:                         # "12 of 340" in the image history
+        counter = getattr(ctx.station, "count_results", None)
+        out["total_count"] = counter(filters) if callable(counter) else None
+    return out
 
 
 def _csv_cell(value: Any) -> Any:
@@ -149,6 +159,37 @@ def evidence_png(inspection_id: int, role: str, request: Request) -> Response:
     if Path(path).suffix.lower() == ".png":
         return FileResponse(path, media_type="image/png", headers={"Cache-Control": EVIDENCE_CACHE})
     return Response(encode_png(img), media_type="image/png", headers={"Cache-Control": EVIDENCE_CACHE})
+
+
+# Thumbnails for the image history grid: small JPEGs with the judgement burned in, kept in memory (evidence never
+# changes for an inspection id). The grid loaded 48 full-size overlay JPEGs per page before (2026-11-25).
+THUMB_MAX = 600
+_thumbs: OrderedDict[tuple[int, str, int], bytes] = OrderedDict()
+_thumbs_lock = threading.Lock()
+
+
+@router.get("/results/{inspection_id}/thumb/{role}.jpg")
+def evidence_thumb(inspection_id: int, role: str, request: Request, w: int = Query(360, ge=64, le=960)) -> Response:
+    key = (int(inspection_id), role, int(w))
+    with _thumbs_lock:
+        data = _thumbs.get(key)
+        if data is not None:
+            _thumbs.move_to_end(key)
+    if data is None:
+        ctx = get_ctx(request)
+        r, _, img = _evidence(ctx, inspection_id, role)
+        view = result_view(r, program_or_none(ctx, r.program_number, r.program_revision))
+        overlays = [o for t in view["tools"] if t["camera_role"] == role for o in t["overlays"]]
+        pic = draw_overlays(img, overlays)
+        h0, w0 = pic.shape[:2]
+        if w0 > w:
+            pic = cv2.resize(pic, (int(w), max(1, round(h0 * w / w0))), interpolation=cv2.INTER_AREA)
+        data = encode_jpeg(pic, 80)
+        with _thumbs_lock:
+            _thumbs[key] = data
+            while len(_thumbs) > THUMB_MAX:
+                _thumbs.popitem(last=False)
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": EVIDENCE_CACHE})
 
 
 @router.get("/results/{inspection_id}/overlay/{role}.jpg")

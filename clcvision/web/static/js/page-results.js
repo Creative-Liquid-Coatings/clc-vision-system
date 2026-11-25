@@ -70,12 +70,12 @@ function select(name, options, value) {
 }
 
 // ------------------------------------------------------------------------------------------------ filter bar
-const judgeSel = select("total", [["", "All"]].concat(Object.values(TOTAL_STATUS).map((n) => [n, n.replaceAll("_", " ")])), params.get("total") || "");
+const judgeSel = select("total", [["", "All"], ["NOT_OK", "Not OK (NG + not evaluated)"]].concat(Object.values(TOTAL_STATUS).map((n) => [n, n.replaceAll("_", " ")])), params.get("total") || "");
 const sourceSel = select("source", [["", "All"], ["trigger", "trigger"], ["plc", "plc"], ["software", "software"], ["replay", "replay"], ["challenge", "challenge"], ["manual", "manual"]], params.get("source") || "");
 const search = el("input", { name: "q", type: "search", id: "hist-q", placeholder: "#, part, check, code", value: params.get("q") || "", autocomplete: "off", spellcheck: "false" });
-const JUDGE = [["", "All"], ["NG", "NG only"], ["OK", "OK only"]];
+const JUDGE = [["", "All"], ["NOT_OK", "NG only"], ["OK", "OK only"]];   // NG only = every result that is not OK
 const judgeSeg = el("div", { class: "seg hist-judge", role: "group", "aria-label": "Judgement" },
-  JUDGE.map(([v, t]) => el("button", { type: "button", class: "hj-" + (v || "all").toLowerCase(), dataset: { v }, onclick: () => { judgeSel.value = v; offset = 0; syncSeg(); load(); } }, t)));
+  JUDGE.map(([v, t]) => el("button", { type: "button", class: "hj-" + ({ NOT_OK: "ng" }[v] || (v || "all").toLowerCase()), dataset: { v }, onclick: () => { judgeSel.value = v; offset = 0; syncSeg(); load(); } }, t)));
 function syncSeg() {
   judgeSeg.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.v === judgeSel.value)));
 }
@@ -124,7 +124,7 @@ const msText = (v) => (v === null || v === undefined ? "-" : fmtNum(v, 0) + " ms
 
 function thumb(r, i) {
   const role = (r.roles || [])[0];
-  const pic = role ? el("img", { src: "/api/results/" + r.id + "/overlay/" + encodeURIComponent(role) + ".jpg", loading: "lazy", decoding: "async", alt: "" })
+  const pic = role ? el("img", { src: "/api/results/" + r.id + "/thumb/" + encodeURIComponent(role) + ".jpg?w=360", loading: "lazy", decoding: "async", alt: "" })
     : el("span", { class: "ht-noimg" }, "No picture");
   return el("button", { class: "ht " + frameClass(r.total_name), type: "button", dataset: { id: r.id }, role: "listitem",
       "aria-label": "Inspection " + r.id + ", " + shortTotal(r.total_name) + ", " + progNo(r.program_number) + ", " + fmtTime(r.started_at),
@@ -153,7 +153,7 @@ function render() {
   shown = items.filter((r) => matchText(r, search.value));
   const ng = shown.filter((r) => frameClass(r.total_name) === "ng").length;
   const ok = shown.filter((r) => frameClass(r.total_name) === "ok").length;
-  const range = items.length ? "Pictures " + (offset + 1) + "-" + (offset + items.length) : "";
+  const range = items.length ? "Pictures " + (offset + 1) + "-" + (offset + items.length) + (totalCount !== null ? " of " + totalCount : "") : "";
   const q = search.value.trim();
   summary.replaceChildren(range ? el("span", {}, range) : "", items.length ? el("span", { class: "hs-ok" }, ok + " OK") : "", items.length ? el("span", { class: "hs-ng" }, ng + " NG") : "",
     q ? el("span", {}, shown.length + " of " + items.length + " on this page match \u201c" + q + "\u201d") : "");
@@ -168,15 +168,18 @@ function render() {
   if (vw) markOn();
 }
 
+let totalCount = null;      // all results matching the filters ("Pictures 1-48 of 340")
+
 async function load() {
   const my = ++loadSeq;
   saveUrl();
   document.getElementById("csv").href = "/api/results.csv?" + query(false).toString();
   if (!items.length) mount(body, loading());
   try {
-    const res = await api("GET", "/api/results?" + query(true).toString(), undefined, { quiet: true });
+    const res = await api("GET", "/api/results?" + query(true).toString() + "&count=1", undefined, { quiet: true });
     if (my !== loadSeq) return false;
     items = res.items || [];
+    totalCount = typeof res.total_count === "number" ? res.total_count : null;
     hasMore = !!res.has_more;
     render();
     return true;

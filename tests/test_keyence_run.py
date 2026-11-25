@@ -192,7 +192,7 @@ def test_ng_only_history_filter() -> None:
     run = src("js/page-run.js")
     fl = between(run, "function filmList(recent)", "\n}\n")
     assert 'if (filmFilter !== "ng") return all;' in fl and "isReject(r.total_name)" in fl
-    assert '"/api/results?total=NG&limit=16"' in run
+    assert '"/api/results?total=NOT_OK&limit=16"' in run   # NG only = every result that is not OK (lead, 2026-11-25)
     film = between(run, "function updateFilm(recent)", "\nfunction ")
     assert "const list = filmList(recent);" in film and "filmFilter" in film
 

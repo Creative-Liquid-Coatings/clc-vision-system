@@ -853,7 +853,8 @@ class FakeStation:
             return t if t.tzinfo else t.astimezone()
 
         def keep(r: InspectionResult) -> bool:
-            checks = [("total", lambda v: int(r.total) == int(v)), ("program_number", lambda v: r.program_number == v),
+            checks = [("total", lambda v: int(r.total) in ([int(x) for x in v] if isinstance(v, (list, tuple, set)) else [int(v)])),
+                      ("program", lambda v: r.program_number == v), ("program_number", lambda v: r.program_number == v),
                       ("source", lambda v: r.source == v), ("is_test", lambda v: bool(r.is_test) == bool(v)),
                       ("challenge", lambda v: (r.challenge_part is not None) == bool(v)), ("first_fail", lambda v: r.first_fail == v),
                       ("since", lambda v: when(r.started_at) >= when(v)), ("until", lambda v: when(r.started_at) <= when(v))]
@@ -862,6 +863,21 @@ class FakeStation:
         with self._lock:
             rows = [r for r in reversed(self._results) if keep(r)]
         return rows[offset:offset + limit]
+
+    def count_results(self, filters: dict[str, Any] | None = None) -> int:
+        return len(self.results(limit=10 ** 9, offset=0, filters=filters))
+
+    def stats_cleared(self, program: int) -> dict[str, Any] | None:
+        mark = self.__dict__.get("_stats_marks", {}).get(int(program))
+        return dict(mark) if mark else None
+
+    def clear_stats(self, program: int, user: str) -> dict[str, Any]:
+        with self._lock:
+            ids = [r.inspection_id for r in self._results if r.program_number == int(program)]
+        mark = {"after_id": max(ids) if ids else 0, "by": user,
+                "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
+        self.__dict__.setdefault("_stats_marks", {})[int(program)] = mark
+        return dict(mark)
 
     def result(self, inspection_id: int) -> InspectionResult:
         with self._lock:

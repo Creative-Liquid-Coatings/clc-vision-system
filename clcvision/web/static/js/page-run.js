@@ -49,7 +49,7 @@ let holdOn = stored("clcv_run_hold") === "1";   // "Hold NG" switch (remembered)
 let holding = false;      // the main view is frozen on an NG result (view "hist") until Release
 let seenId = null;        // newest result id this page has seen (a hold only fires for results newer than the page)
 let filmFilter = stored("clcv_run_film") === "ng" ? "ng" : "all";
-let ngExtra = [];         // older NG results for the "NG only" image history (GET /api/results?total=NG)
+let ngExtra = [];         // older NG results for the "NG only" image history (GET /api/results?total=NOT_OK: every result that is not OK)
 let ngKey = "";
 let tab = ["result", "stats", "trend", "hist"].includes(stored("clcv_run_tab")) ? stored("clcv_run_tab") : "result";
 let statN = [50, 200, 1000].includes(Number(stored("clcv_run_n"))) ? Number(stored("clcv_run_n")) : 200;
@@ -429,7 +429,7 @@ async function loadNg(force) {
   if (!force && (key === ngKey || (latest && !isReject(latest.total_name) && ngKey))) return;   // a new OK adds nothing
   ngKey = key;
   try {
-    const d = await api("GET", "/api/results?total=NG&limit=16", undefined, { quiet: true });
+    const d = await api("GET", "/api/results?total=NOT_OK&limit=16", undefined, { quiet: true });
     ngExtra = (d && d.items) || [];
     keys.film = "";
     render();
@@ -574,7 +574,21 @@ function statsMessage() {
 }
 
 const winText = (s) => "Last " + s.count + (s.count < s.limit ? " (of " + s.limit + ")" : "") + " results of No." + pad3(s.program) + " r" + s.revision +
-  (s.window && s.window.since ? "  -  since " + fmtTime(s.window.since) : "");
+  (s.window && s.window.since ? "  -  since " + fmtTime(s.window.since) : "") +
+  (s.cleared && s.cleared.at ? "  -  cleared " + fmtTime(s.cleared.at) + (s.cleared.by ? " by " + s.cleared.by : "") : "");
+
+// "Clear statistics" (engineer and above): statistics, trend and histogram start again from the next result of the
+// program. Stored results and pictures are kept (POST /api/stats/clear, audited).
+function clearStatsButton(s) {
+  if (!s || s.program === null || s.program === undefined) return null;
+  if (!can("engineer")) return button("Clear statistics", () => {}, { kind: "sm", disabled: true, why: needRole("engineer") });
+  return button("Clear statistics", async (e, b) => {
+    const go = await confirmBox("Clear statistics", "Start statistics, trend and histogram again from the next result of No." +
+      pad3(s.program) + "? Stored results and pictures are kept.", "Clear", "Cancel");
+    if (!go) return;
+    if (await act(b, () => api("POST", "/api/stats/clear", { program: s.program }), "Statistics cleared")) loadStats(true);
+  }, { kind: "sm" });
+}
 
 function subjectPicker(cur) {
   const tools = (stats && stats.tools) || [];
@@ -611,7 +625,8 @@ function updateStatsTab() {
       el("thead", {}, el("tr", {}, ["No.", "Tool", "n", "Min", "Max", "Average", "Sigma", "NG"].map((h, i) => el("th", { class: i > 1 ? "num" : null }, h)))),
       el("tbody", {}, rows))),
     el("div", { class: "small faint st-win" }, winText(s) + ".  NG includes not evaluated.",
-      helpTip("", "The window is the last N stored results of this program revision (challenge parts left out). Sigma is the sample standard deviation. To start a fresh window the station needs a 'clear statistics' function; until then pick a smaller N.")));
+      helpTip("", "The window is the last N stored results of this program revision (challenge parts left out), counted from the last 'Clear statistics'. Sigma is the sample standard deviation. Clearing never deletes results or pictures.")),
+    el("div", { class: "st-clear" }, clearStatsButton(s)));
 }
 
 // ---- SVG charts (no library): plain elements, colours from the theme (run.css), redrawn once per new answer.

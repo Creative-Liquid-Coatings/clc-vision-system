@@ -240,12 +240,12 @@ def test_history_uses_existing_read_only_endpoints() -> None:
     js = src("js/page-results.js")
     assert not re.search(r'api\("(POST|PUT|DELETE|PATCH)"', js)                            # read-only page
     assert 'api("GET", "/api/results?" + query(true).toString()' in js
-    assert '"/api/results/" + r.id + "/overlay/" + encodeURIComponent(role) + ".jpg"' in js and 'loading: "lazy"' in js
+    assert '"/api/results/" + r.id + "/thumb/" + encodeURIComponent(role) + ".jpg?w=360"' in js and 'loading: "lazy"' in js   # small thumbnails (lead)
     assert 'api("GET", "/api/results/" + r.id, undefined, { quiet: true })' in js
     assert 'import { zoomViewer } from "/static/js/overlay.js";' in js
     assert 'e.key === "ArrowLeft"' in js and 'e.key === "ArrowRight"' in js
     assert 'download: base + ".png"' in js and 'download: base + "-overlay.jpg"' in js
-    assert 'JUDGE = [["", "All"], ["NG", "NG only"], ["OK", "OK only"]]' in js
+    assert 'JUDGE = [["", "All"], ["NOT_OK", "NG only"], ["OK", "OK only"]]' in js
     for name in ('name: "program"', 'name: "since"', 'name: "until"', 'name: "q"', 'select("flag"'):
         assert name in js, name
     assert 'mount("page-actions", el("a", { class: "btn", id: "csv"' in js                     # CSV export kept
