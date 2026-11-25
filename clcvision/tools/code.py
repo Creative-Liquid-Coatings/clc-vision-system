@@ -30,6 +30,7 @@ from ..model.program import Limits
 from ..model.status import ToolStatus
 from .base import ToolContext
 from .common import BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure, ValueSpec, register_tool
+from .parallel import pmap
 
 PASSES = ("plain", "clahe", "inverted", "upscale2x")
 SEARCH_MODES = ("roi", "anywhere")
@@ -204,8 +205,10 @@ def search_codes(gray: np.ndarray, formats: Any,
     """Decode every code candidate; returns (barcode, corners in gray px) without duplicates, and the first pass name."""
     decoded: list[tuple[Any, np.ndarray]] = []
     used = ""
-    for kind, (x0, y0, x1, y1) in code_candidates(gray, max_candidates):
-        found, scale, how = _decode_crop(gray[y0:y1, x0:x1], formats, allow_3x)
+    cands = code_candidates(gray, max_candidates)
+    # every crop is decoded on its own (side by side, lane SPEED); merged in the candidate order as before
+    crops = pmap(lambda c: _decode_crop(gray[c[1][1]:c[1][3], c[1][0]:c[1][2]], formats, allow_3x), cands)
+    for (kind, (x0, y0, _x1, _y1)), (found, scale, how) in zip(cands, crops):
         for b in found:
             corners = (_corners(b) + 0.5) / scale - 0.5 + np.array([x0, y0], np.float64)
             centre, size = corners.mean(axis=0), float(np.linalg.norm(corners[2] - corners[0]))
@@ -279,12 +282,21 @@ class CodeRead(BaseTool):
         if anywhere:
             decoded, used = search_codes(gray, formats, allow_3x=bool(params["upscale_3x"]))
         if not decoded:
-            for name in PASSES:
-                if anywhere and name == "upscale2x" and gray.size > UPSCALE_MAX_PX:
-                    continue
+            names = [n for n in PASSES if not (anywhere and n == "upscale2x" and gray.size > UPSCALE_MAX_PX)]
+
+            def attempt(name: str) -> tuple[list[Any], float, Exception | None]:
+                try:
+                    view, scale = _pass_view(gray, name)
+                    return [b for b in zxingcpp.read_barcodes(view, formats=formats, try_invert=False)
+                            if b.valid], scale, None
+                except Exception as exc:         # raised below only if the one-by-one loop would reach this pass
+                    return [], 1.0, exc
+
+            # the passes are tried side by side (lane SPEED); the first in PASSES order that decodes wins, as before
+            for name, (found, scale, exc) in zip(names, pmap(attempt, names)):
                 tried.append(name)
-                view, scale = _pass_view(gray, name)
-                found = [b for b in zxingcpp.read_barcodes(view, formats=formats, try_invert=False) if b.valid]
+                if exc is not None:
+                    raise exc
                 if found:
                     used = name
                     decoded = [(b, (_corners(b) + 0.5) / scale - 0.5) for b in found]

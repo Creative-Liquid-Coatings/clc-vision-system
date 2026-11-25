@@ -42,7 +42,8 @@ export async function confirmDialog(title, message, okLabel = "OK", danger = tru
 }
 
 function scalar(v) {
-  if (typeof v === "number") return el("span", { class: "mono" }, fmtNum(v, 3));
+  // QA2: counts and picture numbers read "4", not "4.000" (teach report, verify, diff)
+  if (typeof v === "number") return el("span", { class: "mono" }, Number.isInteger(v) ? String(v) : fmtNum(v, 3));
   if (typeof v === "boolean") return el("span", { class: "badge " + (v ? "s-ok" : "s-ng") }, v ? "yes" : "no");
   if (typeof v === "string" && STATUS_WORDS.test(v)) return el("span", { class: "badge " + statusClass(v.toUpperCase()) }, v);
   return el("span", {}, String(v));
@@ -254,7 +255,10 @@ export async function teachDialog(toolId) {
   const okIds = reg.ok.map(sampleId), ngIds = reg.ng.map(sampleId);
   const title = "Teach: " + (t.name || t.id);
   if (!okIds.length) {
-    await openDialog(title, el("div", { class: "banner warn" }, "Teaching needs known-good images. Mark at least one image OK in the image library (OK button on a thumbnail); add NG images too, so the taught limits are checked against real defects."));
+    // QA2: say where the OK buttons are and take the user there (the dialog used to end in a dead end)
+    const go = await openDialog(title, el("div", { class: "banner warn" }, "Teaching needs known-good images. Mark at least one image OK in the image library (OK button on a thumbnail); add NG images too, so the taught limits are checked against real defects."),
+      [{ label: "Close", value: null }, { label: "Open the Images list", value: "images", primary: true }]);
+    if (go === "images") { const tab = document.querySelector('.st-tab[data-tab="library"]'); if (tab) tab.click(); }
     return;
   }
   const okPick = picker(okIds), ngPick = picker(ngIds);

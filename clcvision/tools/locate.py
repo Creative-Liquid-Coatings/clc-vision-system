@@ -23,6 +23,7 @@ from .matching import PatternModel
 from .resources import LruCache, digest, png_b64_decode
 
 _MODELS = LruCache(16)
+_TEMPLATES = LruCache(64)      # decoded templates by content digest (lane SPEED: a PNG decode per tool per part before)
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,16 @@ def template_resource(resources: dict[str, Any], tool_id: str) -> TemplateResour
     if not isinstance(entry, dict) or "png_b64" not in entry:
         raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, "no pattern template - teach the locator")
     try:
+        key = digest("template", entry["png_b64"], entry.get("mask_png_b64") or "", entry.get("ref_x"),
+                     entry.get("ref_y"), entry.get("px_per_mm"))
+    except TypeError:
+        return _decode_template(entry)
+    return _TEMPLATES.get_or_create(key, lambda: _decode_template(entry))
+
+
+def _decode_template(entry: dict[str, Any]) -> TemplateResource:
+    """Decodes and checks one template entry (raises ToolFailure, which is never cached)."""
+    try:
         template = png_b64_decode(entry["png_b64"], cv2.IMREAD_GRAYSCALE)
         mask = png_b64_decode(entry["mask_png_b64"], cv2.IMREAD_GRAYSCALE) if entry.get("mask_png_b64") else None
         ref = (float(entry["ref_x"]), float(entry["ref_y"]))
@@ -51,6 +62,9 @@ def template_resource(resources: dict[str, Any], tool_id: str) -> TemplateResour
     if not (math.isfinite(scale) and scale > 0 and all(math.isfinite(v) for v in ref)):
         raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, "template scale / reference invalid")
     key = digest(entry["png_b64"], entry.get("mask_png_b64") or "", ref, scale)
+    template.setflags(write=False)               # shared by every part: nobody may draw into it
+    if mask is not None:
+        mask.setflags(write=False)
     return TemplateResource(template, mask, ref, scale, key)
 
 

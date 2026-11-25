@@ -18,14 +18,26 @@ Fail-closed rules (lane 08 s4, QA lane 12 s3), restated where they are enforced:
   in another role's image. Their tools run after the target; when the target is not OK they are NOT_EXECUTED
   (reason 97), so a missing label makes the part NG rather than NOT_EVALUATED.
 execute() keeps no state between calls (thread-safe; prepared models are cached in the tools).
+
+Speed (lane SPEED, 2026-11-25): tools whose inputs are ready run side by side on a small thread pool (OpenCV, zxing
+and the Tesseract process do their work outside the GIL). The results are the very same as one after the other:
+* a tool starts only when its fixture and its aim target are done (the plan above);
+* a tool that reads earlier results (READS_UPSTREAM: code.summary, color.paint, inspect.silhouette, code.find with
+  exclude_tools, and any type not known to be free of it) waits for EVERY tool before it in the order and gets
+  exactly the earlier results the one-after-the-other run gives it, in the same order;
+* results are assembled in the plan order, so first_fail, reason_code, expressions and the totals do not change.
+CLCV_ENGINE_THREADS (default 4) sets the pool size; 1 runs the tools one after the other on the calling thread.
 """
 from __future__ import annotations
 
 import copy
 import heapq
 import math
+import os
+import threading
 import time
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from typing import Any
 
 import numpy as np
@@ -41,6 +53,43 @@ from .contract import Execution
 from .expressions import evaluate_all
 
 _TOOL_STATUSES = (ToolStatus.OK, ToolStatus.NG, ToolStatus.ERROR)
+
+# Tool types that never look at ToolContext.upstream (checked in the tool sources 2026-11-25): they may run as soon as
+# their fixture / aim target is done, and a phase-1 result of theirs on the same image can be taken over. Any other
+# type (a new tool included) counts as reading earlier results until it is added here.
+UPSTREAM_FREE = frozenset({
+    "code.read", "color.area", "color.id", "compare.template", "edge.position", "edge.width", "locate.blob",
+    "locate.cad", "locate.pattern", "measure.circle", "presence.area", "presence.blob_count",
+    "presence.pattern_count", "quality.image", "surface.scratch", "surface.spots", "surface.variation", "text.read",
+})
+
+
+def reads_upstream(spec: ToolSpec) -> bool:
+    """True when the tool's result may depend on earlier tools' results other than its fixture's pose."""
+    if spec.type == "code.find":                 # only its exclude_tools look at earlier code.find results
+        return bool((spec.params or {}).get("exclude_tools"))
+    return spec.type not in UPSTREAM_FREE
+
+
+def _env_threads() -> int:
+    try:
+        return max(1, min(32, int(os.environ.get("CLCV_ENGINE_THREADS", "4"))))
+    except ValueError:
+        return 4
+
+
+THREADS = _env_threads()                         # tools run side by side on this many threads (1 = one by one)
+_POOL: ThreadPoolExecutor | None = None
+_POOL_SIZE = 0
+_POOL_LOCK = threading.Lock()
+
+
+def _pool(size: int) -> ThreadPoolExecutor:
+    global _POOL, _POOL_SIZE
+    with _POOL_LOCK:
+        if _POOL is None or _POOL_SIZE != size:
+            _POOL, _POOL_SIZE = ThreadPoolExecutor(max_workers=size, thread_name_prefix="clcv-tool"), size
+        return _POOL
 
 
 def role_scales(program: Program, px_per_mm: dict[str, float] | None) -> dict[str, float]:
@@ -150,7 +199,9 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
     reuse (added 2026-11-22): results of THIS program's overview tools on THESE images, from the station's aim
     target search (overview_program). A tool that runs before the first aimed-role tool has the same inputs and the
     same earlier results in both runs, so its result is taken over instead of computed again (about 0.18 s a part
-    for the fixture programs). Tools after the first aimed-role tool always run: they may read aimed results."""
+    for the fixture programs). After the first aimed-role tool only overview-role tools that read no earlier results
+    (reads_upstream) and whose fixture chain is taken over too are taken over (lane SPEED 2026-11-25); the others
+    run: they may read aimed results."""
     started = time.perf_counter()
     scales = role_scales(program, px_per_mm)
     aims = aim_specs(program)
@@ -162,6 +213,10 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
     by_index: dict[int, ToolResult] = {}
     by_id: dict[str, ToolResult] = {}
     timed_out = False
+    if THREADS > 1 and not duplicates and len(order) > 1:
+        by_index, by_id, timed_out = _execute_parallel(program, images, scales, aims, order, errors, reuse,
+                                                       first_aimed, time_budget_ms, started)
+        order = []                               # done: skip the one-by-one loop below
     for pos, idx in enumerate(order):
         spec = program.tools[idx]
         t0 = time.perf_counter()
@@ -175,7 +230,8 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
         elif not spec.enabled:
             res = _result(spec, ToolStatus.DISABLED, None)
             res.gating = False
-        elif reuse and pos < first_aimed and spec.id in reuse and spec.id not in duplicates:
+        elif reuse and spec.id in reuse and spec.id not in duplicates and _reusable(program, idx, pos, first_aimed,
+                                                                                   aims, reuse):
             reused = reuse[spec.id]
             res = copy.deepcopy(reused)
         else:
@@ -194,6 +250,127 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
     poses = {r.tool_id: r.pose for r in results if r.pose is not None and verdict_ok(r)}
     return Execution(total=total, tools=results, first_fail=first_fail, reason_code=reason_code,
                      timings_ms=timings, values=values, poses=poses)
+
+
+def _reusable(program: Program, idx: int, pos: int, first_aimed: int, aims: dict[str, Any],
+              reuse: dict[str, ToolResult]) -> bool:
+    """May this tool take over its phase-1 result (reuse)? Before the first aimed-role tool always (same inputs and
+    the same earlier results in both runs). After it only an overview-role tool that reads no earlier results and
+    whose fixture chain is reusable too: its inputs are the same image and the same fixture pose as in phase 1
+    (lane SPEED 2026-11-25; the Midnight program re-ran 8 overview tools, about 0.15 s, after its close-ups)."""
+    if pos < first_aimed:
+        return True
+    by_id = {t.id: i for i, t in enumerate(program.tools)}
+    seen: set[int] = set()
+    i: int | None = idx
+    while i is not None:
+        if i in seen:
+            return False
+        seen.add(i)
+        spec = program.tools[i]
+        if spec.camera_role in aims or reads_upstream(spec) or spec.id not in reuse:
+            return False
+        i = by_id.get(spec.fixture) if spec.fixture is not None else None
+        if spec.fixture is not None and i is None:
+            return False
+    return True
+
+
+def _dependencies(program: Program, order: list[int], aims: dict[str, Any]) -> dict[int, set[int]]:
+    """Plan position -> the positions that must be done before it starts (fixture, aim target; every earlier
+    position for a tool that reads earlier results)."""
+    pos_of = {idx: pos for pos, idx in enumerate(order)}
+    index_of = {t.id: i for i, t in enumerate(program.tools)}
+    deps: dict[int, set[int]] = {}
+    for pos, idx in enumerate(order):
+        spec = program.tools[idx]
+        if reads_upstream(spec):
+            deps[pos] = set(range(pos))
+            continue
+        need: set[int] = set()
+        for name in (spec.fixture, aims[spec.camera_role].target_tool if spec.camera_role in aims else None):
+            j = index_of.get(name) if name is not None else None
+            if j is not None and pos_of.get(j, pos) < pos:
+                need.add(pos_of[j])
+        deps[pos] = need
+    return deps
+
+
+def _execute_parallel(program: Program, images: dict[str, np.ndarray], scales: dict[str, float],
+                      aims: dict[str, Any], order: list[int], errors: dict[int, str],
+                      reuse: dict[str, ToolResult] | None, first_aimed: int, time_budget_ms: int | None,
+                      started: float) -> tuple[dict[int, ToolResult], dict[str, ToolResult], bool]:
+    """The one-by-one loop of execute() with independent tools on the pool; same results (module notes)."""
+    tools = program.tools
+    deps = _dependencies(program, order, aims)
+    done: dict[int, ToolResult] = {}             # plan position -> result
+    start_at: dict[int, float] = {}
+    end_at: dict[int, float] = {}
+    reused_ms: dict[int, float] = {}
+    pending: list[int] = []
+    for pos, idx in enumerate(order):
+        spec = tools[idx]
+        if idx in errors:
+            done[pos] = _result(spec, ToolStatus.ERROR, R_CONFIG, errors[idx])
+        elif not spec.enabled:
+            done[pos] = _result(spec, ToolStatus.DISABLED, None)
+            done[pos].gating = False
+        elif reuse and spec.id in reuse and _reusable(program, idx, pos, first_aimed, aims, reuse):
+            done[pos] = copy.deepcopy(reuse[spec.id])
+            reused_ms[pos] = reuse[spec.id].time_ms
+        else:
+            pending.append(pos)
+
+    def earlier(pos: int) -> dict[str, ToolResult]:
+        # the results a one-by-one run has when it reaches pos, in its order (only the finished ones of them)
+        return {tools[order[p]].id: done[p] for p in range(pos) if p in done}
+
+    def work(pos: int, upstream: dict[str, ToolResult]) -> tuple[ToolResult, float, float]:
+        t0 = time.perf_counter()
+        res = _evaluate(tools[order[pos]], images, scales, upstream, program.resources, aims)
+        return res, t0, time.perf_counter()
+
+    pool = _pool(THREADS)
+    running: dict[Future, int] = {}
+    stopped = False
+    while True:
+        if not stopped:
+            for pos in list(pending):
+                if not deps[pos] <= done.keys():
+                    continue
+                if time_budget_ms is not None and (time.perf_counter() - started) * 1000.0 > time_budget_ms:
+                    stopped = True               # over budget: what has not started is NOT_EXECUTED
+                    break
+                pending.remove(pos)
+                running[pool.submit(work, pos, earlier(pos))] = pos
+        if not running:
+            break
+        finished, _ = wait(list(running), return_when=FIRST_COMPLETED)
+        for fut in finished:
+            pos = running.pop(fut)
+            done[pos], start_at[pos], end_at[pos] = fut.result()
+
+    by_index: dict[int, ToolResult] = {}
+    by_id: dict[str, ToolResult] = {}
+    timed_out = False
+    reached = started                            # when a one-by-one run would have reached the next position
+    for pos, idx in enumerate(order):
+        spec = tools[idx]
+        t_start = start_at.get(pos, reached)
+        if time_budget_ms is not None and (t_start - started) * 1000.0 > time_budget_ms:
+            timed_out = True
+        if timed_out or pos not in done:
+            timed_out = True
+            res = _result(spec, ToolStatus.NOT_EXECUTED, R_BUDGET, f"budget {time_budget_ms} ms")
+            res.time_ms = 0.0
+        else:
+            res = done[pos]
+            res.time_ms = reused_ms[pos] if pos in reused_ms else (
+                (end_at[pos] - start_at[pos]) * 1000.0 if pos in start_at else 0.0)
+        reached = max(reached, end_at.get(pos, reached))
+        by_index[idx] = res
+        by_id[spec.id] = res
+    return by_index, by_id, timed_out
 
 
 def _evaluate(spec: ToolSpec, images: dict[str, np.ndarray], scales: dict[str, float],
