@@ -31,6 +31,7 @@ from ..engine.executor import plan, role_scales
 from ..model.geometry import Pose2D
 from ..model.program import CameraRole, Limits, Program, Reason, ROISpec, ToolSpec
 from ..model.status import ToolStatus
+from ..tools.options import with_new_program_options
 from .propose import propose
 from .types import ScanResult
 
@@ -415,7 +416,7 @@ def build_program(scan: ScanResult, frames: list[np.ndarray], *, number: int, na
             alts[spec.id] = {**p["alt"], "camera_role": role}
     cam = CameraRole(role=role, nominal_mm_per_px=None if abs(s - 1.0) < 1e-9 else round(1.0 / s, 6))
     program = Program(number=int(number), name=name, part_numbers=list(part_numbers), cameras=[cam], tools=tools,
-                      resources=resources, author=author,
+                      resources=with_new_program_options(resources), author=author,
                       notes=f"Auto-detect draft: {len(chosen)} proposal(s) from a {scan.frames}-frame scan.")
     program, report = prove(program, frames or [scan.base], role=role, teach=teach, max_frames=max_frames,
                             alternatives=alts, locator_origin=_origin(chosen))

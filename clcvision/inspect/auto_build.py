@@ -37,6 +37,7 @@ from ..model.program import (
 )
 from ..model.status import ToolStatus, TotalStatus
 from ..scan.build import merge_resources
+from ..tools.options import with_new_program_options
 from .autoprogram import code_pattern
 
 MAIN = "main"
@@ -200,7 +201,7 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
         reasons=[Reason(code=1, text="Part not found or wrong part", action="Check the part, its hand and that it "
                                                                          "lies in view.")])]
     prog = Program(number=int(number), name=name, part_numbers=parts[:1], cameras=[main], tools=tools,
-                   max_cycle_ms=60000, resources={"cad": cad_res}, author=author)
+                   max_cycle_ms=60000, resources=with_new_program_options({"cad": cad_res}), author=author)
     if not _teach(prog, "locator", imgs, notes):
         raise ValueError("The drawing could not be taught as the locator on the overview: " + "; ".join(notes))
     ex = execute(prog, imgs)

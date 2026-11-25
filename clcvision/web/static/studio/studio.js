@@ -30,7 +30,7 @@ function metaOf(d) {
 function blankProgram() {
   return { number: S.boot.next_number, revision: 1, name: "New program", part_numbers: [], variants: {},
     cameras: [{ role: "main", imaging_class: "", features: {}, strobe: {}, nominal_mm_per_px: null }],
-    tools: [], expressions: {}, challenge_parts: [], max_cycle_ms: 1500, resources: { regression: { ok: [], ng: [] } },
+    tools: [], expressions: {}, challenge_parts: [], max_cycle_ms: 1500, resources: { regression: { ok: [], ng: [] }, options: { fast_locator: true } },
     state: "draft", author: S.boot.user.name, approved_by: null, approved_at: null, notes: "", revision_note: "" };
 }
 
