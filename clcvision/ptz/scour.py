@@ -339,9 +339,10 @@ def run_scour(ptz: FeaturePtz, model: PtzModel, meta: dict[str, Any], polygon: l
         chk()
         prog(0.92 * i / n, f"Tile {i + 1} of {n}")
         tm = time.perf_counter()
-        kw: dict[str, Any] = {"pan": tl["pan"], "tilt": tl["tilt"]}
-        if i == 0 and zoom is not None:
-            kw["zoom"] = zoom
+        # zoom with every tile (an unchanged target costs nothing): a camera whose owner re-applied its own view
+        # meanwhile (the live station's camera keeper reopens a dropped camera with the program's Zoom 2000; seen on
+        # the real HD Camera, 2026-11-25) is put back and the check below sees the difference
+        kw: dict[str, Any] = {"pan": tl["pan"], "tilt": tl["tilt"], **({"zoom": zoom} if zoom is not None else {})}
         if i == 0 and focus == "auto":
             kw["autofocus"] = True
         retried = redone = False
@@ -360,13 +361,18 @@ def run_scour(ptz: FeaturePtz, model: PtzModel, meta: dict[str, Any], polygon: l
                 f2, s2, v2 = shoot(res.target)
                 if s2 > s:
                     frame, s, fval = f2, s2, v2
-            moved = off_target(ptz.pose(), {k: v for k, v in res.target.items() if k in ("pan", "tilt", "zoom")},
+            now = ptz.pose()
+            moved = off_target(now, {k: v for k, v in res.target.items() if k in ("pan", "tilt", "zoom")},
                                getattr(ptz, "tolerance", None))
+            if focus == "auto" and now.get("autofocus") is False:
+                moved["autofocus"] = (True, False)
             if not moved:
                 break
             redone = True                       # someone moved the camera meanwhile: take it again
             say(f"tile {i + 1}: camera was moved during the shot ({moved}); taking it again")
             kw = {"pan": tl["pan"], "tilt": tl["tilt"], **({"zoom": zoom} if zoom is not None else {})}
+            if focus == "auto":
+                kw["autofocus"] = True
         if tl["pan"] != prev[0] and prev[0] is not None:
             dirs[0] = 1 if tl["pan"] > prev[0] else -1
         if tl["tilt"] != prev[1] and prev[1] is not None:

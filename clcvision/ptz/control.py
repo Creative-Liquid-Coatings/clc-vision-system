@@ -337,6 +337,8 @@ class FeaturePtz:
                 th = thumbnail(frame.image)
                 if ready_at and self.frame_taken(frame) < ready_at:
                     self.stats["early_frames"] += 1          # from before the head can have moved: not evidence
+                    if prev is not None:                     # ... of stillness, but the noise floor at rest
+                        floor = min(floor, change(th, prev))
                     prev, still = th, 0
                     if self._clock() > deadline:
                         pose = self.pose()

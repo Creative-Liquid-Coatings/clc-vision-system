@@ -44,6 +44,9 @@ STEP_FRACTION = 0.12        # calibration steps move the picture by about this f
 MIN_RESPONSE = 0.05
 DARK_LEVEL = 25.0           # mean grey level below which a skipped zoom level is reported as "too dark"
 RATIO_SLACK = 1.6           # a measured zoom step may differ from the prior lens curve's step by at most this factor
+STRONG_RESPONSE = 0.25      # both matches at least this good: the level's f_tilt / f_pan counts towards the tilt scale
+PAN_PREFERRED = 0.5         # the pan fit is used unless its match is below this fraction of the tilt match
+LEVEL_RESPONSE = 0.1        # a zoom level counts only when at least one of its two matches reaches this
 
 
 def _now() -> str:
@@ -576,6 +579,8 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
                                "shift_tilt_px": [round(dx, 2), round(dy, 2)], "responses": [round(rb, 3), round(rd, 3)],
                                "brightness": round(brightness, 1)}
         pan_ok, tilt_ok = rb >= MIN_RESPONSE, rd >= MIN_RESPONSE
+        if max(rb, rd) < LEVEL_RESPONSE:            # a dark or plain picture can match noise a little: not a level
+            pan_ok = tilt_ok = False
         if not pan_ok and not tilt_ok:
             why = "too dark" if brightness < DARK_LEVEL else "picture match too weak"
             say(f"zoom {z}: {why} (responses {rb:.3f}, {rd:.3f}); left out - the scale here is not measured")
@@ -590,10 +595,17 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
             model.tilt_deg_per_unit = abs(model.tilt_deg_per_unit) * signs["tilt"]
         f_pan = _fit_f(bx, f_est, "pan", (p0, t0), s, model, w, h, cr)
         f_tilt = _fit_f(dy, f_est, "tilt", (p0, t0), st, model, w, h, cr)
-        if pan_ok and tilt_ok:
+        if pan_ok and tilt_ok and min(rb, rd) >= STRONG_RESPONSE:
             aspects.append(f_tilt / max(f_pan, 1e-9))
         k_now = float(np.median(aspects)) if aspects else 1.0
-        f_z = f_pan if pan_ok else f_tilt / k_now
+        # both axes measure the same lens: pan (the wider, more precise step) unless its pictures matched much worse
+        # than the tilt ones (the real HD Camera at zoom 12288: pan 0.157 against tilt 0.816, and the pan fit was
+        # 10 % off); the tilt fit counts through the tilt scale measured at the levels where both matched well
+        if pan_ok and (not tilt_ok or not aspects or rb >= STRONG_RESPONSE or rb >= PAN_PREFERRED * rd):
+            f_z, f_from = f_pan, "pan"
+        else:
+            f_z, f_from = f_tilt / k_now, "tilt"
+        lvl["f_from"] = f_from
         # the lens curve can be off, but not by a factor: a step ratio far from the prior's is a bad match
         expect = (model.f(z) / max(model.f(points[-1].zoom), 1e-9)) if points and z is not None else None
         ratio = (f_z / points[-1].f_px) if points else None
