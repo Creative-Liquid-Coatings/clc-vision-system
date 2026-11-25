@@ -14,9 +14,9 @@ from clcvision.cad.render import CameraPose, silhouette_mask
 from clcvision.inspect import auto_cad, autoroute
 from clcvision.model.program import AimSpec
 from clcvision.ptz.control import FeaturePtz, HandleBackend
-from clcvision.ptz.model import default_model
+from clcvision.ptz.model import PtzModel, default_model
 from clcvision.ptz.sim import PtzSimDriver
-from clcvision.runtime.aim import aim_angles
+from clcvision.runtime.aim import aim_angles, model_problem
 from clcvision.testing.cad import LH, RH, image, poses
 from tests.fixtures.autoroute.scene import (
     HOME,
@@ -126,14 +126,23 @@ def test_fixed_camera_says_what_detail_is_missing(rh):
 def test_capture_poses_are_the_runtime_aim(rh):
     """The planner aims exactly like runtime/aim.py, so the taught close-ups are the run-time close-ups."""
     model = rh["lib"].get(rh["ident"]["part_number"])
-    sites = autoroute.plan_sites(rh["ident"], model)
-    plan = autoroute.plan_route(sites, model=rh["model"], home=HOME, image_size=(1280, 720))
-    ppd_pan, ppd_tilt = plan["overview_px_per_deg"]
-    for shot in plan["shots"]:
-        spec = AimSpec(camera_role="main", target_tool="locator", zoom=shot["zoom"], pan_px_per_deg=ppd_pan,
-                       tilt_px_per_deg=ppd_tilt)
-        pan, tilt = aim_angles(spec, {"Pan": HOME["pan"], "Tilt": HOME["tilt"]}, (shot["x"], shot["y"]), (720, 1280))
-        assert (round(pan), round(tilt)) == (shot["pan"], shot["tilt"])
+    calibrated = PtzModel.from_dict({**rh["model"].to_dict(), "calibrated": "2026-11-25T15:00:00+00:00",
+                                     "source": "calibration"})
+    # an uncalibrated camera: linear pixel aim (as before); a calibrated one: the exact pinhole aim (lane RUNTIME2) -
+    # in both cases the very aim the station computes at run time (it loads the same saved model)
+    for ptz_model, kind in ((rh["model"], "linear"), (calibrated, "model")):
+        sites = autoroute.plan_sites(rh["ident"], model)
+        plan = autoroute.plan_route(sites, model=ptz_model, home=HOME, image_size=(1280, 720))
+        assert plan["aim"] == kind
+        ppd_pan, ppd_tilt = plan["overview_px_per_deg"]
+        home = {"Pan": HOME["pan"], "Tilt": HOME["tilt"], "Zoom": HOME["zoom"]}
+        for shot in plan["shots"]:
+            spec = AimSpec(camera_role="main", target_tool="locator", zoom=shot["zoom"], pan_px_per_deg=ppd_pan,
+                           tilt_px_per_deg=ppd_tilt)
+            use = ptz_model if not model_problem(ptz_model, spec, home, (720, 1280)) else None
+            assert (use is None) == (kind == "linear")
+            pan, tilt = aim_angles(spec, home, (shot["x"], shot["y"]), (720, 1280), model=use)
+            assert (round(pan), round(tilt)) == (shot["pan"], shot["tilt"])
 
 
 def test_order_route_two_opt_beats_nearest_neighbour():

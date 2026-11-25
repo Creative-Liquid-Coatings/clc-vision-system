@@ -72,6 +72,29 @@ class PtzError(RuntimeError):
     """A PTZ operation that cannot be done (no such axis, camera gives no picture)."""
 
 
+RESEND_GRACE_S = 1.0         # after the move was sent again: how long a lagging read-back may still catch up
+
+
+def describe_missed(missed: dict[str, Any]) -> str:
+    """'zoom 12000 (it reports 0), pan 7 (it reports 3)' from off_target()'s {axis: (want, got)} (or {axis: delta})."""
+    parts = []
+    for axis, v in missed.items():
+        if isinstance(v, (tuple, list)) and len(v) == 2:
+            want, got = v
+            parts.append(f"{axis} {_num(want)} (it reports {_num(got)})")
+        else:
+            parts.append(f"{axis} (off by {_num(v)})")
+    return ", ".join(parts) or "the target"
+
+
+def _num(v: Any) -> str:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    return str(int(f)) if f.is_integer() else f"{f:.1f}"
+
+
 @dataclass
 class MoveResult:
     pose: dict[str, Any]
@@ -81,10 +104,11 @@ class MoveResult:
     frames: int
     resent: int = 0
     frame: Frame | None = field(default=None, repr=False)
+    error: str = ""              # why it did not settle, in plain words ("" when settled)
 
     def to_dict(self) -> dict[str, Any]:
         return {"pose": self.pose, "target": self.target, "settled": self.settled, "settle_ms": round(self.settle_ms, 1),
-                "frames": self.frames, "resent": self.resent}
+                "frames": self.frames, "resent": self.resent, "error": self.error}
 
 
 class Backend(Protocol):
@@ -160,7 +184,8 @@ class FeaturePtz:
         self._last_cmd: dict[str, float] = {}
         self._cmd_wall = 0.0                 # wall time of the last command that should move something
         self._moving_cmd = False             # the last command changed a target (a move is expected)
-        self.stats: dict[str, int] = {"moves": 0, "early_frames": 0, "echo_settles": 0, "resends": 0, "timeouts": 0}
+        self.stats: dict[str, int] = {"moves": 0, "early_frames": 0, "echo_settles": 0, "resends": 0, "timeouts": 0,
+                                     "missed": 0}
         if motion:
             self.set_motion(motion)
 
@@ -328,6 +353,7 @@ class FeaturePtz:
         last: Frame | None = None
         pose: dict[str, Any] = {}
         before_resend: dict[str, Any] | None = None
+        missed_again_at: float | None = None
         self.stats["moves"] += 1
         while True:
             frame = self.backend.grab(GRAB_TIMEOUT_MS)
@@ -343,7 +369,8 @@ class FeaturePtz:
                     if self._clock() > deadline:
                         pose = self.pose()
                         self.stats["timeouts"] += 1
-                        return MoveResult(pose, target, False, (self._clock() - t0) * 1000.0, frames, resent, last)
+                        return MoveResult(pose, target, False, (self._clock() - t0) * 1000.0, frames, resent, last,
+                                          error=f"no picture after the move within {float(timeout_s):.0f} s")
                     continue
                 if prev is not None:
                     c = change(th, prev)
@@ -368,18 +395,31 @@ class FeaturePtz:
                     self.stats["echo_settles"] += 1
                     log.info("camera %s: coarse pan/tilt read-back detected (%s)", self.serial, missed)
                     return MoveResult(pose, target, True, (self._clock() - t0) * 1000.0, frames, resent, last)
-                if resent == 0:            # stopped short (or another client moved it): send once more
-                    resent += 1
-                    self.stats["resends"] += 1
+                if resent == 0:            # stopped short, a command lost on the way (over the USB controls a zoom
+                    resent += 1            # sometimes never arrives: it reads 0, lane PTZ2) or another client moved
+                    self.stats["resends"] += 1      # it: send once more
                     before_resend = dict(pose)
+                    log.info("camera %s: did not reach %s; sending the move again", self.serial, describe_missed(missed))
                     self.command(**{k: v for k, v in target.items() if k in ("pan", "tilt", "zoom", "focus")})
                     if self._moving_cmd:
                         ready_at = self._cmd_wall + self.min_wait_s()
+                else:
+                    # sent twice and the picture is still: a read-back that lags gets RESEND_GRACE_S, then it fails
+                    missed_again_at = self._clock() if missed_again_at is None else missed_again_at
+                    if self._clock() - missed_again_at >= RESEND_GRACE_S:
+                        self.stats["missed"] += 1
+                        why = f"the camera did not reach {describe_missed(missed)} after the move was sent twice"
+                        log.warning("camera %s: %s", self.serial, why)
+                        return MoveResult(pose, target, False, (self._clock() - t0) * 1000.0, frames, resent, last,
+                                          error=why)
                 still, prev = 0, None
             if self._clock() > deadline:
                 pose = pose or self.pose()
                 self.stats["timeouts"] += 1
-                return MoveResult(pose, target, False, (self._clock() - t0) * 1000.0, frames, resent, last)
+                missed = off_target(pose, target, self.tolerance) if pose else {}
+                why = (f"the camera did not reach {describe_missed(missed)}" if missed else "the picture did not come to rest")
+                return MoveResult(pose, target, False, (self._clock() - t0) * 1000.0, frames, resent, last,
+                                  error=f"{why} within {float(timeout_s):.0f} s")
 
     def home(self, *, wait: bool = True, timeout_s: float = 12.0) -> MoveResult:
         r = self.ranges()

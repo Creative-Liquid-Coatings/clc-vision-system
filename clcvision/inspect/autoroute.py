@@ -7,9 +7,11 @@ a drawing:
 1. identify(): which drawing (part number), which hand (LH / RH) and which side faces the camera (A show face / B back
    with the clip towers), and the 3D pose - the station's own CAD registration (clcvision.cad.register) with the
    camera's known focal length, the mirror twin turned over as the competing hypothesis, and auto_cad.side_and_hand to
-   decide between them (label text first, then the inside structure, then the outline);
+   decide between them (label text first, then the inside structure; the outline alone only gives an unsure guess,
+   because mirror twins have mirror outlines);
 2. plan_sites(): every clip tower and mounting hole of the drawing that the camera can see (projected with the pose,
-   self-occlusion from a shaded render), the label (from the part map or a given point), each with the picture scale
+   self-occlusion from a shaded render), the label (from the part map, find_label, or a click: label_at, a bare
+   {x, y} counts as clicked), each with the picture scale
    it gets in the overview (px per mm = focal / depth) and the scale its check needs;
 3. plan_route(): for a PTZ camera the zoom each site needs (calibrated zoom -> focal length table), sites that fit in
    one zoomed picture grouped into one shot, the pan / tilt of each shot, the order with the least travel (nearest
@@ -33,6 +35,7 @@ import numpy as np
 from ..cad.model import CadLibrary, CadModel, CadModelError, mirror_axis
 from ..cad.register import RegistrationError, hypotheses, register, segment_part
 from ..cad.render import CameraPose, project
+from ..runtime.aim import model_aim, model_problem
 from . import auto_cad
 
 RAD = math.pi / 180.0
@@ -253,7 +256,7 @@ def plan_sites(ident: dict[str, Any], model: CadModel, *, label: dict[str, Any] 
                     "y": round(y, 2), "depth_mm": round(z, 1), "radius_mm": float(label.get("radius_mm") or 35.0),
                     "point_mm": None, "px_per_mm": round(pose.f / max(z, 1e-6), 3),
                     "need_px_per_mm": round(NEED_PX_PER_MM["label"] * factor, 2), "visible": True, "enabled": True,
-                    "why_off": "", "source": label.get("source", "part map")})
+                    "why_off": "", "source": label.get("source") or "clicked"})
     return out
 
 
@@ -271,8 +274,13 @@ def overview_checks(ident: dict[str, Any], model: CadModel, surface_types: list[
 
 
 # ------------------------------------------------------------------------------------------------ route
-def runtime_aim(home: dict[str, float], ppd_pan: float, ppd_tilt: float, x: float, y: float, w: int, h: int) -> tuple[int, int]:
-    """Pan / tilt exactly as runtime/aim.py aim_angles computes them (linear in overview px, whole units)."""
+def runtime_aim(home: dict[str, float], ppd_pan: float, ppd_tilt: float, x: float, y: float, w: int, h: int,
+                model: Any | None = None, zoom: float | None = None) -> tuple[int, int]:
+    """Pan / tilt exactly as runtime/aim.py aim_angles computes them (whole units): with the camera's calibrated PTZ
+    model (the one the station loads at run time) the exact pinhole aim, else linear in overview px."""
+    if model is not None and zoom is not None and not model_problem(model):
+        pan, tilt = model_aim(model, home, (x, y), (h, w), zoom)
+        return round(pan), round(tilt)
     dx, dy = float(x) - (w - 1) / 2.0, float(y) - (h - 1) / 2.0
     return round(float(home["pan"]) + dx / ppd_pan), round(float(home["tilt"]) + dy / ppd_tilt)
 
@@ -360,7 +368,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
         cy = float(np.mean([x["y"] for x in g]))
         note = ""
         for _ in range(40):
-            pan, tilt = runtime_aim(home, ppd_pan, ppd_tilt, cx, cy, w, h)
+            pan, tilt = runtime_aim(home, ppd_pan, ppd_tilt, cx, cy, w, h, model=native, zoom=zoom)
             v = native.view(pan, tilt, zoom)
             ok = True
             pos = []
@@ -372,7 +380,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
             if ok or zoom <= zlo:
                 break
             zoom = max(zlo, zoom - 0.06 * (zhi - zlo))
-            note = "zoomed out so the run-time aim (straight-line) keeps the site in the picture"
+            note = "zoomed out so the run-time aim keeps the site in the picture"
         zoom = float(round(zoom))
         gets = [native.f(zoom) / x["depth_mm"] for x in g]
         exact = native.units(*_mean_ae(g), zoom)
@@ -416,6 +424,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
             "estimate_s": round((moves + work) / 1000.0, 2), "moves_s": round(moves / 1000.0, 2),
             "focus_s": round(work / 1000.0, 2), "naive_order_s": round((naive + work) / 1000.0, 2),
             "overview_px_per_deg": [round(ppd_pan, 4), round(ppd_tilt, 4)], "focus": focus,
+            "aim": "linear" if model_problem(native) else "model",
             "model": {"calibrated": bool(getattr(m, "calibrated", None)), "source": getattr(m, "source", "")}}
 
 
@@ -464,6 +473,72 @@ def find_label(image: np.ndarray, ident: dict[str, Any], model: CadModel | None 
         return None
     return {"x": round(best[1], 1), "y": round(best[2], 1), "source": "bright label on the part",
             "size_px": [best[3], best[4]], "radius_mm": round(0.5 * max(best[3], best[4]) / ppm, 1)}
+
+
+LABEL_GUESS_MM = (70.0, 35.0)       # a plausible part label when the click cannot be grown into one
+
+
+def _part_scale(ident: dict[str, Any], model: CadModel | None, x: float, y: float,
+                size: tuple[int, int]) -> tuple[float, np.ndarray | None]:
+    """px per mm at overview px (x, y) and the drawing's silhouette (None without a drawing)."""
+    pose = CameraPose.from_dict(ident["pose"])
+    if model is None:
+        return float(pose.f / max(float(pose.tvec[2]), 1e-6)), None
+    r = auto_cad.shade(model, pose, size, 1.0)
+    on = r.depth[r.depth > 0]
+    xi, yi = int(min(max(x, 0), size[0] - 1)), int(min(max(y, 0), size[1] - 1))
+    z = float(r.depth[yi, xi]) if r.depth[yi, xi] > 0 else (float(np.median(on)) if on.size else float(pose.tvec[2]))
+    return float(pose.f / max(z, 1e-6)), r.mask
+
+
+def label_at(image: np.ndarray, x: float, y: float, ident: dict[str, Any],
+             model: CadModel | None = None) -> dict[str, Any]:
+    """The label the user clicked (wizard step 3, when no label was found automatically).
+
+    The click is grown into the label's rectangle: the bright, low-colour blob round the click (a paper label is far
+    brighter and greyer than the moulding round it), 8-200 mm long and at least 45 % rectangular. When the click is not
+    on such a blob (a dark label, glare, a click beside it) a box of a plausible label size (70 x 35 mm at the part's
+    scale) is centred on the click. Same shape as find_label / label_from_partmap, source "clicked"; 'found' says
+    whether the blob was found."""
+    h, w = image.shape[:2]
+    x, y = float(min(max(x, 0.0), w - 1.0)), float(min(max(y, 0.0), h - 1.0))
+    ppm, sil = _part_scale(ident, model, x, y, (w, h))
+    ppm = max(ppm, 1e-3)
+    out = {"x": round(x, 1), "y": round(y, 1), "source": "clicked", "clicked": [round(x, 1), round(y, 1)],
+           "size_px": [round(LABEL_GUESS_MM[0] * ppm), round(LABEL_GUESS_MM[1] * ppm)],
+           "radius_mm": round(0.5 * LABEL_GUESS_MM[0], 1), "found": False}
+    half = int(max(16, 120.0 * ppm))                      # look within 120 mm of the click
+    x0, y0, x1, y1 = max(0, int(x) - half), max(0, int(y) - half), min(w, int(x) + half + 1), min(h, int(y) + half + 1)
+    bgr = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    hsv = cv2.cvtColor(np.ascontiguousarray(bgr[y0:y1, x0:x1]), cv2.COLOR_BGR2HSV)
+    v, s = hsv[..., 2].astype(np.float32), hsv[..., 1].astype(np.float32)
+    cx, cy = int(x) - x0, int(y) - y0
+    k = max(2, round(1.5 * ppm))
+    v0 = float(np.median(v[max(0, cy - k):cy + k + 1, max(0, cx - k):cx + k + 1]))
+    if sil is not None and (sil[y0:y1, x0:x1] > 0).any():
+        around = float(np.median(v[sil[y0:y1, x0:x1] > 0]))
+    else:
+        around = float(np.percentile(v, 30))
+    if v0 < around + 25.0:                                # the click is not on something brighter than the part
+        return out
+    thr = 0.5 * (v0 + around)
+    cand = ((v >= thr) & (s <= 70)).astype(np.uint8)
+    cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    _n, lab, stats, cents = cv2.connectedComponentsWithStats(cand)
+    near = lab[max(0, cy - k):cy + k + 1, max(0, cx - k):cx + k + 1]
+    ids = [int(i) for i in np.unique(near) if i > 0]
+    if not ids:
+        return out
+    i = max(ids, key=lambda j: int(stats[j, cv2.CC_STAT_AREA]))
+    bx, by, bw, bh, area = (int(q) for q in stats[i])
+    length_mm = max(bw, bh) / ppm
+    if not 8.0 <= length_mm <= 200.0 or area / float(max(1, bw * bh)) < 0.45:
+        return out
+    if bx == 0 or by == 0 or bx + bw >= x1 - x0 or by + bh >= y1 - y0:
+        return out                                        # runs out of the search window: background, not a label
+    out.update(x=round(float(cents[i][0]) + x0, 1), y=round(float(cents[i][1]) + y0, 1), size_px=[bw, bh],
+               radius_mm=round(0.5 * length_mm, 1), found=True, box=[bx + x0, by + y0, bx + x0 + bw, by + y0 + bh])
+    return out
 
 
 def label_from_partmap(pm: dict[str, Any] | None) -> dict[str, Any] | None:

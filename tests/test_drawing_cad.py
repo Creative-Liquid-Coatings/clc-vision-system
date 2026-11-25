@@ -148,8 +148,18 @@ def test_compare_cad_finds_the_hand(store, tmp_path):
     d = s.root / a["id"]
     img = _picture((d / "original.npz", d / "original.json"), pose)
     rep = compare_cad(img, lh, twin=rh, tolerance_mm=2.0, focal=700.0)
-    assert rep["hand"]["found"] == "LH" and not rep["hand"]["wrong_hand"]
+    assert not rep["hand"]["wrong_hand"]
     assert rep["transform"]["iou"] > 0.9 and rep["verdict"] == "OK", rep["reasons"]
     assert rep["silhouette"]["missing_pct"] < 2.0 and rep["features"][0]["id"] == "mount_hole_1"
-    wrong = compare_cad(img, rh, twin=lh, tolerance_mm=2.0, focal=700.0)
-    assert wrong["hand"]["wrong_hand"] and wrong["verdict"] == "NG" and "Wrong hand" in wrong["reasons"][0]
+    # a flat silhouette picture has only the outline: mirror twins have mirror outlines, so comparing against the
+    # other hand's drawing must not say "wrong hand" (nor a confident right hand) - it says the hand is not told
+    # (lead decision RUNTIME2: the outline alone is never a confident hand)
+    unsure = compare_cad(img, rh, twin=lh, tolerance_mm=2.0, focal=700.0)
+    assert unsure["hand"]["wrong_hand"] is False and unsure["hand"]["confident"] is False
+    said = " ".join(unsure["warnings"] + unsure["reasons"] + unsure["hand"]["evidence"])
+    assert "cannot be told from the outline alone" in said, said
+    assert not any("Wrong hand" in r for r in unsure["reasons"])
+    # real evidence (the LH part number read on the label) still finds the wrong hand
+    wrong = compare_cad(img, rh, twin=lh, tolerance_mm=2.0, focal=700.0, hint_text="BRK-1")
+    assert wrong["hand"]["wrong_hand"] is True and wrong["hand"]["found"] == "LH"
+    assert wrong["verdict"] == "NG" and "Wrong hand" in wrong["reasons"][0], wrong["reasons"]
