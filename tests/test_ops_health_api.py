@@ -162,3 +162,9 @@ def test_logs_rotate_and_keep_the_last_errors(tmp_path):
         lg.removeHandler(ring)
     assert [r["message"] for r in ring.recent(10)] == ["err 4", "err 3", "err 2"]
     assert ops_logs.crash_dumps(tmp_path)["dumps"] == 0
+
+
+def test_client_disconnect_noise_is_not_an_alarm():
+    noise = {"level": "ERROR", "logger": "asyncio", "message": "Exception in callback _ProactorBasePipeTransport._call_connection_lost(None)"}
+    real = {"level": "ERROR", "logger": "clcvision.web", "message": "internal error on /api/run"}
+    assert health_mod._noise(noise) and not health_mod._noise(real)

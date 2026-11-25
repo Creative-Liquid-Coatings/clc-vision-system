@@ -62,6 +62,18 @@ function software(h) {
   ]));
 }
 
+function plcConn(c) {
+  if (c === null || c === undefined) return "-";
+  if (typeof c !== "object") return String(c);
+  return (c.state || "-") + (c.transport ? " (" + c.transport + ")" : "") + (c.last_packet_age_ms !== null && c.last_packet_age_ms !== undefined ? ", last packet " + Math.round(c.last_packet_age_ms) + " ms ago" : "");
+}
+function plcBeat(b) {
+  if (b === null || b === undefined) return "-";
+  if (typeof b !== "object") return String(b);
+  const ok = b.plc_ok ? "PLC heartbeat OK" : "no PLC heartbeat";
+  return ok + (b.plc_age_ms !== null && b.plc_age_ms !== undefined ? " (" + Math.round(b.plc_age_ms) + " ms)" : "") + (b.vision_age_ms !== null && b.vision_age_ms !== undefined ? "; vision " + Math.round(b.vision_age_ms) + " ms" : "");
+}
+
 function stationCard(h) {
   const st = h.station || {};
   const plc = h.plc || {};
@@ -69,9 +81,9 @@ function stationCard(h) {
   return card("Station and PLC", kv([
     ["State", st.state || "-"],
     ["Mode", st.mode || "-"],
-    ["PLC / IO connection", plc.connection === undefined ? "-" : String(plc.connection)],
-    ["PLC heartbeat", plc.heartbeat === undefined || plc.heartbeat === null ? "-" : (typeof plc.heartbeat === "object" ? JSON.stringify(plc.heartbeat) : String(plc.heartbeat))],
-    ["PLC owner", plc.owner || "-"],
+    ["PLC / IO connection", plcConn(plc.connection)],
+    ["PLC heartbeat", plcBeat(plc.heartbeat)],
+    ["PLC owner", plc.owner || (plc.connection && plc.connection.owner) || "-"],
   ]), reasons.length ? el("div", {}, el("div", { class: "muted small" }, "Why not ready:"), el("ul", { class: "small" }, reasons)) : null);
 }
 

@@ -298,7 +298,8 @@ def collect(ctx: Any, ops: Any, app: Any = None, *, detail: bool = True) -> dict
     out["errors_log"] = logs.recent_errors(data_dir, 20)
     out["crash_dumps"] = logs.crash_dumps(data_dir)
     hour_ago = (dt.datetime.now() - dt.timedelta(hours=1)).isoformat(timespec="seconds")
-    recent_err = [e for e in out["errors_log"] if e.get("level") in ("ERROR", "CRITICAL") and e.get("time", "") >= hour_ago]
+    recent_err = [e for e in out["errors_log"] if e.get("level") in ("ERROR", "CRITICAL") and e.get("time", "") >= hour_ago
+                  and not _noise(e)]
     if recent_err:
         problem("yellow", "Errors", f"{len(recent_err)} error(s) in the log in the last hour (newest: "
                 f"{recent_err[0]['message'][:120]}).", "Read the last errors below.")
@@ -312,6 +313,12 @@ def collect(ctx: Any, ops: Any, app: Any = None, *, detail: bool = True) -> dict
     out["level"] = _level(problems)
     out["problems"] = problems
     return out
+
+
+def _noise(e: dict[str, Any]) -> bool:
+    """Windows asyncio reports a browser that closed its connection as an ERROR; it is listed, not alarmed on."""
+    msg = str(e.get("message") or "")
+    return e.get("logger") == "asyncio" and ("_call_connection_lost" in msg or "ConnectionResetError" in msg)
 
 
 def _level(problems: list[dict[str, str]]) -> str:
