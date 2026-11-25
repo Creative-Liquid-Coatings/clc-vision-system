@@ -1,10 +1,11 @@
 {% extends "shell.html" %}
-{% block title %}Results{% endblock %}
+{% block title %}Image history{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/history.css">{% endblock %}
 {% block content %}
 <div class="page-head">
-  <div><h1>Results</h1><div class="muted small">Every inspection with its evidence. Filter, open, or export to CSV.</div></div>
+  <div><h1>Image history</h1><div class="muted small">Every inspection with its picture: OK green, NG red. Click a picture to open it; Left / Right step through.</div></div>
   <div class="page-actions" id="page-actions"></div>
 </div>
-<div id="root" class="page-results" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+<div id="root" class="page-results page-history" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
 {% endblock %}
 {% block scripts %}<script type="module" src="/static/js/page-results.js"></script>{% endblock %}

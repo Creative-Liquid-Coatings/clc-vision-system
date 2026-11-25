@@ -505,3 +505,81 @@ html { scroll-padding-top: calc(var(--top-h) + 8px); scroll-padding-bottom: calc
 .err-page { max-width: 640px; margin: 8vh auto 0; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 12px; }
 .err-page img { height: 64px; width: auto; }
 .err-page .err-code { font: 800 64px/1 var(--font); color: var(--faint); letter-spacing: 4px; }
+
+/* ==== Controller pass (2026-11-25): vision-controller chrome - RUN / SETUP, program No. keypad, counters, RUN-mode lock, kiosk ==== */
+.topbar { gap: 10px; }
+/* RUN / SETUP mode buttons: always visible, like the mode keys of a vision controller */
+.tb-modes { display: flex; gap: 3px; flex: 0 0 auto; padding: 3px; background: var(--bar-2); border: 1px solid var(--bar-line); border-radius: 7px; }
+.tb-modebtn { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 40px; min-width: 88px; padding: 0 14px; border-radius: 5px;
+  border: 1px solid transparent; background: transparent; color: var(--bar-text); font: 800 15px/1 var(--font); letter-spacing: 1.6px; cursor: pointer; text-decoration: none; }
+.tb-modebtn svg { width: 16px; height: 16px; flex: 0 0 auto; }
+.tb-modebtn:hover { text-decoration: none; background: var(--bar); }
+.tb-modebtn.on.m-run { background: var(--mode-run); border-color: var(--mode-run); color: var(--tile-text); }
+.tb-modebtn.on.m-setup { background: var(--mode-setup); border-color: var(--mode-setup); color: var(--tile-text); }
+.tb-modebtn.locked { opacity: .5; cursor: help; }
+.tb-modebtn:focus-visible, .tb-pnum:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+/* program: "No.012" (tap = keypad for engineers) + name + revision, on a blue-grey band */
+.tb-prog { height: 44px; gap: 0; background: var(--bar-2); border: 1px solid var(--bar-line); border-radius: 6px; padding-right: 10px; }
+.topbar .tb-pnum { height: 100%; display: inline-flex; align-items: center; font: 700 18px/1 var(--mono); letter-spacing: .5px; font-variant-numeric: tabular-nums;
+  background: var(--bar); color: var(--bar-text); border: 0; border-right: 1px solid var(--bar-line); border-radius: 5px 0 0 5px; padding: 0 12px; cursor: pointer; }
+.topbar .tb-pnum:hover { filter: brightness(1.15); }
+.topbar .tb-pnum.locked { cursor: help; }
+.tb-pname { padding-left: 10px; color: var(--bar-text); }
+.tb-prev { font: 600 12px var(--mono); color: var(--chrome-muted); padding-left: 8px; flex: 0 0 auto; }
+.tb-prev:empty { display: none; }
+.tb-prog .sig { padding-left: 8px; }
+/* trigger counter + processing time */
+.tb-meter { display: flex; flex-direction: column; justify-content: center; gap: 2px; flex: 0 0 auto; padding: 0 4px; }
+.tbm { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 104px; }
+.tbm small { font: 800 10px/1 var(--font); letter-spacing: 1.2px; color: var(--chrome-muted); }
+.tbm b { font: 700 14px/1.05 var(--mono); color: var(--chrome-text); font-variant-numeric: tabular-nums; }
+@media (max-width: 1500px) {
+  .topbar { gap: 8px; } .topbar .brand { padding-right: 10px; }
+  .tb-modebtn { min-width: 0; padding: 0 11px; letter-spacing: 1.2px; } .tb-modebtn svg { display: none; } .tbm { min-width: 90px; }
+  .topbar .tb-icon { width: 36px; } .tb-userchip .tb-uname { display: none; } .tb-userchip { padding: 0 10px; }
+}
+@media (max-width: 1400px) { .topbar .tb-pnum { font-size: 16px; padding: 0 9px; } .tb-prev { display: none; } .wordmark b { font-size: 13px; } .wordmark small { letter-spacing: 2px; } }
+/* operators: the menu says why it is short and offers the sign-in */
+.nav-runmode { margin: 10px 10px 0; padding: 10px; border: 1px dashed var(--line); border-radius: var(--radius); color: var(--muted); font-size: 12px; text-align: center; display: flex; flex-direction: column; gap: 8px; }
+.nav-runmode b { color: var(--text); letter-spacing: 1.5px; font-size: 12px; }
+html[data-nav="collapsed"] .nav-runmode { display: none; }
+/* blue-grey header bars */
+dialog .dlg-head { background: var(--bar); color: var(--bar-text); border-bottom-color: var(--bar-line); }
+
+/* program keypad */
+dialog.keypad { max-width: min(430px, 96vw); }
+.kp { display: flex; flex-direction: column; gap: 10px; }
+.kp-disp { display: flex; align-items: baseline; justify-content: center; gap: 8px; padding: 8px 12px; background: var(--img-bg); border: 1px solid var(--line); border-radius: var(--radius); }
+.kp-pre { font: 700 24px var(--mono); color: var(--muted); }
+.kp-num { font: 700 52px/1.1 var(--mono); letter-spacing: 8px; color: var(--faint); font-variant-numeric: tabular-nums; }
+.kp-num.typed { color: var(--text); }
+.kp-name { min-height: 26px; display: flex; gap: 8px; justify-content: center; align-items: center; font-weight: 700; font-size: 17px; text-align: center; }
+.kp-info { min-height: 42px; font-size: 14px; color: var(--muted); text-align: center; line-height: 1.4; }
+.kp-info.warn { color: var(--warn); }
+.kp-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.kp-key { min-height: 60px; font: 700 26px var(--mono); background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius); color: var(--text); cursor: pointer; }
+.kp-key:hover { background: var(--hover); }
+.kp-key:active { background: var(--sel); }
+.kp-key.kp-fn { font-size: 21px; color: var(--muted); }
+.kp-cur { text-align: center; }
+dialog.keypad .dlg-foot .btn { flex: 1 1 0; }
+
+/* RUN-mode lock: operators see Run + Image history in the menu; a setup page shows the lock screen instead */
+body[data-role="operator"] .nav a:not([data-run]) { display: none; }
+body[data-locked] .main > :not(.lock-screen) { display: none !important; }
+.lock-screen { max-width: 720px; margin: 7vh auto 0; text-align: center; display: flex; flex-direction: column; align-items: center; gap: 10px;
+  background: var(--panel); border: 1px solid var(--line-2); border-radius: var(--radius); box-shadow: var(--shadow); padding: 28px 24px 26px; }
+.lock-screen h1 { margin: 4px 0 0; font-size: 24px; }
+.lock-screen p { margin: 0; color: var(--muted); font-size: 16px; }
+.lock-ico { width: 64px; height: 64px; fill: none; stroke: var(--warn); stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.lock-mode { font: 800 13px/1 var(--font); letter-spacing: 2px; color: var(--tile-text); background: var(--mode-run); padding: 6px 12px; border-radius: 4px; }
+.lock-actions { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; margin-top: 10px; }
+
+/* kiosk: only the Run screen; leaving it needs a sign-in (shell.js) */
+html[data-kiosk] { --top-h: 0px; --status-h: 0px; --nav-w: 0px; }
+html[data-kiosk] .topbar, html[data-kiosk] .nav, html[data-kiosk] .statusbar, html[data-kiosk] .skip-link { display: none !important; }
+.kiosk-exit { display: none; }
+html[data-kiosk] .kiosk-exit { display: inline-flex; align-items: center; gap: 6px; position: fixed; left: 50%; top: 0; transform: translateX(-50%); z-index: 60; height: 26px; padding: 0 12px;
+  border: 1px solid var(--chrome-line); border-top: 0; background: var(--chrome-2); color: var(--chrome-muted); border-radius: 0 0 10px 10px; font: 700 12px var(--font); letter-spacing: .6px; opacity: .75; cursor: pointer; }
+html[data-kiosk] .kiosk-exit:hover { opacity: 1; color: var(--chrome-text); }
+.kiosk-exit svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }

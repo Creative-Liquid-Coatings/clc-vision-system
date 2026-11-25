@@ -83,7 +83,7 @@ export function limitsText(c) {
   return "no limits";
 }
 
-// Keyence-style bar: green band = tolerance, mark = measured value. Values of tools that did not run are never drawn.
+// controller-style bar: green band = tolerance, mark = measured value. Values of tools that did not run are never drawn.
 export function vbar(c) {
   const has = (x) => x !== null && x !== undefined;
   const pts = [c.lo, c.hi, c.value].filter(has);

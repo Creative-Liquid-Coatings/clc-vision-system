@@ -1,27 +1,32 @@
 /* Creative Liquid Coatings Vision System - design tokens + core components (owned by the UI lane).
-   Night 2 (2026-11-23): dark industrial theme like a Keyence controller, dark by default; a light theme for offices
+   Night 2 (2026-11-23): dark industrial theme like a vision controller, dark by default; a light theme for offices
    (html[data-theme="light"], toggled in the top bar and remembered in localStorage).
+   Controller pass (2026-11-25): vision-controller palette - charcoal panels, blue-grey header bars (--bar), white text,
+   strong green OK / red NG, yellow warning. Same variable names; new names only added.
    Rules: colour only for status; every page builds with these variables and classes (no hard-coded colours), so a page
    turns dark or light with the theme. Values use tabular numerals. Touch targets are at least 40 px high. */
 :root {
   color-scheme: dark;
-  --bg: #14171b; --panel: #1d2126; --panel-2: #232830; --line: #343b44; --line-2: #2a3038;
-  --text: #e7eaee; --muted: #9aa5b1; --faint: #6f7a86;
-  --accent: #2d8cf0; --accent-2: #1f6fc5;                 /* navigation / primary actions */
-  --ok: #22c55e; --ok-bg: #11291b; --ng: #ef4444; --ng-bg: #321617;
-  --warn: #f59e0b; --warn-bg: #33260d; --fault: #c084fc; --fault-bg: #2a1d38;
-  --info: #60a5fa; --info-bg: #142338; --idle: #9aa5b1; --idle-bg: #262c33;
+  --bg: #181b1f; --panel: #23272d; --panel-2: #2b3037; --line: #444b55; --line-2: #343a42;
+  --text: #f4f6f8; --muted: #a9b3bd; --faint: #77828e;
+  --accent: #3b8fe8; --accent-2: #2a72c2;                 /* navigation / primary actions */
+  --ok: #1fd65f; --ok-bg: #0f2b1a; --ng: #ff3b30; --ng-bg: #3b1513;
+  --warn: #ffcc00; --warn-bg: #352d07; --fault: #c084fc; --fault-bg: #2a1d38;
+  --info: #5aa8ff; --info-bg: #13263d; --idle: #a9b3bd; --idle-bg: #2b3037;
   --radius: 6px; --shadow: 0 1px 2px rgba(0,0,0,.35), 0 2px 10px rgba(0,0,0,.25);
   --font: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
   --mono: "Cascadia Mono", Consolas, "Courier New", monospace;
   --nav-w: 176px; --top-h: 56px;
   /* night 2 additions (new names only; the names above are the shared contract) */
   --status-h: 30px; --nav-w-collapsed: 60px;
-  --ok-line: #1f6b3d; --ng-line: #7a2a2c; --warn-line: #6b4f12; --fault-line: #5b3a7a; --info-line: #24456e; --idle-line: #3c444e;
-  --ok-tile: #16a34a; --ng-tile: #dc2626; --ne-tile: #7e3fb5; --nr-tile: #3a424c; --warn-tile: #b45309; --tile-text: #ffffff;
-  --hover: #262c34; --sel: #1d3047; --input-bg: #111418; --img-bg: #0b0d10; --focus: #f0b400; --link: #5aa8ff;
-  --chrome: #0d0f12; --chrome-2: #191d22; --chrome-line: #2b3138; --chrome-text: #e7eaee; --chrome-muted: #8d98a4;
-  --nav-bg: #171a1f; --backdrop: rgba(5,7,9,.6); --pop-shadow: 0 10px 32px rgba(0,0,0,.55);
+  --ok-line: #1d7a41; --ng-line: #8e2a25; --warn-line: #7a650c; --fault-line: #5b3a7a; --info-line: #27507e; --idle-line: #47505b;
+  --ok-tile: #12a83f; --ng-tile: #e0201b; --ne-tile: #7e3fb5; --nr-tile: #3d4652; --warn-tile: #b45309; --tile-text: #ffffff;
+  --hover: #2d333b; --sel: #1f3550; --input-bg: #121518; --img-bg: #0a0c0e; --focus: #ffcc00; --link: #63aeff;
+  --chrome: #121417; --chrome-2: #22272e; --chrome-line: #343b44; --chrome-text: #f4f6f8; --chrome-muted: #97a2ad;
+  --nav-bg: #1c1f24; --backdrop: rgba(5,7,9,.6); --pop-shadow: 0 10px 32px rgba(0,0,0,.55);
+  /* Controller pass: blue-grey header bars (table heads, dialog heads, panel titles, RUN/SETUP band) */
+  --bar: #3e4c5e; --bar-2: #324050; --bar-line: #52637a; --bar-text: #ffffff;
+  --mode-run: #12a83f; --mode-setup: #2a72c2;
 }
 html[data-theme="light"] {
   color-scheme: light;
@@ -36,6 +41,7 @@ html[data-theme="light"] {
   --ok-tile: #15803d; --ng-tile: #c62828; --ne-tile: #7b1fa2; --nr-tile: #6b7680; --warn-tile: #b45309;
   --hover: #f1f4f7; --sel: #e3edf8; --input-bg: #ffffff; --img-bg: #1d2329; --focus: #d99a00; --link: #1f6fc5;
   --nav-bg: #f8f9fa; --backdrop: rgba(20,26,31,.45); --pop-shadow: 0 8px 24px rgba(0,0,0,.16);
+  --bar: #4a5b70; --bar-2: #5a6b80; --bar-line: #3e4c5e; --bar-text: #ffffff;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
@@ -69,7 +75,7 @@ code, .mono { font-family: var(--mono); font-size: 13px; }
 .card > h2:first-child, .card > h3:first-child { margin-top: 0; }
 table.t { width: 100%; border-collapse: collapse; background: var(--panel); }
 table.t th, table.t td { padding: 8px 10px; border-bottom: 1px solid var(--line-2); text-align: left; vertical-align: middle; }
-table.t th { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); background: var(--panel-2); position: sticky; top: 0; }
+table.t th { font-size: 12px; text-transform: uppercase; letter-spacing: .5px; color: var(--bar-text); background: var(--bar); position: sticky; top: 0; border-bottom-color: var(--bar-line); }
 table.t tr:hover td { background: var(--hover); } table.t td.num, table.t th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 40px; padding: 7px 14px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text); border-radius: var(--radius); font: inherit; font-weight: 500; cursor: pointer; text-decoration: none; }
 a.btn { color: var(--text); }

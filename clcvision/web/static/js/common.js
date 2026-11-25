@@ -56,6 +56,14 @@ export function fmtSig(sig) {
   return "16#" + ((sig >>> 0).toString(16).toUpperCase().padStart(8, "0"));
 }
 
+// Controller pass (2026-11-25): program numbers in the chrome are 3 digits, like a vision controller ("No.012").
+export function pad3(n) {
+  const v = Number(n);
+  if (n === null || n === undefined || n === "" || !Number.isFinite(v)) return "---";
+  return String(Math.max(0, Math.trunc(v))).padStart(3, "0");
+}
+export const progNo = (n) => "No." + pad3(n);
+
 export function fmtNum(v, digits = 2) {
   if (v === null || v === undefined || Number.isNaN(v)) return "-";
   if (typeof v !== "number") return String(v);
