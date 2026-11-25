@@ -296,6 +296,9 @@ class GigECamera:
                 if self.stream_options.get(key):
                     facts[key] = int(self.stream_options[key])
             self.link = facts
+            if facts.get("interface"):
+                from . import nicinfo
+                nicinfo.prefetch(str(facts["interface"]))   # adapter settings ready for Diagnostics (read-only)
         return self.link
 
     def _auto_packet_size(self) -> None:

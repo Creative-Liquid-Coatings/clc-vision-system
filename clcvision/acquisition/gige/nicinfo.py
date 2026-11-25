@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
-CACHE_S = 60.0
+CACHE_S = 600.0             # adapter settings change only when IT changes them
 ADVANCED = {"*JumboPacket": "jumbo", "*ReceiveBuffers": "receive_buffers", "EEELinkAdvertisement": "eee",
             "*EEE": "eee", "*InterruptModeration": "interrupt_moderation", "ITR": "interrupt_rate",
             "*FlowControl": "flow_control"}
