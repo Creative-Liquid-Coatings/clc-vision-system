@@ -429,6 +429,43 @@ def _fits(model: Any, group: list[dict[str, Any]], zoom: float) -> bool:
     return (max(az) - min(az)) <= FIT_FRACTION * model.hfov(zoom) and (max(el) - min(el)) <= FIT_FRACTION * model.vfov(zoom)
 
 
+def find_label(image: np.ndarray, ident: dict[str, Any], model: CadModel | None = None) -> dict[str, Any] | None:
+    """A paper label on the part when no part map found one: the largest bright, low-colour, rectangular blob inside
+    the drawing's silhouette (a label is far brighter than the moulding round it), 15-150 mm long."""
+    h, w = image.shape[:2]
+    if model is None:
+        return None
+    pose = CameraPose.from_dict(ident["pose"])
+    r = auto_cad.shade(model, pose, (w, h), 1.0)
+    inside = cv2.erode(r.mask, np.ones((5, 5), np.uint8)) > 0
+    if not inside.any():
+        return None
+    ppm = float(pose.f / max(float(np.median(r.depth[r.depth > 0])), 1e-6))
+    bgr = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    v, s = hsv[..., 2].astype(np.float32), hsv[..., 1].astype(np.float32)
+    part_v = float(np.median(v[inside]))
+    thr = max(150.0, part_v + 0.5 * (255.0 - part_v))
+    cand = ((v >= thr) & (s <= 60) & inside).astype(np.uint8)
+    cand = cv2.morphologyEx(cand, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    n, _, stats, cents = cv2.connectedComponentsWithStats(cand)
+    best = None
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(q) for q in stats[i])
+        length_mm = max(bw, bh) / ppm
+        if area < 30 or not 15.0 <= length_mm <= 150.0:
+            continue
+        fill = area / float(bw * bh)
+        if fill < 0.55:
+            continue
+        if best is None or area > best[0]:
+            best = (area, float(cents[i][0]), float(cents[i][1]), bw, bh)
+    if best is None:
+        return None
+    return {"x": round(best[1], 1), "y": round(best[2], 1), "source": "bright label on the part",
+            "size_px": [best[3], best[4]], "radius_mm": round(0.5 * max(best[3], best[4]) / ppm, 1)}
+
+
 def label_from_partmap(pm: dict[str, Any] | None) -> dict[str, Any] | None:
     """The most likely part label of a part map (largest confident label, else a code) as a site seed."""
     if not isinstance(pm, dict):

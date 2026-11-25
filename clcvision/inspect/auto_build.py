@@ -162,7 +162,8 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                   shots: dict[str, np.ndarray], ptz_model: Any | None, cad_folder: str, name: str, number: int,
                   author: str = "", home_features: dict[str, Any] | None = None, twin: str | None = None,
                   label_content: str | None = None, part_mask: np.ndarray | None = None,
-                  source: str = "") -> tuple[Program, dict[str, Any]]:
+                  source: str = "", shot_focus: dict[str, float | None] | None = None,
+                  focus_overshoot: int = 0) -> tuple[Program, dict[str, Any]]:
     """The draft program and a report (per-site rows for the Review step, dropped tools, verification run)."""
     h, w = overview.shape[:2]
     notes: list[str] = []
@@ -264,8 +265,13 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
         imgs[sid] = img
         sh, sw = img.shape[:2]
         (ox, oy), = pose.inverse_apply(np.array([[shot["x"], shot["y"]]], np.float64))
+        # focus: the value the close-up was sharp at (autofocus or bracket during capture), bracketed +-80 at run
+        # time. Leaving it to the camera's autofocus (focus=None) gave a blurred last shot in a trial on the
+        # simulator: the runtime's "picture is still" test passes while the autofocus is still hunting.
+        fval = (shot_focus or {}).get(sid)
         aim = AimSpec(camera_role=MAIN, target_tool="locator", target_offset_mm=(round(float(ox), 3), round(float(oy), 3)),
-                      zoom=float(shot["zoom"]), focus=None if focus_mode != "bracket" else shot.get("focus"),
+                      zoom=float(shot["zoom"]), focus=None if fval is None else int(round(float(fval))),
+                      focus_span=80, focus_step=80, focus_overshoot=int(focus_overshoot),
                       pan_px_per_deg=float(ppd_pan), tilt_px_per_deg=float(ppd_tilt), settle_ms=300,
                       max_settle_ms=10000)
         prog.cameras.append(CameraRole(role=sid, aim=aim))

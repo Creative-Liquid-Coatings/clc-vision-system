@@ -1,0 +1,460 @@
+"""Build a full program - the one-click wizard's API (lane AUTO, 2026-11-25).
+
+GET  /auto-program                         the wizard page (Programs > New program from a part; Inspect > Build a
+                                           full program); operators see the lock screen
+GET  /api/auto/cameras                     cameras, PTZ ones first                                       any user
+GET  /api/auto/parts                       drawings of the CAD library [{part_number, hand}]             any user
+POST /api/auto/overview  {serial}          technician+: an overview picture that records the camera pose
+POST /api/auto/identify  {capture_id, part_number?, polygon?}  technician+ -> job: part number, hand, side,
+                                           pose, outline (capture artifact auto-identify)
+POST /api/auto/plan      {capture_id, serial?, detail?, off?, label?}  technician+: sites, shots, route and
+                                           time estimate (artifact auto-plan); nothing moves
+POST /api/auto/build     {capture_id, serial?, name?}  technician+ -> job: moves through the shots (close-ups
+                                           arrive as partial results), teaches the checks, builds the DRAFT program
+                                           (artifacts auto-build + auto-program); start pose restored; Cancel works
+POST /api/auto/save      {capture_id, name?, number?}  engineer+, audited -> {number, revision, url}: the draft
+                                           is saved (never approved or activated). "Try it now" then uses the
+                                           existing POST /api/station/trial + POST /api/station/trigger (Test mode).
+GET  /api/auto/captures/{cid}              everything stored so far (resume the wizard)
+"""
+from __future__ import annotations
+
+import time
+from typing import Any
+
+import cv2
+import numpy as np
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
+
+from ...inspect import CaptureError, CaptureNotFound, get_captures, get_jobs
+from ...inspect.identify import cad_library
+from ...runtime.services import ServiceError
+from ..deps import get_ctx, render
+from ._common import not_found, require_at_least
+
+router = APIRouter()
+IDENT, PLAN, BUILD, PROGRAM = "auto-identify", "auto-plan", "auto-build", "auto-program"
+
+
+class OverviewBody(BaseModel):
+    serial: str
+    title: str = ""
+
+
+class IdentifyBody(BaseModel):
+    capture_id: str
+    part_number: str | None = None
+    polygon: list[list[float]] | None = None
+
+
+class PlanBody(BaseModel):
+    capture_id: str
+    serial: str | None = None
+    detail: str = "normal"
+    off: list[str] = Field(default_factory=list)
+    label: dict[str, float] | None = None
+    merge: bool = True
+
+
+class BuildBody(BaseModel):
+    capture_id: str
+    serial: str | None = None
+    name: str = ""
+
+
+class SaveBody(BaseModel):
+    capture_id: str
+    name: str = Field(default="", max_length=80)
+    number: int | None = Field(default=None, ge=1, le=9999)
+
+
+def _store(request: Request):
+    return get_captures(get_ctx(request))
+
+
+def _meta(request: Request, cid: str) -> dict[str, Any]:
+    try:
+        return _store(request).meta(cid)
+    except CaptureNotFound as exc:
+        raise not_found(f"Picture {cid} not found.") from exc
+    except CaptureError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+
+
+def _ptz(request: Request):
+    from ...ptz.service import get_ptz
+    return get_ptz(get_ctx(request))
+
+
+def _lib(request: Request):
+    lib = cad_library(get_ctx(request))
+    if lib is None:
+        raise ServiceError("no-cad", "The CAD library is empty.", "Add the part's drawing first (Drawings > From CAD "
+                                                                  "library, or copy it into the cad_models folder).")
+    return lib
+
+
+def _audit(ctx: Any, event: str, user: str, details: dict[str, Any]) -> None:
+    audit = getattr(ctx, "audit", None)
+    if audit is not None:
+        audit.log(event, user, details)
+
+
+def _home_pose(meta: dict[str, Any]) -> dict[str, float] | None:
+    from ...ptz.panorama import frame_pose
+    try:
+        p = frame_pose(meta)
+    except Exception:  # noqa: BLE001
+        p = None
+    if not p or p.get("pan") is None or p.get("tilt") is None:
+        return None
+    return {"pan": float(p["pan"]), "tilt": float(p["tilt"]), "zoom": float(p.get("zoom") or 0.0),
+            "focus": p.get("focus")}
+
+
+def _camera(request: Request, meta: dict[str, Any], serial: str | None):
+    """(serial, FeaturePtz | None, PtzModel | None, home pose | None) of the overview's camera."""
+    serial = serial or (meta.get("source") or {}).get("camera")
+    home = _home_pose(meta)
+    if not serial or home is None:
+        return serial, None, None, None
+    svc = _ptz(request)
+    rec = svc._record(serial)
+    if rec is None:
+        return serial, None, None, None
+    ptz, _ = svc.is_ptz(rec)
+    if not ptz:
+        return serial, None, None, None
+    ctl = svc.control(serial)
+    if not ctl.ranges().get("zoom"):
+        return serial, None, None, None
+    return serial, ctl, svc.model(serial, ctl), home
+
+
+# ------------------------------------------------------------------------------------------------ page + reads
+@router.get("/auto-program", response_class=HTMLResponse)
+def auto_program_page(request: Request) -> HTMLResponse:
+    return render(request, "auto_program.html", page="programs", title="Build a full program")
+
+
+@router.get("/api/auto/cameras")
+def auto_cameras(request: Request) -> list[dict[str, Any]]:
+    try:
+        cams = _ptz(request).cameras()
+    except Exception:  # noqa: BLE001 - no PTZ service: no cameras to offer
+        cams = []
+    return sorted(cams, key=lambda c: (not c.get("ptz"), str(c.get("name") or c.get("serial"))))
+
+
+@router.get("/api/auto/parts")
+def auto_parts(request: Request) -> list[dict[str, Any]]:
+    lib = cad_library(get_ctx(request))
+    if lib is None:
+        return []
+    out = []
+    for pn in lib.part_numbers():
+        try:
+            m = lib.get(pn)
+            out.append({"part_number": pn, "hand": m.hand or "", "clips": len(m.sites), "holes": len(m.holes)})
+        except Exception:  # noqa: BLE001 - a broken drawing is simply not offered
+            continue
+    return out
+
+
+@router.get("/api/auto/captures/{cid}")
+def auto_state(cid: str, request: Request) -> dict[str, Any]:
+    meta = _meta(request, cid)
+    st = _store(request)
+    return {"capture": meta, "identify": st.load_json(cid, IDENT), "plan": st.load_json(cid, PLAN),
+            "build": st.load_json(cid, BUILD), "has_program": isinstance(st.load_json(cid, PROGRAM), dict)}
+
+
+# ------------------------------------------------------------------------------------------------ overview
+@router.post("/api/auto/overview")
+def auto_overview(body: OverviewBody, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    svc = _ptz(request)
+    rec = svc._record(body.serial)
+    if rec is None:
+        raise not_found(f"Camera {body.serial} is not known to this station.")
+    ptz, _ = svc.is_ptz(rec)
+    title = body.title or f"Overview for a full program ({body.serial})"
+    if ptz:
+        ctl = svc.control(body.serial)
+        frame = ctl.grab()
+        pose = ctl.pose()
+        small = {k: pose.get(k) for k in ("pan", "tilt", "zoom", "focus")}
+        fm = {k: v for k, v in (frame.meta or {}).items() if isinstance(v, (str, int, float, bool)) or v is None}
+        fm["ptz"] = small
+        return svc.save_capture(frame.image, kind="frame", user=user["name"], serial=body.serial, title=title,
+                                extra={"ptz_pose": small, "auto": True},
+                                source={"kind": "frame", "frame_id": int(frame.frame_id), "frame_meta": fm})
+    frame = ctx.fleet.snapshot(body.serial)
+    img = getattr(frame, "image", None)
+    if img is None or getattr(img, "size", 0) == 0:
+        raise ServiceError("capture-failed", f"Camera {body.serial} gave no picture.", "Check the camera.")
+    return svc.save_capture(img, kind="frame", user=user["name"], serial=body.serial, title=title,
+                            extra={"auto": True}, source={"kind": "frame"})
+
+
+# ------------------------------------------------------------------------------------------------ identify
+def _label_seed(image: np.ndarray, box: list[int] | None, cid: str, st: Any) -> tuple[dict[str, Any] | None, list[str]]:
+    """Label position and the texts read on the part (part map when stored, else a quick one on the part box)."""
+    from ...inspect.autoroute import label_from_partmap
+    pm = st.load_json(cid, "partmap")
+    if not isinstance(pm, dict):
+        try:
+            from ...inspect.partmap import analyze
+            region = None
+            if box:
+                x0, y0, x1, y1 = box
+                region = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+            pm = analyze(image, region=region, options={"kinds": ["codes", "labels", "text"]}, capture_id=cid)
+        except Exception:  # noqa: BLE001 - no label seed: the plan works without it
+            pm = None
+    texts = []
+    for f in (pm or {}).get("features") or []:
+        if isinstance(f.get("content"), str) and f.get("type") in ("code", "text", "label"):
+            texts.append(f["content"])
+    return label_from_partmap(pm), texts
+
+
+@router.post("/api/auto/identify")
+def auto_identify(body: IdentifyBody, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    meta = _meta(request, body.capture_id)
+    lib = _lib(request)
+    st = _store(request)
+    cid = body.capture_id
+    if body.polygon is not None and len(body.polygon) < 3:
+        raise HTTPException(400, detail="The area needs at least 3 corner points.")
+    focal = None
+    serial, ctl, model, home = _camera(request, meta, None)
+    if model is not None:
+        m = model.scaled_to(int(meta["width"]), int(meta["height"])) \
+            if (model.width, model.height) != (int(meta["width"]), int(meta["height"])) else model
+        focal = m.f(home["zoom"])
+
+    def run(jc: Any) -> dict[str, Any]:
+        from ...inspect.autoroute import AutoRouteError, identify, part_box
+        jc.progress(0.02, "Loading the picture")
+        image = st.image(cid)
+        if image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        jc.progress(0.05, "Reading the label")
+        box = list(part_box(image, body.polygon))
+        label, texts = _label_seed(image, box, cid, st)
+        jc.check()
+
+        def progress(f: float, text: str) -> None:
+            jc.check()
+            jc.progress(0.15 + 0.8 * f, text)
+
+        try:
+            res = identify(image, lib, part_number=body.part_number, focal=focal, region=body.polygon, texts=texts,
+                           progress=progress)
+        except AutoRouteError as exc:
+            raise ServiceError("not-identified", str(exc), "Draw the area round the part, or pick the part.") from exc
+        if label is None:
+            from ...inspect.autoroute import find_label
+            try:
+                label = find_label(image, res, lib.get(res["part_number"]))
+            except Exception:  # noqa: BLE001 - no label seed: the plan works without it
+                label = None
+        res.update({"capture_id": cid, "label": label, "texts": texts[:12], "camera": serial,
+                    "focal_known": focal is not None, "picked": bool(body.part_number), "user": user["name"],
+                    "polygon": body.polygon})
+        st.save_json(cid, IDENT, res)
+        jc.log(f"{res['part_number']} {res['hand']} side {res['side']} in {res['timings_ms']['total']:.0f} ms")
+        return res
+
+    job = get_jobs(ctx).submit("auto-identify", run, user=user["name"],
+                               params={"capture_id": cid, "part_number": body.part_number})
+    return {"job_id": job.id}
+
+
+# ------------------------------------------------------------------------------------------------ plan
+def _plan(request: Request, body: PlanBody) -> dict[str, Any]:
+    from ...inspect.autoroute import AutoRouteError, overview_checks, plan_route, plan_sites
+    from ...inspect.auto_build import surface_types
+    meta = _meta(request, body.capture_id)
+    st = _store(request)
+    ident = st.load_json(body.capture_id, IDENT)
+    if not isinstance(ident, dict):
+        raise ServiceError("not-identified", "This picture has not been identified yet.", "Run step 2 (Identify).")
+    lib = _lib(request)
+    model = lib.get(ident["part_number"])
+    if body.detail not in ("quick", "normal", "fine"):
+        raise ServiceError("bad-detail", "Detail must be quick, normal or fine.", "Pick a detail level.")
+    label = body.label or ident.get("label")
+    sites = plan_sites(ident, model, label=label, detail=body.detail)
+    for s in sites:
+        if s["id"] in body.off:
+            s["enabled"] = False
+            s["why_off"] = "switched off"
+    serial, ctl, ptz_model, home = _camera(request, meta, body.serial)
+    try:
+        plan = plan_route(sites, model=ptz_model, home=home, image_size=(int(meta["width"]), int(meta["height"])),
+                          merge=body.merge)
+    except AutoRouteError as exc:
+        raise ServiceError("nothing-to-plan", str(exc), "Switch at least one site on.") from exc
+    if ptz_model is not None and ctl is not None:
+        for shot in plan["shots"]:          # where each close-up lands on the overview (for drawing it)
+            v = ptz_model.view(shot["pan"], shot["tilt"], shot["zoom"])
+            az, el = v.outline(2)
+            from ...ptz.panorama import capture_pixels
+            try:
+                x, y = capture_pixels(meta, ptz_model, az, el)
+                shot["outline"] = [[round(float(a), 1), round(float(b), 1)] for a, b in zip(np.ravel(x), np.ravel(y))]
+            except Exception:  # noqa: BLE001
+                shot["outline"] = None
+    out = {"capture_id": body.capture_id, "serial": serial, "detail": body.detail, "off": body.off,
+           "label": label, "all_sites": sites, "overview_checks": overview_checks(ident, model, surface_types()),
+           **plan}
+    st.save_json(body.capture_id, PLAN, out)
+    return out
+
+
+@router.post("/api/auto/plan")
+def auto_plan(body: PlanBody, request: Request) -> dict[str, Any]:
+    require_at_least(request, "technician")
+    return _plan(request, body)
+
+
+# ------------------------------------------------------------------------------------------------ build
+@router.post("/api/auto/build")
+def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    st = _store(request)
+    cid = body.capture_id
+    meta = _meta(request, cid)
+    ident = st.load_json(cid, IDENT)
+    plan = st.load_json(cid, PLAN)
+    if not isinstance(ident, dict) or not isinstance(plan, dict):
+        raise ServiceError("not-planned", "Identify the part and plan the sites first.", "Run steps 2 and 3.")
+    lib = _lib(request)
+    serial, ctl, ptz_model, home = _camera(request, meta, body.serial or plan.get("serial"))
+    name = (body.name or f"{ident['part_number']} {ident.get('hand') or ''} full inspection").strip()[:80]
+    folder = str(getattr(lib, "folder", "") or "")
+
+    def run(jc: Any) -> dict[str, Any]:
+        from ...inspect.auto_build import build_program
+        from ...inspect.auto_capture import capture_shots
+        t0 = time.perf_counter()
+        overview = st.image(cid)
+        if overview.ndim == 2:
+            overview = cv2.cvtColor(overview, cv2.COLOR_GRAY2BGR)
+        shots: dict[str, np.ndarray] = {}
+        shot_caps: dict[str, str] = {}
+        cap: dict[str, Any] = {"shots": [], "elapsed_s": 0.0}
+        if ctl is not None and plan.get("shots"):
+            svc = _ptz(request)
+            guard = svc.job_guard(serial, jc)
+
+            def check() -> None:
+                jc.check()
+                guard()
+
+            def on_shot(shot: dict[str, Any], img: np.ndarray, info: dict[str, Any]) -> None:
+                c = svc.save_capture(img, kind="frame", user=user["name"], serial=serial,
+                                     title=f"{shot['id']}: {', '.join(shot.get('names') or [])}", parent=cid,
+                                     extra={"ptz_pose": {k: info["pose"].get(k) for k in ("pan", "tilt", "zoom", "focus")},
+                                            "auto_shot": shot["id"], "auto_sites": shot["sites"]},
+                                     source={"job": jc.job_id})
+                shots[shot["id"]] = img
+                shot_caps[shot["id"]] = c["id"]
+                jc.partial({"shot": shot["id"], "capture_id": c["id"], "names": shot.get("names"),
+                            "sites": shot["sites"], "order": info["order"], "sharpness": info["sharpness"],
+                            "settle_ms": info["settle_ms"], "elapsed_ms": info["elapsed_ms"]})
+
+            def progress(f: float, text: str) -> None:
+                jc.progress(0.02 + 0.6 * f, text)
+
+            cap = capture_shots(ctl, plan, check=check, on_shot=on_shot, progress=progress,
+                                focus=plan.get("focus", "auto"))
+        jc.check()
+        jc.progress(0.65, "Teaching the checks on the close-ups")
+        twin = next((a["part_number"] for a in ident.get("alternatives") or [] if a["part_number"] !=
+                     ident["part_number"]), None)
+        hf: dict[str, Any] = {}
+        if home is not None:
+            hf = {"Pan": int(round(home["pan"])), "Tilt": int(round(home["tilt"])), "Zoom": int(round(home["zoom"]))}
+            if ((ctl.ranges().get("focus") or {}) if ctl is not None else {}).get("auto_capable"):
+                hf["FocusAuto"] = "Continuous"
+        label_content = next((t for t in ident.get("texts") or [] if isinstance(t, str) and len(t) >= 6), None)
+        sites = [s for s in plan.get("sites") or [] if s.get("enabled")]
+        try:
+            prog, report = build_program(overview=overview, ident=ident, plan=plan, sites=sites, shots=shots,
+                                         ptz_model=ptz_model, cad_folder=folder, name=name, number=9999,
+                                         author=user["name"], home_features=hf, twin=twin, label_content=label_content,
+                                         source=f"picture {cid}",
+                                         shot_focus={s["id"]: s.get("focus") for s in cap["shots"]},
+                                         focus_overshoot=int(getattr(ptz_model, "backlash_focus", 0) or 0)
+                                         if ptz_model is not None else 0)
+        except ValueError as exc:
+            raise ServiceError("build-failed", str(exc), "Check the part is in view and identified, then retry.") \
+                from exc
+        for row in report["rows"]:
+            if row.get("shot") in shot_caps:
+                row["capture_id"] = shot_caps[row["shot"]]
+        report.update({"capture": {k: v for k, v in cap.items() if k != "shots"},
+                       "shots": [{k: v for k, v in s.items() if k != "image"} | {"capture_id": shot_caps.get(s["id"])}
+                                 for s in cap["shots"]],
+                       "estimate_s": plan.get("estimate_s"), "seconds": round(time.perf_counter() - t0, 2),
+                       "name": name, "camera": serial})
+        st.save_json(cid, PROGRAM, prog.model_dump(mode="json"))
+        st.save_json(cid, BUILD, report)
+        jc.progress(1.0, "Draft ready")
+        return {"capture_id": cid, "verification": report["verification"]["total"], "tools": len(prog.tools),
+                "roles": len(prog.cameras), "dropped": len(report["dropped"]), "seconds": report["seconds"],
+                "capture_s": cap.get("elapsed_s")}
+
+    params = {"capture_id": cid, "camera": serial, "shots": len(plan.get("shots") or [])}
+    if ctl is not None and plan.get("shots"):
+        job = _ptz(request).submit("auto-build", serial, run, user=user["name"], params=params)
+    else:
+        job = get_jobs(ctx).submit("auto-build", run, user=user["name"], params=params)
+    _audit(ctx, "auto.build_start", user["name"], params)
+    return {"job_id": job.id, "estimate_s": plan.get("estimate_s")}
+
+
+# ------------------------------------------------------------------------------------------------ save
+@router.post("/api/auto/save")
+def auto_save(body: SaveBody, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    st = _store(request)
+    _meta(request, body.capture_id)
+    raw = st.load_json(body.capture_id, PROGRAM)
+    if not isinstance(raw, dict):
+        raise ServiceError("not-built", "There is no built draft for this picture yet.", "Run step 4 first.")
+    from ...model.program import Program
+    from .studio import _next_number, _revisions, program_problems
+    number = body.number or _next_number(ctx)
+    if body.number and _revisions(ctx, number):
+        raise ServiceError("program-exists", f"Program {number} already exists.",
+                           "Leave the number empty to take the next free one, or pick another number.")
+    raw = {**raw, "number": int(number)}
+    if body.name.strip():
+        raw["name"] = body.name.strip()
+    for k in ("state", "approved_by", "approved_at", "revision"):
+        raw.pop(k, None)
+    prog = Program.model_validate(raw)
+    errors, _warnings = program_problems(prog)
+    if errors:
+        raise ServiceError("program-invalid", "; ".join(errors), "Report this: the generated draft is not valid.")
+    saved = ctx.programs.save_draft(prog, user["name"])
+    num, rev = int(getattr(saved, "number", number)), int(getattr(saved, "revision", 1))
+    build = st.load_json(body.capture_id, BUILD) or {}
+    _audit(ctx, "auto.save_program", user["name"],
+           {"capture_id": body.capture_id, "number": num, "revision": rev, "tools": [t.id for t in prog.tools],
+            "aimed_shots": [c.role for c in prog.cameras if c.aim is not None],
+            "verification": (build.get("verification") or {}).get("total")})
+    st.update(body.capture_id, extra={"program": {"number": num, "revision": rev}})
+    return {"number": num, "revision": rev, "name": prog.name, "url": f"/programs/{num}/studio?rev={rev}",
+            "state": "draft"}
