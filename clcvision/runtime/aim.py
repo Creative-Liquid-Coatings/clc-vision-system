@@ -50,6 +50,21 @@ FOCUS_REF_DECAY = 0.97       # the reference sharpness comes down slowly when la
 POSITION_TOLERANCE = {"Pan": 1.0, "Tilt": 1.0, "Zoom": 200.0}   # a PTZ webcam reports its live motor position
 
 
+QUICK_FOCUS_RATIO = 0.9      # quick focus: the learned focus alone is kept when it is this sharp vs the recent best
+
+
+def quick_focus(program: Program | None) -> bool:
+    """Program option "quick focus" (Program.resources["options"]["quick_focus"], added 2026-11-25): an aimed shot
+    first tries the focus it learned (approached from above, like every step); when that picture is at least
+    QUICK_FOCUS_RATIO as sharp as this target's recent best, the rest of the bracket is skipped (0.5-0.9 s a shot on
+    the real HD Camera, lane PTZ2). OFF unless the program says so (existing programs); the automatic program
+    builder switches it on."""
+    if program is None:
+        return False
+    opts = (program.resources or {}).get("options")
+    return bool(isinstance(opts, dict) and opts.get("quick_focus"))
+
+
 def off_target(read_back: dict[str, Any], wanted: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
     """Position keys the camera is not at (beyond POSITION_TOLERANCE): {key: (wanted, reported)}. A PTZ webcam
     reads back where its motors are, not where they were sent, so only check this once the image is still."""
@@ -95,9 +110,75 @@ def target_point(result: ToolResult, offset: tuple[float, float] | None = None) 
     return float(x), float(y)
 
 
+MODEL_SCALE_SLACK = 1.4      # a calibrated PTZ model whose px/deg differs more than this from the taught one is ignored
+
+
+def _home_value(home: dict[str, Any], key: str) -> float | None:
+    """Pan / Tilt / Zoom of an overview pose given as program features ("Pan") or as a PTZ pose ("pan")."""
+    for k in (key, key.lower()):
+        v = home.get(k)
+        if v is not None and not isinstance(v, bool):
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def model_aim(model: Any, home: dict[str, Any], target_px: tuple[float, float], shape: tuple[int, ...],
+              zoom: float) -> tuple[float, float]:
+    """Exact Pan/Tilt (camera units, not rounded) that turn the optical axis onto target_px of the overview, with the
+    camera's calibrated PTZ model (clcvision.ptz.model.PtzModel): the overview pixel becomes a direction through the
+    pinhole of the overview view (focal length at the overview zoom, boresight, separate pan and tilt units), and that
+    direction becomes Pan/Tilt at the shot's zoom (its own boresight). Linear pixel aim is up to ~2.3 deg off at the
+    edge of the 57 deg wide view (lane AUTO); this is exact for a pan/tilt head (added 2026-11-25, lane RUNTIME2)."""
+    h, w = shape[:2]
+    m = model.scaled_to(w, h) if (int(model.width), int(model.height)) != (int(w), int(h)) else model
+    view = m.view(_home_value(home, "Pan") or 0.0, _home_value(home, "Tilt") or 0.0, _home_value(home, "Zoom"),
+                  size=(w, h))
+    az, el = view.to_angles(float(target_px[0]), float(target_px[1]))
+    pan, tilt = m.units(float(az), float(el), float(zoom))
+    return float(pan), float(tilt)
+
+
+def model_problem(model: Any, aim: AimSpec | None = None, home: dict[str, Any] | None = None,
+                  shape: tuple[int, ...] | None = None) -> str:
+    """Why a PTZ model must not aim this shot ("" = it may). Only a calibrated model whose calibration check did not
+    fail is used; with an AimSpec its scale must agree with the taught overview geometry (same sign, within
+    MODEL_SCALE_SLACK), so a stale or wrong model never makes a working program aim worse than it did."""
+    if model is None:
+        return "no PTZ model"
+    if not getattr(model, "calibrated", None):
+        return "the PTZ model is not calibrated"
+    if (getattr(model, "validation", None) or {}).get("ok") is False:
+        return "the PTZ model failed its calibration check"
+    if aim is None or shape is None:
+        return ""
+    h, w = shape[:2]
+    try:
+        m = model.scaled_to(w, h) if (int(model.width), int(model.height)) != (int(w), int(h)) else model
+        ppd = m.ppd(_home_value(home or {}, "Zoom"))
+        pan_ppd = ppd * float(m.pan_deg_per_unit)             # overview px per pan unit (aim.pan_px_per_deg)
+        tilt_ppd = -ppd * float(m.tilt_deg_per_unit)          # +Tilt looks up: the content moves down
+    except Exception as exc:  # noqa: BLE001 - a broken model file aims like before
+        return f"the PTZ model is unreadable ({type(exc).__name__})"
+    for name, taught, mine in (("pan", aim.pan_px_per_deg, pan_ppd), ("tilt", aim.tilt_px_per_deg, tilt_ppd)):
+        ratio = mine / taught if taught else 0.0
+        if not (1.0 / MODEL_SCALE_SLACK <= ratio <= MODEL_SCALE_SLACK):
+            return (f"the PTZ model's {name} scale ({mine:.1f} px per unit) does not match the program's "
+                    f"({taught:.1f}): recalibrate the camera or re-teach the aim")
+    return ""
+
+
 def aim_angles(aim: AimSpec, home: dict[str, Any], target_px: tuple[float, float],
-               shape: tuple[int, ...]) -> tuple[int, int]:
-    """Pan/Tilt (whole degrees, as the UVC camera control takes them) that centre target_px of the overview."""
+               shape: tuple[int, ...], model: Any | None = None) -> tuple[int, int]:
+    """Pan/Tilt (whole degrees, as the UVC camera control takes them) that centre target_px of the overview.
+
+    model: the camera's calibrated PTZ model (model_problem() == ""): exact pinhole aim (model_aim). Without one the
+    aim is linear in overview pixels with the AimSpec's px per degree, as before (cameras without a model)."""
+    if model is not None:
+        pan_f, tilt_f = model_aim(model, home, target_px, shape, aim.zoom)
+        return round(pan_f), round(tilt_f)
     h, w = shape[:2]
     dx = float(target_px[0]) - (w - 1) / 2.0
     dy = float(target_px[1]) - (h - 1) / 2.0

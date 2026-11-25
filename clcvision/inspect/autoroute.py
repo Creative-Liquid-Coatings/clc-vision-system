@@ -33,6 +33,7 @@ import numpy as np
 from ..cad.model import CadLibrary, CadModel, CadModelError, mirror_axis
 from ..cad.register import RegistrationError, hypotheses, register, segment_part
 from ..cad.render import CameraPose, project
+from ..runtime.aim import model_aim, model_problem
 from . import auto_cad
 
 RAD = math.pi / 180.0
@@ -271,8 +272,13 @@ def overview_checks(ident: dict[str, Any], model: CadModel, surface_types: list[
 
 
 # ------------------------------------------------------------------------------------------------ route
-def runtime_aim(home: dict[str, float], ppd_pan: float, ppd_tilt: float, x: float, y: float, w: int, h: int) -> tuple[int, int]:
-    """Pan / tilt exactly as runtime/aim.py aim_angles computes them (linear in overview px, whole units)."""
+def runtime_aim(home: dict[str, float], ppd_pan: float, ppd_tilt: float, x: float, y: float, w: int, h: int,
+                model: Any | None = None, zoom: float | None = None) -> tuple[int, int]:
+    """Pan / tilt exactly as runtime/aim.py aim_angles computes them (whole units): with the camera's calibrated PTZ
+    model (the one the station loads at run time) the exact pinhole aim, else linear in overview px."""
+    if model is not None and zoom is not None and not model_problem(model):
+        pan, tilt = model_aim(model, home, (x, y), (h, w), zoom)
+        return round(pan), round(tilt)
     dx, dy = float(x) - (w - 1) / 2.0, float(y) - (h - 1) / 2.0
     return round(float(home["pan"]) + dx / ppd_pan), round(float(home["tilt"]) + dy / ppd_tilt)
 
@@ -360,7 +366,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
         cy = float(np.mean([x["y"] for x in g]))
         note = ""
         for _ in range(40):
-            pan, tilt = runtime_aim(home, ppd_pan, ppd_tilt, cx, cy, w, h)
+            pan, tilt = runtime_aim(home, ppd_pan, ppd_tilt, cx, cy, w, h, model=native, zoom=zoom)
             v = native.view(pan, tilt, zoom)
             ok = True
             pos = []
@@ -372,7 +378,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
             if ok or zoom <= zlo:
                 break
             zoom = max(zlo, zoom - 0.06 * (zhi - zlo))
-            note = "zoomed out so the run-time aim (straight-line) keeps the site in the picture"
+            note = "zoomed out so the run-time aim keeps the site in the picture"
         zoom = float(round(zoom))
         gets = [native.f(zoom) / x["depth_mm"] for x in g]
         exact = native.units(*_mean_ae(g), zoom)
@@ -416,6 +422,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
             "estimate_s": round((moves + work) / 1000.0, 2), "moves_s": round(moves / 1000.0, 2),
             "focus_s": round(work / 1000.0, 2), "naive_order_s": round((naive + work) / 1000.0, 2),
             "overview_px_per_deg": [round(ppd_pan, 4), round(ppd_tilt, 4)], "focus": focus,
+            "aim": "linear" if model_problem(native) else "model",
             "model": {"calibrated": bool(getattr(m, "calibrated", None)), "source": getattr(m, "source", "")}}
 
 
