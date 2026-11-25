@@ -14,7 +14,7 @@ export const GROUPS = [
   { key: "read", label: "Read", cats: ["identify"], desc: "Codes and printed text." },
   { key: "colour", label: "Colour", cats: ["color"], desc: "Paint and colour checks." },
   { key: "quality", label: "Image quality", cats: ["quality"], desc: "Stop when the picture is not good enough." },
-  { key: "defect", label: "Defect / compare", cats: ["defect"], desc: "Compare with good parts or the drawing." },
+  { key: "defect", label: "Defect / compare", cats: ["defect"], desc: "Scratches, spots and stains; compare with good parts or the drawing." },
 ];
 
 export function groupOf(category) {
@@ -42,6 +42,9 @@ export const PLAIN = {
   "color.area": "How much of the area has the reference colour.",
   "quality.image": "Stops when the picture is too dark, too bright or blurred.",
   "compare.template": "Compares with good parts: stains, marks, missing print.",
+  "surface.scratch": "Finds scratches: thin, long light or dark marks (no teaching).",
+  "surface.spots": "Finds spots, dirt and stains on the surface (no teaching).",
+  "surface.variation": "Learns the surface from OK parts and marks anything different.",
   "inspect.silhouette": "Outline against the drawing: short shot or flash.",
 };
 
