@@ -275,6 +275,7 @@ class AimShooter:
         self._homing: dict[str, tuple[int, CameraRole, int]] = {}  # role -> (max_settle_ms, CameraRole, overshoot)
         self._sharp_ref: dict[tuple[str, str, int], float] = {}     # (role, target tool, zoom) -> recent best sharpness
         self._best_focus: dict[tuple[str, str, int], int] = {}     # ... -> focus of the last good shot (quick focus)
+        self._last_sharp: dict[tuple[str, str, int], float] = {}   # ... -> sharpness of that shot (quick reference)
         self.last: dict[str, AimShot] = {}                          # role -> its last shot (diagnostics)
 
     # ------------------------------------------------------------------ public
@@ -393,7 +394,9 @@ class AimShooter:
             best = None
             best_s = -1.0
             if quick and steps and ref and aim.focus is not None:
-                best, best_s = self._quick(aim, cam, shot, ref)
+                # quick reference: the last shot of this target (the same view of the same label), not the slowly
+                # decaying best, which a slightly different view of the part keeps out of reach (A/B, lane RUNTIME2)
+                best, best_s = self._quick(aim, cam, shot, self._last_sharp.get(key, ref))
             if best is None:
                 # with an overshoot the sweep comes down onto the first step itself; without one, the image taken on
                 # arrival is already at the first step (a failed quick try went back above the bracket)
@@ -413,6 +416,7 @@ class AimShooter:
                 self._sharp_ref[key] = max(best_s, (ref or 0.0) * FOCUS_REF_DECAY)
                 if shot.focus is not None:
                     self._best_focus[key] = int(shot.focus)
+                    self._last_sharp[key] = float(best_s)
             if aim.average > 1:
                 best = self._average(aim, cam, steps, shot) or best
             return best, shot
