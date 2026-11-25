@@ -84,8 +84,10 @@ def kind_of(driver_id: str, details: dict[str, Any]) -> str:
 def _plain(error: Any) -> str:
     """A driver error without the Python class name ("ConnectionError: the RTSP stream did not open" -> "The RTSP
     stream did not open"), as the Add camera dialog shows it (QA3-B #22)."""
-    import re
-    text = re.sub(r"^\s*(?:[A-Za-z_][\w.]*(?:Error|Exception)):\s*", "", str(error or "")).strip()
+    if not error:
+        return ""
+    from .sources import plain_error          # lazy: sources imports this module
+    text = plain_error(Exception(str(error))).strip()
     return text[:1].upper() + text[1:] if text else ""
 
 

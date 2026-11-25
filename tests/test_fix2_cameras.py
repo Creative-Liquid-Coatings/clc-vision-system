@@ -101,7 +101,8 @@ def test_a_dead_address_on_this_pc_is_not_called_a_relay(tmp_path):
     assert "close that program" not in " ".join(card["notes"]).lower()
     assert any("check the port, the path and the user / password" in n for n in card["notes"])
     assert card.get("kind_label") != "Relay on this PC" and card["relay"] is None
-    assert not card["status_text"].startswith(("ConnectionError", "URLError", "OSError"))
+    assert not card["status_text"].startswith(("ConnectionError", "URLError", "OSError", "<urlopen"))
+    assert "WinError" not in card["status_text"] and "Errno" not in card["status_text"]
 
 
 def test_a_relay_that_answers_is_still_named(tmp_path, server):

@@ -109,8 +109,12 @@ def ptz_links(request: Request) -> dict[str, Any]:
     for rec in svc.records():
         driver = rec.get("driver_id") or (rec.get("identity") or {}).get("driver_id")
         name = (rec.get("details") or {}).get("name") or rec.get("model") or rec["serial"]
+        try:
+            can_move = bool(svc.is_ptz(rec)[0])       # QA3-B #16: "Moves with" offers only cameras that can move
+        except Exception:  # noqa: BLE001 - unknown: not offered as a mover
+            can_move = False
         cams.append({"serial": rec["serial"], "name": name, "driver_id": driver, "usb": driver == "uvc",
-                     "present": rec.get("present"), "linked": rec["serial"] in links,
+                     "ptz": can_move, "present": rec.get("present"), "linked": rec["serial"] in links,
                      "moves": next((p for p, lk in links.items() if lk.get("controls") == rec["serial"]), None)})
     return {"links": links, "cameras": cams}
 

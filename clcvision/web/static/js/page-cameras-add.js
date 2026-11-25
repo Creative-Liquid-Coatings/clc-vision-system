@@ -191,7 +191,7 @@ const DEAD_HINTS = ["Check the address: open it in a web browser on this PC (an 
   "Check the user name and password on the camera's own web page.",
   "RTSP: try the other transport (TCP / UDP); a firewall may block port 554.",
   "Check that the camera has power and its network cable is in (its link light is on)."];
-function deadInDialog(body, r, what) {
+function deadInDialog(body, r, what, host) {
   if (!r || r.reachable !== false || !body) return false;
   let box = body.querySelector(".add-dead");
   if (!box) { box = el("div", { class: "banner warn add-dead", role: "alert", style: { display: "block" } }); body.prepend(box); }
@@ -200,7 +200,15 @@ function deadInDialog(body, r, what) {
     el("div", {}, r.error ? (/timed out/i.test(r.error) ? "The camera did not answer in time (" + plainError(r.error).replace(/[<>]/g, "") + ")." : plainError(r.error)) : "The camera did not send a picture."),
     el("div", { class: "small" }, "What to do:"),
     el("ul", { class: "add-dead-list" }, (notes.length ? notes : DEAD_HINTS).map((n) => el("li", {}, n))),
-    el("div", { class: "small muted" }, "The camera is in the camera list. Correct the fields and press the button again (it asks before replacing), or Close."));
+    el("div", { class: "small muted" }, "The camera is in the camera list. Correct the fields and press the button again (it asks before replacing), or Close."),
+    // QA3-B #18: a camera that never answered can be taken out of the list right here
+    r.card && r.card.id ? el("div", { class: "row gap-s", style: { marginTop: "6px" } }, button("Remove it from the list", async (e, b) => {
+      const serial = r.card.id;
+      if (!(await act(b, () => api("DELETE", "/api/cameras/source/" + encodeURIComponent(serial)), what + " removed from the camera list"))) return;
+      if (found) found.cards = found.cards.filter((x) => x.id !== serial);
+      const dlg = body.closest("dialog"); if (dlg) dlg.close();
+      if (host) { render(host); onChange(); }
+    }, { disabled: !can("technician"), why: needRole("technician") })) : null);
   return true;
 }
 
@@ -251,7 +259,7 @@ function addIp(host) {
   const go = button("Add and test", async (e, b) => {
     const r = await act(b, () => sendOrReplace("/api/cameras/add/ip", { url: url.value.trim(), name: name.value, user: user.value.trim(), password: pass.value || null, transport: transport.value, settle_ms: Number(settle.value) || 0 }));
     if (!r) return;
-    if (deadInDialog(body, r, "IP camera")) { keepCard(r, host); return; }
+    if (deadInDialog(body, r, "IP camera", host)) { keepCard(r, host); return; }
     dlg.close(); afterAdd(r, host, "IP camera");
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
   const dlg = dialog("Add IP camera", body, [go]);
@@ -267,7 +275,7 @@ function addOnvif(host, pre) {
   const go = button("Log in and add", async (e, b) => {
     const r = await act(b, () => api("POST", "/api/cameras/add/onvif", { address: addr.value.trim(), user: user.value.trim(), password: pass.value, name: name.value }));
     if (!r) return;
-    if (deadInDialog(body, r, "ONVIF camera")) { keepCard(r, host); return; }
+    if (deadInDialog(body, r, "ONVIF camera", host)) { keepCard(r, host); return; }
     dlg.close(); afterAdd(r, host, "ONVIF camera " + ((r.device && r.device.model) || ""));
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
   const dlg = dialog("Add ONVIF camera", body, [go]);
@@ -276,15 +284,20 @@ function addOnvif(host, pre) {
 
 function addInsight(host) {
   const host_ = txt("192.168.10.30"), name = txt("e.g. In-Sight label check"), user = txt("admin", "admin"), pass = pwd();
+  // QA3-B #6: the port can be given (Native Mode uses 23); "host:port" typed in the address box is split too
+  const port = el("input", { type: "number", min: "1", max: "65535", step: "1", value: "23", "aria-label": "Port" });
   const trig = el("select", { "aria-label": "Trigger" }, el("option", { value: "sw8" }, "This app triggers the camera (SW8)"), el("option", { value: "none" }, "The line triggers it: only read its picture"));
   const body = el("div", { class: "stack" },
     el("div", { class: "banner warn" }, "Not yet proven on a real In-Sight: Test mode only until it has been."),
     el("p", {}, "Cognex In-Sight smart cameras over Native Mode (Telnet, port 23): log in, trigger (SW8), read the picture (RB). The job's AcquireImage trigger must be Network, Manual or External and the camera Online."),
-    field("Camera IP address", host_), field("Name", name), el("div", { class: "grid-2 collapse-md" }, field("User", user), field("Password", pass, "Default: admin with an empty password.")), field("Trigger", trig));
+    el("div", { class: "grid-2 collapse-md" }, field("Camera IP address", host_), field("Port", port, "Native Mode uses 23.")), field("Name", name), el("div", { class: "grid-2 collapse-md" }, field("User", user), field("Password", pass, "Default: admin with an empty password.")), field("Trigger", trig));
   const go = button("Log in and add", async (e, b) => {
-    const r = await act(b, () => sendOrReplace("/api/cameras/add/insight", { host: host_.value.trim(), user: user.value.trim() || "admin", password: pass.value, name: name.value, trigger: trig.value }));
+    const hp = host_.value.trim().match(/^([^:\s]+):(\d{1,5})$/);
+    const addr = hp ? hp[1] : host_.value.trim();
+    const portNo = hp ? Number(hp[2]) : (Number(port.value) || 23);
+    const r = await act(b, () => sendOrReplace("/api/cameras/add/insight", { host: addr, port: portNo, user: user.value.trim() || "admin", password: pass.value, name: name.value, trigger: trig.value }));
     if (!r) return;
-    if (deadInDialog(body, r, "In-Sight")) { keepCard(r, host); return; }
+    if (deadInDialog(body, r, "In-Sight", host)) { keepCard(r, host); return; }
     dlg.close(); afterAdd(r, host, "In-Sight " + ((r.camera && r.camera.serial) || ""));
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
   const dlg = dialog("Add Cognex In-Sight", body, [go]);

@@ -229,7 +229,13 @@ export function mountPtzPanel(root, serial, opts = {}) {
         r = await post("/aim", { capture_id: S.desc.panorama.capture_id, x: x * s, y: y * s });
       } else {
         const [az, elv] = g.fromCanvas(x, y, map.width);
-        r = await post("/move", { pan: az / g.pdu, tilt: elv / g.tdu });
+        // QA3-B #9: /move clamps silently; say so when the point is outside the camera's pan / tilt range
+        const rg = (S.desc && S.desc.ranges) || {};
+        let pan = az / g.pdu, tilt = elv / g.tdu, outside = false;
+        const clamp = (v, rr) => { if (!rr || rr.min == null || rr.max == null) return v; const lo = Math.min(rr.min, rr.max), hi = Math.max(rr.min, rr.max); if (v < lo || v > hi) { outside = true; return Math.min(hi, Math.max(lo, v)); } return v; };
+        pan = clamp(pan, rg.pan); tilt = clamp(tilt, rg.tilt);
+        r = await post("/move", { pan, tilt });
+        if (outside && r) r.reachable = false;
       }
       if (r && r.pose) applyPose(r.pose);
       if (r && r.reachable === false) say("That point is outside what the camera can reach; it went as far as it can.", "warn");
@@ -432,7 +438,8 @@ export async function openPtzLink(serial, name, onSaved) {
     moveOpts.push(el("option", { value: "dshow|" + c.serial, selected: cur && cur.via !== "visca" && cur.via !== "camera" && cur.controls === c.serial ? "selected" : null },
       "USB controls of " + label(c)));
   }
-  for (const c of cams.filter((x) => !x.usb)) {
+  // QA3-B #16: only cameras that can pan or tilt move another camera's picture (not a folder, an In-Sight or RTSP)
+  for (const c of cams.filter((x) => !x.usb && (x.ptz || (cur && cur.via === "camera" && cur.controls === x.serial)))) {
     moveOpts.push(el("option", { value: "camera|" + c.serial, selected: cur && cur.via === "camera" && cur.controls === c.serial ? "selected" : null },
       "Controls of " + label(c)));
   }

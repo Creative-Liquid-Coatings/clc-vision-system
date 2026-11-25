@@ -380,8 +380,12 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     const ctl = info.controls || {};
     let names = ORDER.filter((n) => ctl[n]).concat(Object.keys(ctl).filter((n) => !ORDER.includes(n)));
     if (caps && !caps.ptz) names = names.filter((n) => !PTZ.includes(n));         // fixed camera: no pan / tilt / zoom
+    // QA3-B #8: on a PTZ camera the PTZ panel above owns pan, tilt, zoom and focus; rows here went stale after a move
+    // (and touching one moved the camera back), so they are left out
+    if (caps && caps.ptz) names = names.filter((n) => !PTZ.includes(n) && n !== "Focus");
     const notes = [];
     if (caps && !caps.ptz) notes.push("Fixed camera: no pan, tilt or zoom.");
+    if (caps && caps.ptz) notes.push("Pan, tilt, zoom and focus: use the PTZ panel above.");
     if (caps && !caps.focus) notes.push("Focus is set on the lens (no focus motor).");
     const defaults = button("Defaults", () => {
       const f = {};

@@ -413,6 +413,25 @@ def set_binding_state(body: StateBody, request: Request) -> dict[str, Any]:
     return binding_view(ctx.fleet.set_binding_state(station_id(ctx), role, body.state, reason, user["name"]))
 
 
+class UnbindBody(BaseModel):
+    role: str
+    reason: str
+
+
+@router.post("/unbind")
+def unbind(body: UnbindBody, request: Request) -> dict[str, Any]:
+    """Free a role of this station (QA3-B #15: the bindings table had no unbind). Audited as fleet.unbind with the
+    reason; the camera stays in the camera list."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    role = clean_text(body.role, "role", max_len=40, required=True)
+    reason = clean_text(body.reason, "reason", max_len=200, required=True)
+    if ctx.fleet.binding(station_id(ctx), role) is None:
+        raise ServiceError("not-bound", f"No camera is bound to role {role}.", "Reload the Cameras page.")
+    ctx.fleet.unbind(station_id(ctx), role, user["name"], reason=reason)
+    return {"role": role, "unbound": True}
+
+
 @router.get("/snapshot/{serial}.jpg")
 def snapshot(serial: str, request: Request) -> Response:
     """Preview frame of any discovered camera. Technician+ because it touches the hardware."""

@@ -52,10 +52,35 @@ const liveOk = (serial) => !!camOf(serial) && camOf(serial).reachable !== false;
 const liveWhy = (serial) => !camOf(serial) ? "Camera " + serial + " is not in the camera list: press Discover." :
   "Camera " + serial + " is not connected: plug it in (the banner above offers a new camera), or Replace...";
 
+// QA3-B #15: the reason is asked in the app's own dialog (touch-friendly), not with window.prompt
+function askReason(title, question, okLabel) {
+  return new Promise((resolve) => {
+    let answer = null;
+    const box = el("textarea", { rows: "3", maxlength: "200", "aria-label": "Reason", placeholder: "Reason (required, recorded in the audit trail)" });
+    const note = el("div", { class: "small ng-text", role: "status" });
+    const ok = el("button", { class: "btn primary", type: "button" }, okLabel);
+    const no = el("button", { class: "btn", type: "button" }, "Cancel");
+    const dlg = dialog(title, el("div", { class: "stack" }, el("p", {}, question), box, note), [no, ok]);
+    ok.addEventListener("click", () => {
+      if (!box.value.trim()) { note.textContent = "Enter a reason first."; box.focus(); return; }
+      answer = box.value.trim(); dlg.close();
+    });
+    no.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("close", () => resolve(answer));
+    box.focus();
+  });
+}
+
 async function transition(b, state, btn) {
-  const reason = prompt("Reason for " + b.role + ": " + b.state + " -> " + state + " (recorded in the audit trail)", "");
+  const reason = await askReason("Mark " + b.role + " " + state, "Change role " + b.role + " from " + b.state + " to " + state + ". Why?", "Mark " + state);
   if (reason === null) return;
   if (await act(btn, () => api("POST", "/api/cameras/binding-state", { role: b.role, state, reason }), b.role + " is now " + state)) load();
+}
+
+async function unbindRole(b, btn) {
+  const reason = await askReason("Unbind " + b.role, "Free role " + b.role + " of this station (camera " + b.serial + " stays in the camera list). Why?", "Unbind");
+  if (reason === null) return;
+  if (await act(btn, () => api("POST", "/api/cameras/unbind", { role: b.role, reason }), "Role " + b.role + " is free")) load();
 }
 
 async function snapshot(serial, btn) {
@@ -204,6 +229,7 @@ function bindingsCard() {
           (b.transitions || []).map((s) => button("Mark " + s, (e, btn) => transition(b, s, btn), { disabled: !TECH(), why: needRole("technician"),
             title: "Change role " + b.role + " from " + b.state + " to " + s + " (asks for a reason; recorded in the audit trail)" })),
           button("Replace...", () => replaceWizard(b), { disabled: !TECH(), why: needRole("technician") }),
+          button("Unbind...", (e, btn) => unbindRole(b, btn), { disabled: !TECH(), why: needRole("technician"), title: "Free role " + b.role + " (asks for a reason; recorded in the audit trail)" }),
           button("Live view", () => { const c = camOf(b.serial); if (c) openLive(c, { bindings: ov.bindings, onChange: load }); }, { kind: "primary", disabled: !TECH() || !liveOk(b.serial),
             why: !TECH() ? needRole("technician") : liveWhy(b.serial), explain: true }),
           button("Snapshot", (e, btn) => snapshot(b.serial, btn), { disabled: !TECH(), why: needRole("technician") }),
@@ -215,8 +241,8 @@ function bindingsCard() {
 
 async function forget(c, btn) {
   const net = SOURCES.includes(c.identity.driver_id);
-  if (!confirm("Remove " + (c.identity.model || c.identity.serial) + " (" + c.identity.serial + ") from the camera list?\n" +
-    (net ? "Its network address is deleted too." : "If it is still connected it comes back at the next Discover."))) return;
+  if (!(await confirmBox("Remove camera", "Remove " + (c.identity.model || c.identity.serial) + " (" + c.identity.serial + ") from the camera list? " +
+    (net ? "Its network address is deleted too." : "If it is still connected it comes back at the next Discover."), "Remove"))) return;
   const path = (net ? "/api/cameras/source/" : "/api/cameras/") + encodeURIComponent(c.identity.serial);
   if (await act(btn, () => api("DELETE", path), "Camera removed from the list")) { discovered = discovered ? discovered.filter((x) => x.identity.serial !== c.identity.serial) : discovered; load(); }
 }
