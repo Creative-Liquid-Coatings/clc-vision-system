@@ -317,6 +317,16 @@ async function main() {
       setProgram(data.program, metaOf(data));
       // QA2 #4 (lane CAM2): a program made on the Inspect page opens on the capture it was made from
       S.sourceImage = data.source_image_id || null;
+      // QA3-B #9: reading never copies; the copy into the library is its own (audited, labelled) request
+      if (!S.sourceImage && data.source_capture_id && canEdit()) {
+        try {
+          const got = await api("POST", "/api/studio/programs/" + S.boot.number + "/source-image" + q, undefined, { quiet: true });
+          S.sourceImage = got.source_image_id || null;
+          if (got.copied) toast("Source picture " + data.source_capture_id + " copied to the library (Inspect captures) for this program.", "info");
+        } catch (err) {
+          toast("The source picture could not be copied: " + err.message, "warn");
+        }
+      }
     } catch (err) {
       fatal(err);
       return;

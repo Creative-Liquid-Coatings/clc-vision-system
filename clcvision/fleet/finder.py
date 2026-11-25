@@ -76,9 +76,19 @@ def kind_of(driver_id: str, details: dict[str, Any]) -> str:
     if driver_id == "gentl":
         tl = str(details.get("tl_type") or "").upper()
         return {"GEV": "gige", "U3V": "usb3", "CXP": "grabber", "CL": "grabber", "CLHS": "grabber"}.get(tl, "genicam")
-    if driver_id in ("synthetic", "replay"):
-        return "test"
+    if driver_id in ("synthetic", "replay", "ptzsim"):
+        return "test"                                   # the PTZ simulator is a test camera, not GenICam (QA3-B #24)
     return "genicam"
+
+
+def _plain(error: Any) -> str:
+    """A driver error without the Python class name ("ConnectionError: the RTSP stream did not open" -> "The RTSP
+    stream did not open"), as the Add camera dialog shows it (QA3-B #22)."""
+    if not error:
+        return ""
+    from .sources import plain_error          # lazy: sources imports this module
+    text = plain_error(Exception(str(error))).strip()
+    return text[:1].upper() + text[1:] if text else ""
 
 
 def _address(info: CameraInfo) -> str:
@@ -144,7 +154,7 @@ def camera_card(fleet: Any, info: CameraInfo, station: str, bound: dict[str, lis
         text = "Used by " + ", ".join(f"{b['station']}/{b['role']}" for b in elsewhere)
     elif not info.reachable:
         status = "offline"
-        text = str(d.get("error") or "Not answering")
+        text = _plain(d.get("error")) or "Not answering"
     elif raw and raw.get("status") == "in-use":
         status = "in-use"
         text = "Another program controls this camera"
@@ -153,12 +163,21 @@ def camera_card(fleet: Any, info: CameraInfo, station: str, bound: dict[str, lis
         status = "ready"
         text = STATUS_TEXT["ready"]
     relay = usbbusy.is_local_relay(ident.driver_id, d)
-    if relay and status in ("ready", "offline"):
+    own = usbbusy.own_service(str(d.get("url") or "")) if ident.driver_id == "netcam" else None
+    if own:
+        # an address of this station itself (its web page or its PLC port) is never a camera and is never probed
+        status, text = "offline", f"This address is {own}, not a camera"
+        notes.append("Enter the camera's own address (its IP and port), or remove this entry.")
+    elif relay and status == "ready":
         # the old app's live relay (http://127.0.0.1:8765/api/live-relay/frame) is a camera of this PC seen through
-        # another program, not a new camera (real HD Camera, 2026-11-25)
+        # another program, not a new camera (real HD Camera, 2026-11-25). Only when it answered with a picture:
+        # a wrong port or login on this PC is an ordinary error, not a relay (QA3-B #4)
         text = f"Relay of a camera on this PC (served by another program at {relay})"
         notes.append("This is not a separate camera: another program on this PC shows one of this PC's cameras "
                      "here. Close that program and use the camera itself (its USB card).")
+    elif relay and status == "offline":
+        notes.append(f"Nothing answers at {relay} with this address and login: check the port, the path and the "
+                     "user / password.")
     if ident.strength == IdentityStrength.WEAK:
         notes.append("Test mode only: this kind of camera cannot prove which physical camera it is.")
     unproven = ident.driver_id == "insight" and not d.get("proven", False)
@@ -184,7 +203,8 @@ def camera_card(fleet: Any, info: CameraInfo, station: str, bound: dict[str, lis
             "identity": ident.strength.value, "production": bool(fleet._production_allowed(ident)),
             "unproven": unproven, "capabilities": capabilities(info, kind), "notes": notes, "actions": actions,
             "also_seen_by": [labels.get(a, a) for a in (also or [])], "known": True, "present": bool(info.reachable),
-            "relay": relay, **({"kind_label": "Relay on this PC"} if relay else {})}
+            "relay": relay if status != "offline" else None,
+            **({"kind_label": "Relay on this PC"} if relay and status != "offline" else {})}
 
 
 def _mark_held_cards(fleet: Any, cards: list[dict[str, Any]]) -> None:

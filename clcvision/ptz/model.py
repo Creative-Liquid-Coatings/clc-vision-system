@@ -302,14 +302,19 @@ def usable_range(m: PtzModel, axis: str) -> tuple[float, float]:
     return lo, hi
 
 
-def around_view(m: PtzModel, pose: dict[str, Any], zoom: float | None, tiles: float = 3.0,
+def around_view(m: PtzModel, pose: dict[str, Any], zoom: float | None, tiles: float = 3.0, overlap: float = 0.3,
                 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    """Pan and tilt ranges of a panorama "around the current view": about tiles x tiles pictures centred on where the
-    camera looks now (inside the usable range), instead of the whole range (a 2-4 minute job)."""
+    """Pan and tilt ranges of a panorama "around the current view": tiles x tiles pictures (3 x 3 = 9) centred on
+    where the camera looks now (inside the usable range), instead of the whole range (a 2-4 minute job). The range
+    spans (tiles - 1) picture steps at this overlap, so panorama.plan_panorama at the same zoom and overlap plans
+    exactly tiles pictures per row and column (QA3-B #6: it planned 6 x 6 = 36)."""
     p0 = float(pose.get("pan") or 0.0)
     t0 = float(pose.get("tilt") or 0.0)
-    hp = tiles * m.hfov(zoom) / 2.0 / max(abs(m.pan_deg_per_unit), 1e-9)
-    ht = tiles * m.vfov(zoom) / 2.0 / max(abs(m.tilt_deg_per_unit), 1e-9)
+    ov = min(max(float(overlap), 0.1), 0.6)
+    n = max(float(tiles), 1.0) - 1.0
+    shrink = 1.0 - 1e-6                                   # (tiles - 1) steps exactly, never one more after rounding
+    hp = n * (1 - ov) * m.hfov(zoom) / 2.0 / max(abs(m.pan_deg_per_unit), 1e-9) * shrink
+    ht = n * (1 - ov) * m.vfov(zoom) / 2.0 / max(abs(m.tilt_deg_per_unit), 1e-9) * shrink
     (pa, pb), (ta, tb) = usable_range(m, "pan"), usable_range(m, "tilt")
     return ((max(pa, p0 - hp), min(pb, p0 + hp)), (max(ta, t0 - ht), min(tb, t0 + ht)))
 

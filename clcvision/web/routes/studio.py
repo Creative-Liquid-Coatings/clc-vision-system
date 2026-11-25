@@ -392,12 +392,12 @@ def _load_program(ctx: AppContext, number: int, revision: int | None) -> Program
     if revision is None:
         revs = _revisions(ctx, number)
         if not revs:
-            raise ServiceError("not-found", f"Program {number} does not exist.",
+            raise ServiceError("not-found", f"Program No.{number:03d} does not exist.",
                                "Open the Programs page or create a new program.")
         return max(revs, key=lambda p: p.revision)
     found = _stored_or_none(ctx, number, revision)
     if found is None:
-        raise ServiceError("not-found", f"Program {number} revision {revision} does not exist.",
+        raise ServiceError("not-found", f"Program No.{number:03d} revision {revision} does not exist.",
                            "Pick an existing revision in the revision selector.")
     return found
 
@@ -705,10 +705,13 @@ def source_capture_id(ctx: AppContext, program: Program) -> str | None:
     return None
 
 
-def source_image_id(ctx: AppContext, program: Program, user: str = "") -> str | None:
-    """Library id of the program's source picture: the capture is copied once into the 'inspect-captures' collection
-    (studio runs, teaching and the regression sets work on library images), then found again by its capture id."""
-    cid = source_capture_id(ctx, program)
+def source_image_id(ctx: AppContext, program: Program, user: str = "", *, copy: bool = False,
+                    cid: str | None = None) -> str | None:
+    """Library id of the program's source picture in the 'inspect-captures' collection (studio runs, teaching and the
+    regression sets work on library images), found again by its capture id. Reading never copies (QA3-B #9: opening
+    a program in Studio copied its picture silently): the copy is made only with copy=True - when the program is made
+    from a capture, or when someone who may edit opens it in Studio (POST .../source-image) - and is then labelled in the library and recorded in the audit trail as studio.source_copied."""
+    cid = cid or source_capture_id(ctx, program)
     lib = getattr(ctx, "library", None)
     if not cid or lib is None:
         return None
@@ -716,6 +719,8 @@ def source_image_id(ctx: AppContext, program: Program, user: str = "") -> str | 
         for meta in lib.list(SOURCE_COLLECTION, limit=1000):
             if cid in str(meta.get("filename") or meta.get("id") or ""):
                 return str(meta["id"])
+        if not copy:
+            return None
         import cv2
 
         from ...inspect import get_captures
@@ -725,7 +730,20 @@ def source_image_id(ctx: AppContext, program: Program, user: str = "") -> str | 
         ensure = getattr(lib, "ensure_collection", None)
         if callable(ensure) and not any(c.get("id") == SOURCE_COLLECTION for c in lib.collections()):
             ensure(SOURCE_COLLECTION, "Inspect captures", "upload", "Pictures programs were made from on the Inspect page")
-        return str(lib.add(buf.tobytes(), f"{cid}.png", SOURCE_COLLECTION, user=user or "studio")["id"])
+        who = user or "studio"
+        added = lib.add(buf.tobytes(), f"{cid}.png", SOURCE_COLLECTION, user=who)
+        note = (f"Copy of Inspect picture {cid}, the picture program No.{int(program.number):03d} was made from "
+                f"(copied for Studio by {who})")
+        write_meta = getattr(lib, "write_meta", None)
+        if callable(write_meta):
+            write_meta(SOURCE_COLLECTION, {f"{cid}.png": {"source": "inspect-capture", "capture_id": cid,
+                                                          "program": int(program.number), "note": note}})
+        audit = getattr(ctx, "audit", None)
+        if audit is not None:
+            audit.log("studio.source_copied", who, {"program": int(program.number), "capture": cid,
+                                                    "image": added["id"], "collection": SOURCE_COLLECTION,
+                                                    "note": note})
+        return str(added["id"])
     except Exception:  # noqa: BLE001 - the studio still opens, on its usual first picture
         log.warning("source picture %s of program %s not available", cid, program.number, exc_info=True)
         return None
@@ -737,9 +755,28 @@ def studio_get_program(request: Request, number: int, rev: int | None = None) ->
     user = current_user(request)
     prog = _load_program(ctx, number, rev)
     payload = program_payload(ctx, user, prog)
-    payload["source_image_id"] = source_image_id(ctx, prog, (user or {}).get("name", "") if isinstance(user, dict)
-                                                 else "")
+    cid = source_capture_id(ctx, prog)
+    payload["source_capture_id"] = cid
+    payload["source_image_id"] = source_image_id(ctx, prog, cid=cid) if cid else None    # never copies on a read
     return _json(payload)
+
+
+@router.post("/api/studio/programs/{number}/source-image")
+def studio_copy_source_image(request: Request, number: int, rev: int | None = None) -> JSONResponse:
+    """Copy the program's Inspect capture into the library (labelled, audited) so Studio can open on it."""
+    user = require_role(request, *EDIT_ROLES)
+    ctx = get_ctx(request)
+    prog = _load_program(ctx, number, rev)
+    cid = source_capture_id(ctx, prog)
+    if not cid:
+        raise ServiceError("no-source-picture", f"Program No.{number:03d} was not made from an Inspect picture.",
+                           "Open a library picture in Studio instead.")
+    before = source_image_id(ctx, prog, cid=cid)
+    image = before or source_image_id(ctx, prog, user["name"], copy=True, cid=cid)
+    if not image:
+        raise ServiceError("source-copy-failed", f"The source picture {cid} could not be copied to the library.",
+                           "Open a library picture in Studio instead; see Health > Last errors.")
+    return _json({"source_image_id": image, "source_capture_id": cid, "copied": before is None})
 
 
 @router.post("/api/studio/programs")
@@ -762,7 +799,7 @@ def studio_save(request: Request, body: dict[str, Any] = Body(...)) -> JSONRespo
     else:
         stored = _stored_or_none(ctx, program.number, program.revision)
         if stored is None:
-            raise ServiceError("not-found", f"Program {program.number} revision {program.revision} does not exist.",
+            raise ServiceError("not-found", f"Program No.{program.number:03d} revision {program.revision} does not exist.",
                                "Use New program to create a program.")
         base = body.get("base_sha256")
         if stored.state == "draft" and isinstance(base, str) and base and stored.content_sha256() != base:
@@ -772,7 +809,7 @@ def studio_save(request: Request, body: dict[str, Any] = Body(...)) -> JSONRespo
             newer = [p for p in _revisions(ctx, program.number) if p.revision > stored.revision and p.state == "draft"]
             if newer:
                 raise ServiceError("draft-exists", f"Revision {newer[0].revision} is already an open draft of "
-                                                   f"program {program.number}.",
+                                                   f"program No.{program.number:03d}.",
                                    "Open that draft (revision selector) instead of editing an older revision.")
         program = program.model_copy(update={k: getattr(stored, k)
                                              for k in ("state", "author", "approved_by", "approved_at")})
@@ -944,7 +981,7 @@ def studio_approve(request: Request, number: int, revision: int) -> JSONResponse
     ctx = get_ctx(request)
     program = ctx.programs.get(number, revision)
     if _same_person(program.author, user["name"]):
-        raise ServiceError("self-approval", f"{user['name']} is the author of program {number} revision {revision} "
+        raise ServiceError("self-approval", f"{user['name']} is the author of program No.{number:03d} revision {revision} "
                                             "and cannot approve it.",
                            "Ask a different quality approver to review and approve it (separation of duties).")
     return _json(program_payload(ctx, user, ctx.programs.approve(number, revision, user["name"])))
@@ -967,12 +1004,12 @@ def studio_diff(request: Request, number: int, a: int | None = None, b: int | No
     ctx = get_ctx(request)
     revs = sorted(p.revision for p in _revisions(ctx, number))
     if not revs:
-        raise ServiceError("not-found", f"Program {number} does not exist.", "Save the program first.")
+        raise ServiceError("not-found", f"Program No.{number:03d} does not exist.", "Save the program first.")
     b = revs[-1] if b is None else b
     if a is None:
         earlier = [r for r in revs if r < b]
         if not earlier:
-            raise ServiceError("no-previous-revision", f"Revision {b} is the first revision of program {number}.",
+            raise ServiceError("no-previous-revision", f"Revision {b} is the first revision of program No.{number:03d}.",
                                "There is nothing to compare yet.")
         a = earlier[-1]
     pa, pb = ctx.programs.get(number, a), ctx.programs.get(number, b)

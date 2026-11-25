@@ -20,9 +20,9 @@ import { settingsDialog } from "./dialogs.js";
 export const STEPS = [
   { n: 1, label: "Image capture", hint: "Camera settings of each camera role of this program" },
   { n: 2, label: "Master image", hint: "Choose and register the reference picture of a good part" },
-  { n: 3, label: "Position adjustment", hint: "The locator that finds the part; the other tools follow it" },
+  { n: 3, label: "Position adjustment", hint: "The locator that finds the part; the other tools follow it", short: "Position adj." },
   { n: 4, label: "Tool settings", hint: "Window, detection and limits of every tool" },
-  { n: 5, label: "Judgement / output", hint: "Limits, gating, NG reasons and what the PLC receives" },
+  { n: 5, label: "Judgement / output", hint: "Limits, gating, NG reasons and what the PLC receives", short: "Judge / output" },
   { n: 6, label: "Test run", hint: "Run the program on stored pictures: OK / NG per picture, first failing tool" },
 ];
 const LEFT_TAB = { 1: "tools", 2: "library", 3: "tools", 4: "tools", 5: "tools", 6: "tools" };
@@ -87,7 +87,9 @@ export function renderSteps(host) {
       el("button", { class: "st-step", type: "button", dataset: { step: String(s.n) }, "aria-current": cur ? "step" : null,
         title: s.hint + " (Alt+" + s.n + ")", onclick: () => setStep(s.n) },
         el("span", { class: "st-step-n" }, String(s.n)),
-        el("span", { class: "st-step-t" }, el("b", {}, s.label), el("small", {}, st.text || "\u00a0"))));
+        // FIX2: below 1500 px the long labels were cut ("Position adjust...", "Judgement / o..."): a short label then
+        el("span", { class: "st-step-t" }, el("b", {}, el("span", { class: "st-lbl-l" }, s.label), el("span", { class: "st-lbl-s" }, s.short || s.label)),
+          el("small", {}, st.text || "\u00a0"))));
   })));
 }
 

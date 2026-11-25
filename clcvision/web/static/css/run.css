@@ -59,7 +59,12 @@
 .rv-bar { flex-wrap: nowrap; }
 .rv-info { flex-wrap: nowrap; flex: 1 1 auto; overflow: hidden; }
 .rv-info > * { flex: 0 0 auto; }
-.rv-info > .rv-time { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* FIX2: the time (short, barTime; full date in the tooltip) never gives way. The TEST and HISTORY / NG HOLD tags go
+   last (after the camera buttons) and shrink; below 1500 px they are left out: the status line and top bar show TEST, the
+   judgement tile shows HISTORY and the hold banner NG HOLD (at 1366 the time was cut to nothing, then the role buttons) */
+.rv-info > .rv-time { flex: 0 0 auto; white-space: nowrap; }
+.rv-info > .rv-test, .rv-info > .rv-histtag { order: 2; flex: 0 1 auto; min-width: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 1500px) { .rv-info > .rv-test, .rv-info > .rv-histtag { display: none; } }
 .rv-tools { flex-wrap: nowrap; flex: 0 0 auto; }
 @media (max-width: 1500px) { .rv-zoom { display: none; } }
 

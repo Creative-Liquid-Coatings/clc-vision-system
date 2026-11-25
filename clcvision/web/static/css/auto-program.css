@@ -56,3 +56,22 @@
 .ap-field input, .ap-field select { font: inherit; padding: 4px 6px; }
 @media (max-width: 1500px) { .page-auto { grid-template-columns: minmax(0, 1fr) 360px; } .ap-view { height: calc(100vh - 270px); } }
 @media (max-width: 1100px) { .page-auto { grid-template-columns: 1fr; } .ap-view { height: 52vh; } .ap-panel { max-height: none; } }
+
+/* QA3-A #5 (lane FIX2): the step's main button stays in view at 1366 x 768. The panel scrolls; a card that holds
+   only the step's button row sticks to the panel's bottom edge, and a primary button row inside a taller card
+   sticks to the bottom while that card is on screen. The camera list scrolls by itself when there are many. */
+.ap-panel { overscroll-behavior: contain; }
+.ap-panel > .ap-card:last-child:has(> .ap-row:only-child .btn.primary) { position: sticky; bottom: 0; z-index: 3;
+  box-shadow: 0 -8px 14px rgba(0, 0, 0, .45); border-color: var(--accent, #3b82f6); }
+.ap-card > .ap-row:has(> .btn.primary):last-child:not(:only-child) { position: sticky; bottom: -10px; z-index: 2;
+  margin-bottom: -10px; padding: 8px 0 10px; background: var(--panel, #1a1d22);
+  box-shadow: 0 -8px 10px -6px rgba(0, 0, 0, .5); }
+.ap-cams { max-height: min(34vh, 260px); overflow: auto; overscroll-behavior: contain; }
+.ap-cam { padding: 4px 8px; }
+.ap-cam strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
+@media (max-height: 820px) {
+  .page-auto { gap: 8px; }
+  .ap-view { height: calc(100vh - 220px); min-height: 280px; }
+  .ap-panel { max-height: calc(100vh - 220px); gap: 8px; }
+  .ap-card { padding: 8px 10px; }
+}

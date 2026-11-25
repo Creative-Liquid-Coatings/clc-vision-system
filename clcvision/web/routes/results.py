@@ -148,8 +148,39 @@ def _evidence(ctx: AppContext, inspection_id: int, role: str) -> tuple[Inspectio
         raise not_found(f"Inspection {inspection_id} has no image for camera role '{role}'.")
     img = read_image_file(path)
     if img is None:
-        raise not_found(f"Evidence image of inspection {inspection_id} ({role}) is missing or unreadable.")
+        raise not_found(missing_text(ctx, r, role))
     return r, str(path), img
+
+
+def missing_text(ctx: AppContext, r: InspectionResult, role: str, now: dt.datetime | None = None) -> str:
+    """Why an evidence picture is gone, in the words the image viewer uses: removed by the retention clean-up
+    (ledger), older than the retention (OK pictures after keep_ok_days, NG after keep_ng_days) or plainly unreadable."""
+    from ...ops import data_dir_of
+    from ...ops import janitor as janitor_mod
+    from ...ops import settings as ops_settings
+    stays = "The result record stays; old pictures are cleared to keep the disk free (retention: Health page)."
+    try:
+        data_dir = data_dir_of(ctx)
+        note = janitor_mod.removed_note(data_dir, r.inspection_id)
+        if note:
+            return f"{note['text']}. {stays}"
+        s = ops_settings.load(data_dir)
+        keep_ok, keep_ng = int(s.keep_ok_days), int(s.keep_ng_days)
+    except Exception:   # noqa: BLE001 - no ops folder (tests, tools): fall back to the defaults
+        keep_ok, keep_ng = 30, 180
+    age_days = None
+    try:
+        started = dt.datetime.fromisoformat(str(r.started_at).replace("Z", "+00:00"))
+        ref = now or (dt.datetime.now(started.tzinfo) if started.tzinfo else dt.datetime.now())
+        age_days = (ref - started).total_seconds() / 86400.0
+    except (TypeError, ValueError):
+        pass
+    keep = keep_ok if r.total == TotalStatus.OK else keep_ng
+    if age_days is not None and age_days > keep:
+        return (f"The picture of inspection {r.inspection_id} (camera '{role}') is older than the retention: OK pictures "
+                f"are removed after {keep_ok} days, NG pictures after {keep_ng} days. {stays}")
+    return (f"The picture of inspection {r.inspection_id} (camera '{role}') could not be read from the disk. "
+            "The judgement record is still valid; check the evidence store (Diagnostics > disk).")
 
 
 @router.get("/results/{inspection_id}/image/{role}.png")

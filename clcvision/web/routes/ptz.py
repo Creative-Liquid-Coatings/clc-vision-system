@@ -109,8 +109,12 @@ def ptz_links(request: Request) -> dict[str, Any]:
     for rec in svc.records():
         driver = rec.get("driver_id") or (rec.get("identity") or {}).get("driver_id")
         name = (rec.get("details") or {}).get("name") or rec.get("model") or rec["serial"]
+        try:
+            can_move = bool(svc.is_ptz(rec)[0])       # QA3-B #16: "Moves with" offers only cameras that can move
+        except Exception:  # noqa: BLE001 - unknown: not offered as a mover
+            can_move = False
         cams.append({"serial": rec["serial"], "name": name, "driver_id": driver, "usb": driver == "uvc",
-                     "present": rec.get("present"), "linked": rec["serial"] in links,
+                     "ptz": can_move, "present": rec.get("present"), "linked": rec["serial"] in links,
                      "moves": next((p for p, lk in links.items() if lk.get("controls") == rec["serial"]), None)})
     return {"links": links, "cameras": cams}
 
@@ -369,13 +373,21 @@ def ptz_panorama(serial: str, request: Request, body: PanoramaBody | None = None
     m = svc.model(serial, ctl)
     pr = tuple(body.pan_range[:2]) if body.pan_range and len(body.pan_range) >= 2 else None
     tr = tuple(body.tilt_range[:2]) if body.tilt_range and len(body.tilt_range) >= 2 else None
+    zoom = body.zoom
     if body.around and pr is None and tr is None:
         from ...ptz.model import around_view
         pose = ctl.pose()
-        pr, tr = around_view(m, pose, body.zoom if body.zoom is not None else pose.get("zoom"))
+        # plan and take the pictures at the zoom the ranges were made for: the current one (QA3-B #6 - the ranges
+        # were made at the current zoom but the pictures at the widest, 36 instead of 9)
+        zoom = body.zoom if body.zoom is not None else pose.get("zoom")
+        pr, tr = around_view(m, pose, zoom, overlap=body.overlap)
+    from ...ptz.panorama import plan_panorama
+    if zoom is None:
+        zoom = m.zrange()[0] if m.ranges.get("zoom") else None
+    pictures = len(plan_panorama(m, zoom, pr, tr, body.overlap))
 
     def run(jc: Any) -> dict[str, Any]:
-        res = build_panorama(ctl, m, zoom=body.zoom, pan_range=pr, tilt_range=tr, overlap=body.overlap,
+        res = build_panorama(ctl, m, zoom=zoom, pan_range=pr, tilt_range=tr, overlap=body.overlap,
                              progress=jc.progress, check=jc.check, partial=jc.partial, guard=svc.job_guard(serial, jc),
                              log=jc.log)
         jc.progress(0.99, "Saving")
@@ -391,8 +403,9 @@ def ptz_panorama(serial: str, request: Request, body: PanoramaBody | None = None
                 "width": meta["width"], "height": meta["height"]}
 
     job = svc.submit("ptz-panorama", serial, run, user=user["name"],
-                     params={"serial": serial, "zoom": body.zoom, "pan_range": pr, "tilt_range": tr})
-    return {"job_id": job.id}
+                     params={"serial": serial, "zoom": zoom, "pan_range": pr, "tilt_range": tr,
+                             "pictures": pictures})
+    return {"job_id": job.id, "pictures": pictures}
 
 
 class ScourBody(BaseModel):

@@ -38,6 +38,20 @@ _SERVICES: dict[str, PtzService] = {}
 _LOCK = threading.Lock()
 
 
+# job kinds in words for "... is running on camera X" (QA3-B #10: "A ptz-calibrate is running")
+JOB_NAMES = {"ptz-calibrate": "A calibration", "ptz-panorama": "A panorama", "scour": "A deep inspection",
+             "zoom-read": "A close-up read", "auto-build": "A program build (Build a full program)",
+             "ptz-link-test": "A camera link test"}
+
+
+def job_name(kind: Any) -> str:
+    k = str(kind or "")
+    if k in JOB_NAMES:
+        return JOB_NAMES[k]
+    words = k.removeprefix("ptz-").replace("-", " ").replace("_", " ").strip()
+    return f"Another camera job ({words})" if words else "Another camera job"
+
+
 def get_ptz(ctx: Any) -> PtzService:
     key = str(data_dir_of(ctx).resolve())
     with _LOCK:
@@ -295,7 +309,7 @@ class PtzService:
               check: Callable[[], None] | None = None) -> None:
         j = self.active_job(serial)
         if j is not None and j[0] != job_id:
-            raise ServiceError("ptz-job-running", f"A {j[1]} is running on camera {serial}.",
+            raise ServiceError("ptz-job-running", f"{job_name(j[1])} is running on camera {serial}.",
                                "Wait for it to finish or cancel it first.")
         roles = self.bound_roles(serial)
         moved_by = split.control_serial(self.folder, serial)
@@ -340,7 +354,7 @@ class PtzService:
         with self._lock:
             j = self.active_job(serial)
             if j is not None:
-                raise ServiceError("ptz-job-running", f"A {j[1]} is running on camera {serial}.",
+                raise ServiceError("ptz-job-running", f"{job_name(j[1])} is running on camera {serial}.",
                                    "Wait for it to finish or cancel it first.")
             job = jobs.submit(kind, run, user=user, params=params)
             self._jobs[serial] = (job.id, kind)

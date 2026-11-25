@@ -215,13 +215,59 @@ def _text(el: ET.Element | None, path: str) -> str:
     return (found.text or "").strip() if found is not None and found.text else ""
 
 
+# A bare IP address is tried on the ports ONVIF cameras usually answer on (QA3-B #1: only port 80 was tried).
+ONVIF_PORTS = (80, 8080, 8000, 8899, 2020)
+PORT_PROBE_S = 1.2
+
+
+def service_candidates(address: str) -> list[str]:
+    """The device-service addresses to try for what the user typed: a full URL as is; "host:port" on that port;
+    a bare host on every port in ONVIF_PORTS."""
+    address = address.strip()
+    if "://" in address:
+        return [address]
+    host = address.split("/", 1)[0]
+    if re.search(r":\d+$", host) and host.count(":") == 1:
+        return [f"http://{host}/onvif/device_service"]
+    return [f"http://{host}{'' if p == 80 else f':{p}'}/onvif/device_service" for p in ONVIF_PORTS]
+
+
+def find_service(address: str | list[str], timeout_s: float = PORT_PROBE_S) -> str | None:
+    """The first candidate address (service_candidates, or the given list) that answers GetSystemDateAndTime (no
+    login needed), tried in parallel; None when none answers. Only one read-only request per port."""
+    cands = list(address) if isinstance(address, list) else service_candidates(address)
+    if len(cands) == 1:
+        return cands[0]
+    import threading
+    found: dict[int, str] = {}
+
+    def try_one(i: int, url: str) -> None:
+        try:
+            OnvifClient(url, timeout_s=timeout_s)._post(url, "<tds:GetSystemDateAndTime/>",
+                                                       "http://www.onvif.org/ver10/device/wsdl/GetSystemDateAndTime",
+                                                       auth=False)
+            found[i] = url
+        except OnvifError as exc:
+            if exc.auth:                    # it answered (some cameras want a login even for this): ONVIF is here
+                found[i] = url
+        except Exception:  # noqa: BLE001 - a port that does not answer
+            pass
+
+    threads = [threading.Thread(target=try_one, args=(i, u), daemon=True, name="clcv-onvif-port")
+               for i, u in enumerate(cands)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout_s + 0.5)
+    return found[min(found)] if found else None
+
+
 class OnvifClient:
     """Minimal ONVIF client (Get requests only)."""
 
     def __init__(self, xaddr: str, user: str = "", password: str = "", *, timeout_s: float = HTTP_TIMEOUT_S) -> None:
-        if "://" not in xaddr:
-            xaddr = f"http://{xaddr}/onvif/device_service"
-        self.xaddr = xaddr
+        self.candidates = service_candidates(xaddr)
+        self.xaddr = self.candidates[0]
         self._user = user
         self._password = password
         self._timeout = timeout_s
@@ -330,6 +376,13 @@ class OnvifClient:
 
     def describe(self) -> dict[str, Any]:
         """Everything needed to add the camera: device information, profiles and their stream / snapshot URIs."""
+        if len(self.candidates) > 1:
+            hit = find_service(self.candidates)
+            if hit is None:
+                host = urlparse(self.candidates[0]).hostname or self.candidates[0]
+                raise OnvifError(f"no ONVIF answer from {host} on port " +
+                                 ", ".join(str(p) for p in ONVIF_PORTS))
+            self.xaddr = hit
         self.sync_clock()
         info = self.device_information()
         profiles = self.profiles()

@@ -129,7 +129,16 @@ def overview(request: Request) -> dict[str, Any]:
 
 # ---------------------------------------------------------------------- one-click camera switcher (lane FIX item 11)
 _KIND = {"uvc": "usb", "gige": "gige", "pylon": "gige", "gentl": "gige", "netcam": "ip", "onvif": "ip",
-         "insight": "insight", "folder": "folder", "ptzsim": "usb", "synthetic": "test", "replay": "test"}
+         "insight": "insight", "folder": "folder", "ptzsim": "test", "synthetic": "test", "replay": "test"}
+
+
+def _lost_text(ctx: Any, serial: str) -> str | None:
+    """'lost - reconnecting' while the reconnect watch has this camera as lost (QA3-B #12: the chip stayed green)."""
+    try:
+        from ...fleet import reconnect
+        return "lost - reconnecting" if reconnect.lost_reason(ctx.fleet, serial) else None
+    except Exception:  # noqa: BLE001 - the chip still shows the binding
+        return None
 
 
 def _device_rows(ctx: Any) -> list[dict[str, Any]]:
@@ -146,8 +155,11 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
         held = c.get("held") if isinstance(c.get("held"), dict) else None
         details = c.get("details") or {}
         relay = isinstance(details.get("url"), str) and bool(usbbusy.relay_host(details["url"]))
+        lost = _lost_text(ctx, serial) if b else None
         if not present:
             status, text = "absent", "not connected"
+        elif lost:
+            status, text = "lost", f"used for {b.get('role')}; {lost}"
         elif held and not c.get("open"):
             status, text = "held", "in use by another program on this PC"
         elif b:
@@ -161,7 +173,7 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
                      "status_text": ("relay of a camera on this PC; " + text) if relay else text,
                      "role": b.get("role") if b else None, "size": c.get("last_size") or details.get("max_resolution"),
                      "strength": idn.get("strength")})
-    order = {"bound": 0, "ready": 0, "held": 1, "absent": 2}
+    order = {"bound": 0, "lost": 0, "ready": 0, "held": 1, "absent": 2}
     rows.sort(key=lambda r: (order.get(r["status"], 3), r["relay"], str(r["name"]).lower()))
     return rows
 
@@ -401,6 +413,25 @@ def set_binding_state(body: StateBody, request: Request) -> dict[str, Any]:
     return binding_view(ctx.fleet.set_binding_state(station_id(ctx), role, body.state, reason, user["name"]))
 
 
+class UnbindBody(BaseModel):
+    role: str
+    reason: str
+
+
+@router.post("/unbind")
+def unbind(body: UnbindBody, request: Request) -> dict[str, Any]:
+    """Free a role of this station (QA3-B #15: the bindings table had no unbind). Audited as fleet.unbind with the
+    reason; the camera stays in the camera list."""
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    role = clean_text(body.role, "role", max_len=40, required=True)
+    reason = clean_text(body.reason, "reason", max_len=200, required=True)
+    if ctx.fleet.binding(station_id(ctx), role) is None:
+        raise ServiceError("not-bound", f"No camera is bound to role {role}.", "Reload the Cameras page.")
+    ctx.fleet.unbind(station_id(ctx), role, user["name"], reason=reason)
+    return {"role": role, "unbound": True}
+
+
 @router.get("/snapshot/{serial}.jpg")
 def snapshot(serial: str, request: Request) -> Response:
     """Preview frame of any discovered camera. Technician+ because it touches the hardware."""
@@ -430,7 +461,7 @@ def apply_profile(body: ProfileBody, request: Request) -> dict[str, Any]:
         program = ctx.programs.get(number)
     cam = next((c for c in program.cameras if c.role == role), None)
     if cam is None:
-        raise ServiceError("role_not_in_program", f"Program {program.number} r{program.revision} has no camera role '{role}'.",
+        raise ServiceError("role_not_in_program", f"No.{int(program.number):03d} rev {program.revision} has no camera role '{role}'.",
                            "Pick a role used by the program, or add it in Program Studio.")
     profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
                             strobe=dict(cam.strobe))
@@ -526,7 +557,7 @@ def save_to_program(serial: str, body: SaveSettingsBody, request: Request) -> di
             features[name] = fmt[key]
     program = ctx.programs.get(int(body.program_number))
     if not any(c.role == role for c in program.cameras):
-        raise ServiceError("role_not_in_program", f"Program {program.number} has no camera role '{role}'.",
+        raise ServiceError("role_not_in_program", f"No.{int(program.number):03d} has no camera role '{role}'.",
                            "Add the role in Program Studio or pick another program.")
     cams = [c.model_copy(update={"features": dict(features)}) if c.role == role else c for c in program.cameras]
     saved = ctx.programs.save_draft(program.model_copy(update={"cameras": cams}), user["name"])

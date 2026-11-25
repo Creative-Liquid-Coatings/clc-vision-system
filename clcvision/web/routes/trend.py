@@ -31,7 +31,7 @@ def stats_tools(request: Request, program: int | None = Query(None, ge=0, le=999
         program, revision = key
     prog = program_or_none(ctx, program, revision)
     if prog is None:
-        raise not_found(f"Program {program}" + (f" revision {revision}" if revision is not None else "") + " does not exist.")
+        raise not_found(f"Program No.{int(program):03d}" + (f" revision {revision}" if revision is not None else "") + " does not exist.")
     out = tool_stats(ctx, prog, prog.revision if revision is None else revision, limit)
     marker = getattr(ctx.station, "stats_cleared", None)
     out["cleared"] = marker(prog.number) if callable(marker) else None

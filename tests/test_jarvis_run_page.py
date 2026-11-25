@@ -20,7 +20,8 @@ def test_the_trigger_and_the_last_verdict_are_at_the_top_of_the_run_page() -> No
     assert 'id="btn-trigger"' in side[:side.index('id="run-judge"')]   # F5 still finds the trigger
     assert 'const b = $("btn-trigger");' in js
     assert 'root.classList.toggle("is-busy", busy);' in js and "Inspecting the part... " in js
-    assert "if (running || (status && status.busy)) { e.preventDefault(); return; }" in js
+    # lane FIX2: also no F5 while a mode change is being sent (modeBusy)
+    assert "if (running || modeBusy || (status && status.busy)) { e.preventDefault(); return; }" in js
     css = (WEB / "static" / "css" / "shell.css").read_text(encoding="utf-8")
     bar = css[css.index(".run-bar {"):][:220]
     assert "position: sticky" in bar and "top: 0" in bar

@@ -161,8 +161,12 @@ def _observe(fleet: Any, hold: dict[str, dict[str, Any]]) -> None:
             else:
                 event = None
         if event is not None:
-            (log.warning if event[0] == "fleet.camera_lost" else log.info)(
-                "%s: %s", "camera lost" if event[0] == "fleet.camera_lost" else "camera back", event[1])
+            # plain words in the log (the Health page lists it under "Last errors"), not a Python dict (QA3)
+            if event[0] == "fleet.camera_lost":
+                log.warning("camera lost: %s (%s): %s", serial, key, plain_reason(event[1].get("reason")))
+            else:
+                log.info("camera back: %s (%s) after %s s, %s tries", serial, key, event[1].get("down_s"),
+                         event[1].get("tries"))
             if callable(audit):
                 try:
                     audit(event[0], "system", event[1])
@@ -195,6 +199,29 @@ def status(fleet: Any) -> dict[str, dict[str, Any]]:
         return {s: dict(e) for s, e in t.cams.items()}
 
 
+HELD_WORDS = ("another program", "in use by", "held by", "is busy", "already in use", "access denied")
+
+
+def plain_reason(why: Any) -> str:
+    """A lost camera's reason as one clause: no trailing full stop (the sentence goes on) and no Python class name
+    (QA3: "...from the lane QA3 copy.. Reconnecting by itself")."""
+    import re
+    text = " ".join(str(why or "").split())
+    text = re.sub(r"^(?:[A-Za-z_][\w.]*(?:Error|Exception)):\s*", "", text)
+    text = re.sub(r"^\[(?:WinError|Errno) -?\d+\]\s*", "", text)
+    return text.rstrip(" .;:") or "the camera does not answer"
+
+
+def lost_action(why: Any) -> str:
+    """What to do for a lost camera: a camera held by another program needs that program closed, not a cable check."""
+    low = str(why or "").lower()
+    if any(w in low for w in HELD_WORDS):
+        return ("Close the other program that uses the camera (a camera app, a video call or the old inspection "
+                "app). The station reconnects on its own and is ready again as soon as the camera is free.")
+    return ("Check the camera cable and power. The station reconnects on its own and is ready again as soon as the "
+            "camera answers.")
+
+
 def lost_reason(fleet: Any, serial: str) -> tuple[str, str] | None:
     """(text, action) while the camera is lost, else None - the station's NOT READY reason (code 2001)."""
     t = tracker(fleet)
@@ -204,6 +231,6 @@ def lost_reason(fleet: Any, serial: str) -> tuple[str, str] | None:
             return None
         secs = int(time.time() - float(e["lost_since"] or time.time()))
         why, tries = e["reason"], e["tries"]
-    text = f"Camera {serial} lost {secs} s ago: {why}. Reconnecting by itself" + (f" (try {tries})" if tries else "")
-    return text, ("Check the camera cable and power. The station reconnects on its own and is ready again as soon "
-                  "as the camera answers.")
+    text = (f"Camera {serial} lost {secs} s ago: {plain_reason(why)}. Reconnecting by itself"
+            + (f" (try {tries})." if tries else "."))
+    return text, lost_action(why)

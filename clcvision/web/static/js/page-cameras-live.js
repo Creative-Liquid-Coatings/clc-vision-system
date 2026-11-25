@@ -380,8 +380,12 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     const ctl = info.controls || {};
     let names = ORDER.filter((n) => ctl[n]).concat(Object.keys(ctl).filter((n) => !ORDER.includes(n)));
     if (caps && !caps.ptz) names = names.filter((n) => !PTZ.includes(n));         // fixed camera: no pan / tilt / zoom
+    // QA3-B #8: on a PTZ camera the PTZ panel above owns pan, tilt, zoom and focus; rows here went stale after a move
+    // (and touching one moved the camera back), so they are left out
+    if (caps && caps.ptz) names = names.filter((n) => !PTZ.includes(n) && n !== "Focus");
     const notes = [];
     if (caps && !caps.ptz) notes.push("Fixed camera: no pan, tilt or zoom.");
+    if (caps && caps.ptz) notes.push("Pan, tilt, zoom and focus: use the PTZ panel above.");
     if (caps && !caps.focus) notes.push("Focus is set on the lens (no focus motor).");
     const defaults = button("Defaults", () => {
       const f = {};
@@ -440,7 +444,9 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
   // program's exposure / size / gain never stays on the camera for the next one: real Cognex, 2026-11-25).
   const defNote = el("div", { class: "small muted live-default" }, "");
   const showDefault = (d) => {
-    defNote.textContent = d && d.count ? "Station default: " + d.count + " settings, saved " + (d.saved_at ? new Date(d.saved_at).toLocaleString(undefined, { hour12: false }) : "") + (d.by ? " by " + d.by : "") + "." :
+    // QA3-B #26: an automatic default (taken when the camera was bound) is not shown as "saved by <user>"
+    const when = d && d.saved_at ? " " + new Date(d.saved_at).toLocaleString(undefined, { hour12: false }) : "";
+    defNote.textContent = d && d.count ? "Station default: " + d.count + " settings, " + (d.how || (d.by ? "saved by " + d.by : "saved")) + when + "." :
       "No station default yet: programs without camera settings leave the camera as it is.";
   };
   api("GET", "/api/cameras/" + enc + "/station-default", undefined, { quiet: true }).then((x) => showDefault(x.station_default)).catch(() => showDefault(null));

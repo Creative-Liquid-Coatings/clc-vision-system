@@ -463,6 +463,12 @@ class FakeFleet:
             self._audit.log("camera.bind", user, {"role": role, "serial": serial})
             return b
 
+    def unbind(self, station: str, role: str, user: str, reason: str = "") -> None:
+        with self._lock:
+            b = self._bindings.pop(role, None) if station == STATION else None
+            if b is not None:
+                self._audit.log("fleet.unbind", user, {"key": f"{station}/{role}", "serial": b.serial, "reason": reason})
+
     def accept_replacement(self, station: str, role: str, serial: str, user: str) -> Binding:
         with self._lock:
             old = self._bindings.get(role)
