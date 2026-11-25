@@ -15,8 +15,9 @@
 .page-drawings .dw-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 .page-drawings .dw-chip { padding: 1px 7px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line-2); font-size: 12px; }
 .page-drawings .dw-warn { color: var(--warn); }
-.page-drawings .dw-form { display: grid; grid-template-columns: max-content 1fr; gap: 8px 10px; align-items: center; }
-.page-drawings .dw-form .hint { grid-column: 1 / -1; }
+/* the upload dialog lives in <body>, outside .page-drawings (QA2): not scoped to the page root */
+.dw-form { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 10px; align-items: center; min-width: min(560px, 80vw); }
+.dw-form .hint { grid-column: 1 / -1; }
 
 /* compare viewer */
 .page-drawings .cmp-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-bottom: 10px; }

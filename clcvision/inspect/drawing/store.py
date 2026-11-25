@@ -146,14 +146,21 @@ class DrawingStore:
                       mm_per_px: float | None = None, dpi: float | None = None) -> dict[str, Any]:
         """One upload of one or more files: a single drawing file, or a 3D CAD archive (.npz + .json, optional
         cad_feature_sites.json and the .stp source)."""
+        empty = [n for n, d in files if not d]
         files = [(re.sub(r"[^\w.\- ]", "_", (n or "file").strip())[:120] or "file", d) for n, d in files if d]
         if not files:
+            if empty:
+                raise DrawingError(f"'{empty[0] or 'The file'}' is empty (0 bytes).",
+                                   "Save or export the drawing again and upload the new file.")
             raise DrawingError("No file received.", "Choose the drawing file(s) again.")
         if sum(len(d) for _n, d in files) > MAX_UPLOAD + 70 * 1024 * 1024:
             raise DrawingError("The files are too large.")
         ext = {n: (n.rsplit(".", 1)[-1].lower() if "." in n else "") for n, _d in files}
         npz = [(n, d) for n, d in files if ext[n] == "npz"]
         if not npz:
+            if len(files) == 1 and ext[files[0][0]] == "json":
+                raise DrawingError(f"'{files[0][0]}' alone is not a drawing: it is the metadata of a 3D CAD archive.",
+                                   "Upload the part's .npz together with this .json in one go.")
             if len(files) == 1:
                 return self.create(files[0][0], files[0][1], user=user, title=title, units=units, mm_per_px=mm_per_px,
                                    dpi=dpi)

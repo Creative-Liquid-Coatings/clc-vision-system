@@ -76,6 +76,8 @@ def _guard(fn: Any, *args: Any, **kw: Any) -> Any:
         raise not_found(f"Drawing {exc.args[0] if exc.args else ''} not found.") from exc
     except CaptureNotFound as exc:
         raise not_found(f"Capture {exc.args[0] if exc.args else ''} not found.") from exc
+    except CaptureError as exc:                     # a malformed capture id (QA2: was an internal error)
+        raise not_found("That picture was not found.") from exc
     except DrawingError as exc:
         raise _refuse(exc) from exc
 
@@ -248,6 +250,11 @@ def start_compare(body: CompareBody, request: Request) -> dict[str, Any]:
         except DrawingError as exc:
             raise _refuse(exc) from exc
         jc.check()
+        if body.polygon is None and pm is None:
+            # QA2: a first-time user presses Compare on a whole, cluttered picture; say how to fix a wrong fit
+            rep.setdefault("warnings", []).insert(0, "Compared on the whole picture (no area drawn): if the outline "
+                                                     "does not sit on the part, press Draw area, click round the "
+                                                     "part and compare again.")
         jc.progress(0.92, "Saving the result")
         rep.update({"capture": cid, "drawing": did, "drawing_title": dmeta.get("title"),
                     "drawing_format": dmeta.get("format"), "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
