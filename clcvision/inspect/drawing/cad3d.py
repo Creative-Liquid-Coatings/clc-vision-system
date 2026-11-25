@@ -8,7 +8,8 @@ Compare: the part is segmented (segment.py), the model's rigid pose is registere
 (clcvision.cad.register), the drawing silhouette is projected (clcvision.cad.render) and judged like
 inspect.silhouette (tools.cad_tools.silhouette_compare: short shot / flash), plus per-edge deviation in mm, the mounting
 holes (open where the drawing has them) and the clip sites (where they are in the picture). With the other hand's
-model available (an LH/RH mirror pair), both are registered and the better fit names the hand.
+model available (an LH/RH mirror pair), both are registered; the hand is named by text on the part or by the inside
+structure (auto_cad.side_and_hand). The outline alone never names it: mirror twins have mirror outlines.
 """
 from __future__ import annotations
 
@@ -39,6 +40,7 @@ FEATURE_WORDS = {"mount_hole": "Mounting hole", "mounting_hole": "Mounting hole"
                  "clip_site": "Clip", "slot": "Slot", "tab": "Tab", "rib": "Rib", "boss": "Boss", "pin": "Pin",
                  "stud": "Stud", "tower": "Clip tower"}
 NO_HAND = "RH or LH cannot be told from this view"
+OUTLINE_ONLY = "the hand cannot be told from the outline alone"     # same words as auto_cad.OUTLINE_ONLY
 
 
 def plain_name(fid: Any) -> str:
@@ -430,7 +432,8 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                 sh = sh_fn(img, cands, mask=mask)
         except Exception as exc:  # noqa: BLE001 - a failing helper must not fail the comparison
             sh = None
-            decision["evidence"].append(f"The side check failed ({type(exc).__name__}); the silhouette decides.")
+            decision["evidence"].append(f"The side check failed ({type(exc).__name__}); only the outline is left, "
+                                        f"and {OUTLINE_ONLY}.")
         if isinstance(sh, dict):
             by = str(sh.get("decided_by") or "")
             decision = {"method": "side and hand", "side": sh.get("side"), "decided_by": by or None,
@@ -439,13 +442,16 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                         "evidence": [str(e) for e in (sh.get("evidence") or [])][:12],
                         "scores": sh.get("scores") if isinstance(sh.get("scores"), list) else [],
                         "part_number": sh.get("part_number")}
-            if decision["confident"] and by == "outline":
-                # the side module's own rule (outline overlap gap >= 0.03) is trusted; PTZREAL's B-side views had
-                # gaps of 0.01-0.03, which it reports as unsure
-                decision["evidence"].append("Decided by the outline (the inside structure did not separate the hands).")
+            # an outline-only difference is never a confident hand (mirror twins have mirror outlines): the side
+            # module reports it as decided_by "outline", confident False (lead decision, lane RUNTIME2); a side
+            # module that still calls it confident is overruled
+            if by == "outline":
+                decision["confident"] = False
     if decision["method"] == "silhouette":
         decision["hand"] = best_model.hand if twin is not None else None
         if twin is not None:
+            # only the outline is left here (the side check is missing or failed): never a confident hand
+            decision.update(confident=False, decided_by="outline")
             decision["evidence"].append(f"silhouette overlap {model.hand} {own[0]:.3f}, " + ", ".join(
                 f"{c.hand} {float(i):.3f}" for i, c, _r in tried if c is not model))
     if hint is not None:
@@ -470,6 +476,9 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                                                                 else "")
         warnings.insert(0, f"{NO_HAND}{where}: short shot and flash are judged against the better-fitting "
                            f"{best_model.part_number} {best_model.hand}.")
+        if decision.get("decided_by") == "outline":
+            warnings.insert(1, f"Only the outline separates the two drawings, and {OUTLINE_ONLY}: mirror twins have "
+                               "mirror outlines. Read the label or check the hand by eye.")
     if twin is None and hint is not None and hint["hand"] != model.hand and model.hand in ("RH", "LH"):
         warnings.append(f"The text on the part says {hint['hand']}, the drawing is {model.hand}: check that this is "
                         "the right drawing (the other hand's drawing is not on file).")

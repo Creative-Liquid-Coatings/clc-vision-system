@@ -153,11 +153,13 @@ def test_unsure_side_never_calls_wrong_hand(brackets, monkeypatch):
     assert rep["warnings"][0].startswith("RH or LH cannot be told from this view (seen from the B side)")
     assert rep["verdict"] == "OK" and rep["hand"]["confident"] is False and rep["hand"]["side"] == "B"
     assert rep["hand"]["found"] == "LH"                                      # the best guess is still shown
-    # the side module's own confidence is respected (an outline decision it calls confident is said as such)
+    # an outline-only decision is never a confident hand, even when a side module calls it confident (lead
+    # decision RUNTIME2: mirror twins have mirror outlines)
     monkeypatch.setattr(cad3d, "_side_and_hand_fn", _fake_side(
         {"side": "A", "hand": "LH", "confident": True, "decided_by": "outline", "scores": [], "evidence": []}))
     rep = compare_cad(img, rh, twin=lh, tolerance_mm=2.0, focal=600.0)
-    assert rep["hand"]["wrong_hand"] and any("Decided by the outline" in e for e in rep["hand"]["evidence"])
+    assert not rep["hand"]["wrong_hand"] and rep["hand"]["confident"] is False
+    assert any("cannot be told from the outline alone" in w for w in rep["warnings"])
     # a confident side + structure decision is: Wrong hand
     monkeypatch.setattr(cad3d, "_side_and_hand_fn", _fake_side(
         {"side": "A", "hand": "LH", "confident": True, "decided_by": "structure", "scores": [{"x": np.float64(0.5)}],
@@ -174,8 +176,9 @@ def test_text_on_the_part_is_hand_evidence(brackets, monkeypatch):
     rep = compare_cad(img, rh, twin=lh, partmap=pm_rh, tolerance_mm=2.0, focal=600.0)
     assert not rep["hand"]["wrong_hand"] and rep["hand"]["method"] == "text on the part"
     assert any("reads 'RH'" in e for e in rep["hand"]["evidence"])
-    plain = compare_cad(img, rh, twin=lh, tolerance_mm=2.0, focal=600.0)     # today's behaviour without any text
-    assert plain["hand"]["wrong_hand"] and "Wrong hand" in plain["reasons"][0]
+    plain = compare_cad(img, rh, twin=lh, tolerance_mm=2.0, focal=600.0)     # without any text: outline only
+    assert not plain["hand"]["wrong_hand"] and not any("Wrong hand" in r for r in plain["reasons"])
+    assert any("cannot be told from the outline alone" in w for w in plain["warnings"])
 
 
 def test_hand_hint_words_and_part_numbers(brackets):

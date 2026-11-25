@@ -28,6 +28,7 @@ from .detect.base import colour_word
 
 UNKNOWN_BELOW = 0.35
 HAND_MARGIN = 0.1          # a mirror pair closer than this in score: the hand is not told
+OUTLINE_ONLY = "the hand cannot be told from the outline alone"     # mirror twins have mirror outlines
 CAD_3D_MIN_FIT = 0.6       # coarse silhouette overlap a drawing needs before the 3D registration is run
 PART_REF_KEY = "part_ref"
 REF_KINDS = ["outline", "colors", "codes", "labels", "clips", "holes", "text"]
@@ -362,17 +363,31 @@ def score_entry(pm: dict[str, Any], entry: dict[str, Any]) -> tuple[float, list[
             pos.append((0.1, f"{c['holes_seen']} of {len(c['holes'])} mounting holes at their drawing positions."))
         mine = []                             # the 3D result replaces the coarse 2D silhouette fit
     if mine:
-        iou = max(mine)
-        others = [v for p, v in fits.items() if p not in (entry.get("cad_parts") or [])]
+        own = max(mine)
+        cps = entry.get("cad_parts") or []
+        # the other hand's drawing (mirror twin): its outline is this part's outline seen from the other side, so an
+        # outline-only difference between the two never decides or penalises the hand (lead decision, RUNTIME2)
+        twins = {t for p in cps for t in (pm.get("_cad_twins") or {}).get(p, [])} - set(cps)
+        twin_fit = max((fits[t] for t in twins if t in fits), default=None)
+        iou = max(own, twin_fit) if twin_fit is not None else own
+        others = [v for p, v in fits.items() if p not in cps and p not in twins]
         if iou >= 0.7:
             pos.append((min(0.6, 0.15 + 1.2 * (iou - 0.6)),
-                        f"The outline fits drawing {', '.join(entry['cad_parts'])} (silhouette overlap {iou:.2f})."))
+                        f"The outline fits drawing {', '.join(cps)} (silhouette overlap {iou:.2f}).")
+                       if iou == own else
+                       (min(0.6, 0.15 + 1.2 * (iou - 0.6)),
+                        f"The outline fits drawing {', '.join(cps)} or its other-hand twin (silhouette overlap "
+                        f"{own:.2f}, the twin {twin_fit:.2f})."))
         elif iou < 0.55:
-            neg.append((0.35, f"The outline does not fit drawing {', '.join(entry['cad_parts'])} "
+            neg.append((0.35, f"The outline does not fit drawing {', '.join(cps)} "
                               f"(silhouette overlap {iou:.2f})."))
+        if twin_fit is not None and abs(twin_fit - own) > 0.03:
+            lean = "the other hand's drawing" if twin_fit > own else f"drawing {', '.join(cps)}"
+            note = (f"The outline leans to {lean} ({max(own, twin_fit):.2f} against {min(own, twin_fit):.2f}), but "
+                    f"{OUTLINE_ONLY}: mirror twins have mirror outlines.")
+            pos.append((0.0, note))
         if others and max(others) > iou + 0.03:
-            neg.append((0.3, f"Another drawing fits the outline better ({max(others):.2f} against {iou:.2f}): "
-                             "the other hand?"))
+            neg.append((0.3, f"Another drawing fits the outline better ({max(others):.2f} against {iou:.2f})."))
     if entry.get("hole_count"):
         holes = (s.get("confident") or {}).get("hole", 0)
         if holes and abs(holes - entry["hole_count"]) <= 1:
@@ -406,6 +421,7 @@ def identify(pm: dict[str, Any], library: list[dict[str, Any]], top: int = 5, ca
     fits = cad_fits(pm, cad, parts) if cad is not None and parts else {}
     pmx = dict(pm)
     pmx["_cad_fits"] = fits
+    pmx["_cad_twins"] = {p: _pair_of(p, library)[1:] for p in parts}
     reg = None
     if image is not None and fits and max(fits.values()) >= CAD_3D_MIN_FIT:
         from .detect.cadfit import register_hands

@@ -570,6 +570,14 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
                     st.update(state="open", since=time.time(), error=None, message=None, action=None, attempts=0,
                               next_at=0.0, delay=self.KEEP_RETRY_S)
                 continue
+            job = self.ptz_job(serial)
+            if job:
+                # a PTZ job holds the camera (it opens it through borrow() when it needs it): reopening it here
+                # in the middle of the job is how lane PTZ2 saw the program's view written back mid-calibration
+                if st["state"] != "lent":
+                    st.update(state="lent", since=time.time(), error=None, action=None,
+                              message=f"in use by a PTZ job ({job})")
+                continue
             if time.monotonic() < st["next_at"]:
                 continue
             was_failing = st["state"] == "failing"
@@ -599,8 +607,38 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
         observe(self, hold)
         return self.camera_hold_status()
 
+    def set_ptz_job_probe(self, probe: Any) -> None:
+        """serial -> description of the PTZ job holding that camera, or None (replaces the built-in lookup)."""
+        self.__dict__["_ptz_job_probe"] = probe
+
+    def ptz_job(self, serial: str) -> str | None:
+        """'<kind> <job id>' of the PTZ job (calibration, panorama, focus map ...) that holds this camera now - it
+        moves it, or it is the picture camera or the moving camera of a split link - else None. Looked up in the
+        PTZ service of the app that owns this fleet (lane RUNTIME2, 2026-11-25): while a job holds a camera the
+        keeper does not reopen it and the station neither writes camera settings to it nor triggers on it."""
+        probe = self.__dict__.get("_ptz_job_probe")
+        try:
+            if probe is not None:
+                got = probe(serial)
+                return str(got) if got else None
+            from ..ptz import service as ptz_service
+            from ..ptz import split
+            for svc in list(getattr(ptz_service, "_SERVICES", {}).values()):
+                if getattr(getattr(svc, "ctx", None), "fleet", None) is not self:
+                    continue
+                for held in list(getattr(svc, "_jobs", {})):
+                    j = svc.active_job(held)
+                    if j is None:
+                        continue
+                    if held == serial or split.control_serial(svc.folder, held) == serial:
+                        return f"{j[1]} {j[0]}"
+        except Exception:  # noqa: BLE001 - a hint only: never stops the keeper or a trigger
+            log.debug("PTZ job lookup failed for %s", serial, exc_info=True)
+        return None
+
     def camera_hold_status(self) -> dict[str, dict[str, Any]]:
-        """Per bound camera: state (new / open / failing), key, since (epoch s), error, message, action, attempts."""
+        """Per bound camera: state (new / open / failing / lent), key, since (epoch s), error, message, action,
+        attempts. lent: a PTZ job holds the camera; the keeper leaves it alone until the job ends."""
         return {s: {k: v for k, v in st.items() if k not in ("next_at", "delay")}
                 for s, st in list(self._hold_state().items())}
 
