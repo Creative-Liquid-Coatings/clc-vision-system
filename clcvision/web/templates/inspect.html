@@ -1,0 +1,11 @@
+{% extends "shell.html" %}
+{% block title %}Inspect{% endblock %}
+{% block head %}{{ super() }}<link rel="stylesheet" href="/static/css/inspect.css">{% endblock %}
+{% block content %}
+<div class="page-head ins-head">
+  <div><h1>Inspect</h1><div class="muted small">Draw round a part or an area, then let the station map everything on it: codes, labels, text, clips, tabs, holes, colours, edges and surface marks. Identify the part, compare it with its drawing or make a draft program from it.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-inspect"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-inspect.js"></script>{% endblock %}

@@ -1,0 +1,372 @@
+"""Part map (Inspect workspace, 2026-11-25): everything found on a drawn area of a part, in one JSON document.
+
+    from clcvision.inspect.partmap import analyze
+    pm = analyze(image, region=[[x, y], ...], px_per_mm=None, options={"sensitivity": 0.5})
+    pm["summary"]["text"]   # "Black part, 2 clips, 1 white label with a Data Matrix (26241A63...), 3 holes"
+
+Schema ("partmap.json", INSPECT-BRIEF): {version 1, capture, region, px_per_mm, outline, features [{id F001, type,
+subtype, polygon, center, size_px, size_mm, angle, content, confidence, details}], summary, identify, timings_ms}.
+
+Pipeline (each detector timed; the stages run their detectors in parallel threads - OpenCV, zxing-cpp and the
+Tesseract process all release the GIL):
+  prepare   8-bit copies, region mask, a work copy at most 1000 px long
+  stage 1   outline (GrabCut silhouette + tabs), codes (all symbologies), labels
+  stage 2   text (labels' print, read when an OCR engine is present), holes and slots, clips and fasteners
+            (repeated structures by self-similarity), colour regions (paint names), straight edges, surface defects
+            (lane DEFECT's find_defects, when present) inside the outline minus labels and codes
+Options: kinds (subset of KINDS), sensitivity 0..1 (0.5), read_text (true), paints (catalogue entries), defect_kinds.
+"""
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+import cv2
+import numpy as np
+
+from ..scan.types import parse_region
+from .detect import blobs, codes, colors, defects, labels, outline
+from .detect.base import Scene, prepare, to_bgr8
+
+VERSION = 1
+KINDS = ("codes", "labels", "text", "outline", "holes", "clips", "colors", "edges", "defects")
+TYPE_ORDER = ("code", "label", "text", "clip", "tab", "fastener", "hole", "slot", "edge", "color", "scratch", "spot",
+              "dent", "stain", "mark", "other")
+KIND_TYPES = {"codes": {"code"}, "labels": {"label"}, "text": {"text"}, "outline": {"tab"},
+              "holes": {"hole", "slot", "mark"}, "clips": {"clip", "fastener", "mark"}, "colors": {"color"},
+              "edges": {"edge"}, "defects": {"scratch", "spot", "dent", "stain", "other"}}
+TYPE_COLOURS = {                       # BGR, overlay artifact only (the UI draws with the theme's colours)
+    "code": (40, 140, 255), "label": (245, 245, 245), "text": (200, 200, 120), "clip": (60, 220, 60),
+    "tab": (200, 160, 40), "fastener": (40, 230, 230), "hole": (255, 120, 200), "slot": (255, 80, 160),
+    "edge": (90, 200, 255), "color": (200, 120, 255), "scratch": (40, 40, 255), "spot": (40, 40, 255),
+    "dent": (40, 40, 255), "stain": (40, 40, 255), "mark": (150, 150, 150), "other": (150, 150, 150)}
+WORDS = {"code": ("code", "codes"), "label": ("label", "labels"), "text": ("text line", "text lines"),
+         "clip": ("clip", "clips"), "tab": ("tab", "tabs"), "fastener": ("fastener", "fasteners"),
+         "hole": ("hole", "holes"), "slot": ("slot", "slots"), "edge": ("straight edge", "straight edges"),
+         "scratch": ("scratch", "scratches"), "spot": ("spot", "spots"), "dent": ("dent", "dents"),
+         "stain": ("stain", "stains")}
+CONFIDENT = 0.5
+
+
+class PartMapError(ValueError):
+    """Bad picture or region."""
+
+
+def _timed(name: str, fn: Callable[[], Any], timings: dict[str, float], errors: list[str]) -> Any:
+    t = time.perf_counter()
+    try:
+        return fn()
+    except Exception as exc:  # noqa: BLE001 - one detector failing must not lose the rest of the map
+        errors.append(f"{name}: {type(exc).__name__}: {exc}"[:300])
+        return None
+    finally:
+        timings[name] = round((time.perf_counter() - t) * 1000.0, 1)
+
+
+def _region_polygon(region: Any, w: int, h: int) -> tuple[tuple[int, int, int, int], list[list[float]] | None]:
+    try:
+        reg = parse_region(region, w, h)
+    except ValueError as exc:
+        raise PartMapError(str(exc)) from exc
+    if reg.kind == "polygon":
+        return reg.box, [[round(float(x), 2), round(float(y), 2)] for x, y in reg.points]
+    if reg.kind == "rect":
+        x0, y0, x1, y1 = reg.box
+        return reg.box, [[x0, y0], [x1 - 1, y0], [x1 - 1, y1 - 1], [x0, y1 - 1]]
+    return reg.box, None
+
+
+def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = None,
+            options: dict[str, Any] | None = None, capture_id: str | None = None,
+            progress: Callable[[float, str], None] | None = None) -> dict[str, Any]:
+    """The part map of image (inside region: a polygon [[x, y], ...], {x, y, w, h} or None for the whole picture)."""
+    t0 = time.perf_counter()
+    if not isinstance(image, np.ndarray) or image.ndim not in (2, 3) or image.size == 0:
+        raise PartMapError("not a picture")
+    opts = dict(options or {})
+    kinds = set(opts.get("kinds") or KINDS) & set(KINDS)
+    if not kinds:
+        kinds = set(KINDS)
+    if px_per_mm is not None and not (px_per_mm > 0 and math.isfinite(px_per_mm)):
+        px_per_mm = None
+    h, w = image.shape[:2]
+    box, polygon = _region_polygon(region, w, h)
+    timings: dict[str, float] = {}
+    errors: list[str] = []
+    t = time.perf_counter()
+    scene = prepare(image, box, polygon, px_per_mm, opts)
+    timings["prepare"] = round((time.perf_counter() - t) * 1000.0, 1)
+    _progress(progress, 0.1, "Looking at the part: outline, codes, labels")
+    label_clips: list[dict[str, Any]] = []
+    need_mask = bool(kinds & {"outline", "holes", "clips", "colors", "defects", "edges"})
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="partmap") as pool:
+        f_seg = pool.submit(_timed, "outline", lambda: outline.segment(scene), timings, errors) if need_mask else None
+        f_codes = pool.submit(_timed, "codes", lambda: codes.detect_codes(scene), timings, errors) \
+            if kinds & {"codes", "labels", "text", "holes", "clips", "colors", "defects"} else None
+        seg = f_seg.result() if f_seg else None
+        through = None
+        outline_poly = None
+        if seg is not None:
+            part_mask, through, note = seg
+            scene.part_mask = part_mask
+            if note:
+                scene.notes.append(note)
+            if part_mask is not None:
+                outline_poly = outline.outline_of(scene, part_mask)
+        if kinds & {"labels", "text", "holes", "clips", "colors", "defects"}:     # labels need the silhouette
+            found = _timed("labels", lambda: labels.detect_labels(scene), timings, errors) or []
+            scene.labels = [f for f in found if f["type"] == "label"]
+            label_clips = [f for f in found if f["type"] == "clip"]
+        scene.codes = (f_codes.result() if f_codes else None) or []
+    labels.label_codes(scene.labels, scene.codes)
+    _progress(progress, 0.45, "Looking for clips, holes, colours, text and surface marks")
+    jobs: dict[str, Callable[[], Any]] = {}
+    if "text" in kinds and scene.labels:
+        jobs["text"] = lambda: labels.detect_text(scene)
+    if "holes" in kinds:
+        jobs["holes"] = lambda: blobs.detect_holes(scene, through)
+    if "clips" in kinds:
+        jobs["clips"] = lambda: blobs.detect_clips(scene)
+    if "outline" in kinds and scene.part_mask is not None:
+        jobs["tabs"] = lambda: outline.detect_tabs(scene, scene.part_mask)
+    if "colors" in kinds:
+        jobs["colors"] = lambda: colors.detect_colors(scene)
+    if "edges" in kinds:
+        jobs["edges"] = lambda: outline.detect_edges(scene)
+    if "defects" in kinds:
+        jobs["defects"] = lambda: defects.detect_defects(scene)
+    results: dict[str, list[dict[str, Any]]] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(6, len(jobs))), thread_name_prefix="partmap") as pool:
+        futs = {name: pool.submit(_timed, name, fn, timings, errors) for name, fn in jobs.items()}
+        for name, fut in futs.items():
+            results[name] = fut.result() or []
+    if label_clips:
+        results["clips"] = label_clips + [c for c in results.get("clips", [])
+                                          if not any(_overlaps(c, lc) for lc in label_clips)]
+    resolve_labels_and_clips(scene, results)
+    _progress(progress, 0.9, "Writing the part map")
+    feats: list[dict[str, Any]] = []
+    if "codes" in kinds:
+        feats += scene.codes
+    if "labels" in kinds:
+        feats += scene.labels
+    for name in ("text", "clips", "tabs", "holes", "edges", "colors", "defects"):
+        feats += results.get(name, [])
+    allowed = set().union(*(KIND_TYPES[k] for k in kinds))
+    feats = [f for f in feats if f["type"] in allowed]
+    feats.sort(key=lambda f: (TYPE_ORDER.index(f["type"]) if f["type"] in TYPE_ORDER else 99,
+                              round(f["center"][1] / 8.0), f["center"][0]))
+    for i, f in enumerate(feats, 1):
+        f["id"] = f"F{i:03d}"
+    pm = {"version": VERSION, "capture": capture_id, "region": polygon, "px_per_mm": px_per_mm,
+          "image_size": [int(w), int(h)],
+          "outline": [[round(float(x), 1), round(float(y), 1)] for x, y in outline_poly] if outline_poly is not None
+          else None,
+          "features": [_ordered(f) for f in feats], "summary": {}, "identify": None, "timings_ms": timings,
+          "options": {"kinds": sorted(kinds), "sensitivity": scene.sensitivity,
+                      "read_text": bool(opts.get("read_text", True))}}
+    t = time.perf_counter()
+    pm["summary"] = summarize(pm, scene, errors, kinds)
+    timings["summary"] = round((time.perf_counter() - t) * 1000.0, 1)
+    timings["total"] = round((time.perf_counter() - t0) * 1000.0, 1)
+    return pm
+
+
+def _overlaps(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return _inside(a["center"], b["polygon"]) or _inside(b["center"], a["polygon"])
+
+
+def resolve_labels_and_clips(scene: Scene, results: dict[str, list[dict[str, Any]]]) -> None:
+    """A bright "label" with look-alikes is a clip (a white metal clip passes for paper); a lone bright structure
+    on a label is the label. The text found on a dropped label goes with it."""
+    loose = [c for c in scene.codes if not c["content"] and not any(_inside(c["center"], lab["polygon"])
+                                                                    for lab in scene.labels)]
+    pairs = [c for c in loose if any(c is not d and 1 / 1.5 <= (c["size_px"][0] * c["size_px"][1]) /
+                                     max(1.0, d["size_px"][0] * d["size_px"][1]) <= 1.5 for d in loose)]
+    for c in pairs:                   # look-alike busy spots off any label: clip retainers, not codes
+        c["type"], c["subtype"] = "clip", "repeated"
+        c["confidence"] = 0.6
+        c["details"] = {"group": "C1", "group_size": len(pairs),
+                        "note": "A pair of look-alike textured spots off the labels: clips or retainers."}
+    if pairs:
+        scene.codes[:] = [c for c in scene.codes if c not in pairs]
+        results["clips"] = pairs + [c for c in results.get("clips", []) if not any(_overlaps(c, p) for p in pairs)]
+    clips = results.get("clips", [])
+    repeated = [c for c in clips if c["details"].get("group")]
+    dropped = [lab for lab in scene.labels if any(_overlaps(lab, c) for c in repeated)
+               and not any(c["content"] for c in scene.codes if _inside(c["center"], lab["polygon"]))]
+    if dropped:
+        scene.labels[:] = [lab for lab in scene.labels if lab not in dropped]
+        results["text"] = [t for t in results.get("text", []) if not any(_inside(t["center"], lab["polygon"])
+                                                                          for lab in dropped)]
+    results["clips"] = [c for c in clips if c["details"].get("group")
+                        or not any(_overlaps(c, lab) for lab in scene.labels)]
+
+
+def _ordered(f: dict[str, Any]) -> dict[str, Any]:
+    keys = ("id", "type", "subtype", "polygon", "center", "size_px", "size_mm", "angle", "content", "confidence",
+            "details")
+    return {k: f.get(k) for k in keys}
+
+
+def _progress(cb: Callable[[float, str], None] | None, fraction: float, text: str) -> None:
+    if cb is not None:
+        cb(fraction, text)
+
+
+def _short(text: str | None, n: int = 8) -> str:
+    t = str(text or "")
+    return t if len(t) <= n + 3 else t[:n] + "..."
+
+
+def _count(n: int, kind: str) -> str:
+    one, many = WORDS.get(kind, (kind, kind + "s"))
+    return f"{n} {one if n == 1 else many}"
+
+
+def summarize(pm: dict[str, Any], scene: Scene | None, errors: list[str], kinds: set[str]) -> dict[str, Any]:
+    feats = pm["features"]
+    by: dict[str, list[dict[str, Any]]] = {}
+    for f in feats:
+        by.setdefault(f["type"], []).append(f)
+    counts = {k: len(v) for k, v in by.items()}
+    confident = {k: len([f for f in v if f["confidence"] >= CONFIDENT]) for k, v in by.items()}
+    parts: list[str] = []
+    hints: list[str] = []
+    main = next((f for f in by.get("color", []) if f["details"].get("main")), None)
+    colour = None
+    if main is not None:
+        paint = main["details"].get("paint")
+        colour = {"word": main["details"].get("word"), "lab": main["details"].get("lab"),
+                  "hex": main["details"].get("hex"), "paint": paint, "content": main["content"]}
+        if paint and paint.get("taught"):
+            parts.append(f"{paint['name']} part")
+        else:
+            parts.append(f"{str(main['details'].get('word') or 'unknown').capitalize()} part")
+    else:
+        parts.append("Part")
+    clips = [f for f in by.get("clip", []) if f["subtype"] == "repeated"]
+    if clips:
+        parts.append(_count(len(clips), "clip"))
+    possible = [f for f in by.get("clip", []) if f["subtype"] == "possible"]
+    if possible:
+        parts.append(f"{len(possible)} possible {'clip' if len(possible) == 1 else 'clips'}")
+    if confident.get("tab"):
+        parts.append(_count(confident["tab"], "tab"))
+    read_codes = [f for f in by.get("code", []) if f["content"]]
+    unread = [f for f in by.get("code", []) if not f["content"]]
+    on_labels: set[str] = set()
+    plain: dict[str, int] = {}
+    for lab in by.get("label", []):
+        paper = lab["details"].get("paper") or "paper"
+        cs = [c for c in read_codes if _inside(c["center"], lab["polygon"])]
+        if cs:
+            on_labels.update(c["id"] for c in cs)
+            parts.append(f"1 {paper} label with a {_fmt(cs[0]['subtype'])} ({_short(cs[0]['content'])})")
+        else:
+            plain[paper] = plain.get(paper, 0) + 1
+    if plain:
+        n = sum(plain.values())
+        if len(plain) == 1:
+            paper, k = next(iter(plain.items()))
+            parts.append(f"{k} {paper} {'label' if k == 1 else 'labels'}")
+        else:
+            parts.append(f"{n} labels (" + ", ".join(f"{k} {p}" for p, k in sorted(plain.items(), key=lambda t: -t[1]))
+                         + ")")
+    loose = [c for c in read_codes if c["id"] not in on_labels]
+    for c in loose:
+        parts.append(f"a {_fmt(c['subtype'])} ({_short(c['content'])})")
+    if unread:
+        parts.append(f"{len(unread)} code-like {'spot' if len(unread) == 1 else 'spots'} not readable here")
+        hints.append("A code is visible but too small or blurred to read in this picture: use Deep inspect (PTZ "
+                     "camera) or a closer picture; codes read reliably from about 4 px per module.")
+    for kind in ("fastener", "hole", "slot"):
+        if confident.get(kind):
+            parts.append(_count(confident[kind], kind))
+    if "defects" in kinds:
+        if defects.available():
+            found = [k for k in ("scratch", "spot", "dent", "stain") if by.get(k)]
+            parts.append(", ".join(_count(len(by[k]), k) for k in found) if found else "no scratches found")
+        else:
+            hints.append("The surface check (scratches, spots, dents, stains) is not available in this build.")
+    text_lines = by.get("text", [])
+    if any(not t["content"] for t in text_lines):
+        note = next((t["details"].get("note") for t in text_lines if not t["content"]), "")
+        hints.append(note or "Text found, not read.")
+    weak = [c for c in read_codes if (c["details"].get("module_px") or 99) < 3.0]
+    if weak:
+        hints.append(f"The {_fmt(weak[0]['subtype'])} read at {weak[0]['details']['module_px']:.1f} px per module: "
+                     "marginal. Frame it at 4 px per module or more before making a program from it.")
+    if not pm.get("px_per_mm"):
+        hints.append("Sizes are in pixels: set the picture's scale (px per mm) to get millimetres.")
+    part = None
+    if pm.get("outline"):
+        poly = np.asarray(pm["outline"], np.float32)
+        (_, _), (rw, rh), _ = cv2.minAreaRect(poly)
+        ppm = pm.get("px_per_mm")
+        part = {"area_px": round(float(cv2.contourArea(poly)), 1), "size_px": [round(max(rw, rh), 1),
+                                                                             round(min(rw, rh), 1)],
+                "size_mm": [round(max(rw, rh) / ppm, 1), round(min(rw, rh) / ppm, 1)] if ppm else None,
+                "shape": outline.shape_descriptor(poly)}
+    part_numbers: list[str] = []
+    for c in read_codes:
+        for p in (c["details"].get("parsed") or {}).get("part_numbers") or []:
+            if p not in part_numbers:
+                part_numbers.append(p)
+    texts = [t["content"] for t in text_lines if t["content"]]
+    for t in texts:
+        for p in codes.parse_code(t).get("part_numbers", []):
+            if p not in part_numbers:
+                part_numbers.append(p)
+    return {"text": ", ".join(parts), "counts": counts, "confident": confident, "part_colour": colour, "part": part,
+            "codes": [c["content"] for c in read_codes], "texts": texts[:40], "part_numbers": part_numbers[:20],
+            "hints": hints, "notes": list(scene.notes) if scene else [], "errors": errors,
+            "surface_check": defects.available()}
+
+
+def _fmt(name: str | None) -> str:
+    return {"DataMatrix": "Data Matrix", "QRCode": "QR code", "MicroQRCode": "Micro QR code", "Code128": "Code 128",
+            "Code39": "Code 39", "Code93": "Code 93", "EAN13": "EAN-13", "EAN8": "EAN-8", "UPCA": "UPC-A",
+            "UPCE": "UPC-E", "PDF417": "PDF417", "Aztec": "Aztec code"}.get(str(name or ""), str(name or "code"))
+
+
+def _inside(pt: Any, poly: Any) -> bool:
+    p = np.asarray(poly, np.float32)
+    return p.shape[0] >= 3 and cv2.pointPolygonTest(p, (float(pt[0]), float(pt[1])), False) >= 0
+
+
+# ------------------------------------------------------------------------------------------------ overlay
+def render_overlay(image: np.ndarray, pm: dict[str, Any], max_side: int = 4000) -> np.ndarray:
+    """The picture with the region, the outline and every feature drawn in its type colour, ids labelled."""
+    canvas = to_bgr8(image).copy()
+    h, w = canvas.shape[:2]
+    k = min(1.0, max_side / float(max(h, w)))
+    if k < 1.0:
+        canvas = cv2.resize(canvas, (int(round(w * k)), int(round(h * k))), interpolation=cv2.INTER_AREA)
+    canvas = (canvas.astype(np.float32) * 0.75).astype(np.uint8)
+    thick = max(1, int(round(max(canvas.shape[:2]) / 900.0)))
+    font = max(0.4, max(canvas.shape[:2]) / 2400.0)
+
+    def pts(poly: Any) -> np.ndarray:
+        return np.round(np.asarray(poly, np.float64) * k).astype(np.int32)
+
+    if pm.get("region"):
+        cv2.polylines(canvas, [pts(pm["region"])], True, (255, 255, 255), thick, cv2.LINE_AA)
+    if pm.get("outline"):
+        cv2.polylines(canvas, [pts(pm["outline"])], True, (80, 220, 255), thick + 1, cv2.LINE_AA)
+    for f in pm.get("features", []):
+        col = TYPE_COLOURS.get(f["type"], (180, 180, 180))
+        p = pts(f["polygon"])
+        if f["type"] == "color":
+            cv2.polylines(canvas, [p], True, col, thick, cv2.LINE_AA)
+            continue
+        if len(p) == 2:
+            cv2.line(canvas, tuple(p[0]), tuple(p[1]), col, thick + 1, cv2.LINE_AA)
+        else:
+            cv2.polylines(canvas, [p], True, col, thick + (1 if f["confidence"] >= CONFIDENT else 0), cv2.LINE_AA)
+        x, y = int(p[:, 0].min()), int(p[:, 1].min()) - 3
+        cv2.putText(canvas, f["id"], (x, max(10, y)), cv2.FONT_HERSHEY_SIMPLEX, font, col, thick, cv2.LINE_AA)
+    return canvas
