@@ -53,6 +53,10 @@ from .gvcp import (
     packetresend_payload,
 )
 from .gvsp import DEFAULT_RCVBUF, Block, StreamReceiver, block_newer, next_block
+from .pacing import Pacer, plan
+
+# stream_options read by the camera itself (the rest go to the GVSP receiver)
+DEVICE_OPTIONS = frozenset({"force_resend", "no_resend", "pacing", "auto_packet", "mtu", "speed_mbps", "live_fps"})
 from .pixels import payload_bytes
 
 MODES = ("software", "single", "hardware", "freerun")
@@ -141,6 +145,10 @@ class GigECamera:
         self._keepalive: threading.Thread | None = None
         self.keepalive_reads = 0
         self.opened_at = 0.0
+        self.pacer = Pacer()                     # automatic packet delay (pacing.py, lane CAM2)
+        self.pacing: dict[str, Any] = {}
+        self.link: dict[str, Any] | None = None
+        self.packet_note = ""
 
     # ------------------------------------------------------------------------------------- open / close
     @property
@@ -257,8 +265,8 @@ class GigECamera:
         dev = self.device
         host_ip = dev.interface_ip if dev.interface_ip and not dev.interface_ip.startswith("0.") else "0.0.0.0"
         resend = self._resend if (self.capability & CAP_PACKETRESEND or self.stream_options.get("force_resend")) \
-            else None
-        opts = {k: v for k, v in self.stream_options.items() if k != "force_resend"}
+            and not self.stream_options.get("no_resend") else None
+        opts = {k: v for k, v in self.stream_options.items() if k not in DEVICE_OPTIONS}
         self.receiver = StreamReceiver(host_ip, rcvbuf=self.rcvbuf, resend=resend, **opts).start()
         dest = host_ip if host_ip != "0.0.0.0" else (self.client.local_address[0])
         self.client.write_reg(Reg.SCDA0, int(ipaddress.IPv4Address(dest)))
@@ -269,6 +277,80 @@ class GigECamera:
         except (GvcpError, TimeoutError):
             self.scsp = 0
         self.open_pinhole()
+        self._auto_packet_size()
+
+    # ------------------------------------------------------------------------------------- link, packet size, pacing
+    def link_facts(self) -> dict[str, Any]:
+        """Name, MTU and speed of the PC network card that reaches the camera (read-only; cached per open)."""
+        if self.link is None:
+            facts: dict[str, Any] = {}
+            try:
+                from . import netif
+                nif = next((n for n in netif.ipv4_interfaces() if n.ip and n.ip == self.device.interface_ip), None)
+                if nif is not None:
+                    facts = {"interface": nif.name, "description": nif.description, "mtu": nif.mtu,
+                             "speed_mbps": int(nif.speed_bps // 1_000_000) if nif.speed_bps else None}
+            except Exception:  # noqa: BLE001 - facts only
+                facts = {}
+            for key in ("mtu", "speed_mbps"):
+                if self.stream_options.get(key):
+                    facts[key] = int(self.stream_options[key])
+            self.link = facts
+        return self.link
+
+    def _auto_packet_size(self) -> None:
+        """Largest packet the PC's network card already carries (read-only check of its MTU, then the camera's own
+        test packet with "don't fragment"): 1500 instead of 1440 on a standard card (4 % fewer packets), 9000 when IT
+        has enabled Jumbo Packet. Nothing changes when the test packet does not arrive."""
+        if not self.stream_options.get("auto_packet", True):
+            return
+        mtu = int(self.link_facts().get("mtu") or 0)
+        candidate = min(mtu, 9000) & ~3
+        if candidate <= self.packet_size:
+            return
+        try:
+            if self.test_packet_size(candidate):
+                before = self.packet_size
+                self.set_packet_size(candidate)
+                self.packet_note = f"packet size {before} -> {self.packet_size} (network card MTU {mtu})"
+            else:
+                self.packet_note = f"a {candidate}-byte test packet did not arrive: packet size stays {self.packet_size}"
+        except Exception as exc:  # noqa: BLE001 - keep the safe default
+            self.packet_note = f"packet size test failed ({exc}): stays {self.packet_size}"
+
+    def _tick_hz(self) -> float | None:
+        nodes = self.nodes
+        value = nodes.try_read("GevTimestampTickFrequency") if nodes is not None else None
+        if isinstance(value, (int, float)) and value > 0:
+            return float(value)
+        try:
+            high, low = self._client().read_regs([0x093C, 0x0940])
+            return float((high << 32) | low) or None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _apply_pacing(self, payload: int) -> None:
+        """Write the automatic inter-packet delay (GevSCPD) before acquisition starts (pacing.py). A profile that sets
+        GevSCPD keeps its own value; stream option pacing="off" leaves the camera as it is."""
+        if "GevSCPD" in self.requested:
+            self.pacer.locked = True
+            self.pacing = {"mode": "profile", "ticks": self.requested.get("GevSCPD")}
+            return
+        self.pacer.locked = False
+        if str(self.stream_options.get("pacing", "auto")).lower() == "off":
+            self.pacing = {"mode": "off"}
+            return
+        p = plan(link_mbps=self.link_facts().get("speed_mbps"), packet_size=self.packet_size, payload_size=payload,
+                 tick_hz=self._tick_hz(), rcvbuf=self.receiver.rcvbuf if self.receiver else None,
+                 share=self.pacer.share)
+        if p["ticks"] is not None:
+            try:
+                self._client().write_reg(Reg.SCPD0, int(p["ticks"]))
+                p["written"] = int(self._client().read_reg(Reg.SCPD0))
+            except (GvcpError, TimeoutError) as exc:
+                p["error"] = f"GevSCPD not written: {exc}"
+        self.pacer.last_plan = p
+        self.pacing = self.pacer.view()
 
     def open_pinhole(self) -> bool:
         """Send one small datagram from the stream socket to the camera's stream source port (firewall state)."""
@@ -450,7 +532,9 @@ class GigECamera:
         mode = self._choose_mode()
         self._configure_mode(mode)
         self.mode = mode
-        receiver.configure(self._payload_size(), self.packet_size)
+        payload = self._payload_size()
+        receiver.configure(payload, self.packet_size)
+        self._apply_pacing(payload)
         receiver.new_acquisition()
         if n.available("TLParamsLocked"):
             n.try_write("TLParamsLocked", 1)
@@ -571,5 +655,9 @@ class GigECamera:
                     self._last_block = block.block_id
                 else:
                     self._expect = next_block(block.block_id, block.extended)
+                if self.pacer.observe(complete=block.complete, packets=block.total_packets,
+                                      recovered=block.resent_received, missing=block.missing_packets):
+                    self._restart = True         # new packet delay: written when acquisition starts again
+                    self.pacing = self.pacer.view()
             return GrabOutcome(block=block, mode=mode, grab_ms=(time.perf_counter() - t0) * 1000.0, marker=marker,
                                stale_dropped=stale, in_progress=in_progress, sequence_gap=gap)

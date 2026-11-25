@@ -159,6 +159,8 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
         apply_sites(scene, results, scene.options["clip_sites"])
     if results.get("defects"):
         results["defects"] = clear_surface(results["defects"], results, scene.options.get("clip_sites"))
+        if not scene.options.get("surface_reference"):
+            mark_unjudged(results["defects"])
     _progress(progress, 0.9, "Writing the part map")
     feats: list[dict[str, Any]] = []
     if "codes" in kinds:
@@ -242,6 +244,26 @@ def apply_sites(scene: Scene, results: dict[str, list[dict[str, Any]]], sites: A
             c["details"]["note"] = "Looks like a clip but is not at a clip site of the drawing."
 
 
+POSSIBLE_NOTE = "possible mark - not judged (teach a good-part reference to judge surfaces)"
+DEFECT_TYPES = ("scratch", "spot", "dent", "stain", "other")
+
+
+def mark_unjudged(found: list[dict[str, Any]]) -> None:
+    """Without a taught good-part reference the surface check cannot tell a scratch from the grain, gloss or texture
+    of the part (lane MAP2: 29-45 marks on every real frame of glossy, textured parts). Such marks are shown as
+    possible marks, not judged, and stay out of the summary's findings (lane CAM2)."""
+    for f in found:
+        d = f.setdefault("details", {})
+        if d.get("note"):
+            d["finding"] = d["note"]
+        d["judged"] = False
+        d["note"] = POSSIBLE_NOTE
+
+
+def _unjudged(f: dict[str, Any]) -> bool:
+    return f.get("type") in DEFECT_TYPES and (f.get("details") or {}).get("judged") is False
+
+
 def clear_surface(found: list[dict[str, Any]], results: dict[str, list[dict[str, Any]]],
                   sites: Any = None) -> list[dict[str, Any]]:
     """Surface marks that lie on a hole, slot, clip, fastener or tab (grown by a third), or at a drawing clip site,
@@ -317,8 +339,12 @@ def summarize(pm: dict[str, Any], scene: Scene | None, errors: list[str], kinds:
     by: dict[str, list[dict[str, Any]]] = {}
     for f in feats:
         by.setdefault(f["type"], []).append(f)
-    counts = {k: len(v) for k, v in by.items()}
-    confident = {k: len([f for f in v if f["confidence"] >= CONFIDENT]) for k, v in by.items()}
+    possible_marks = [f for f in feats if _unjudged(f)]
+    counts = {k: len([f for f in v if not _unjudged(f)]) for k, v in by.items()}
+    counts = {k: n for k, n in counts.items() if n}
+    if possible_marks:
+        counts["possible_marks"] = len(possible_marks)
+    confident = {k: len([f for f in v if f["confidence"] >= CONFIDENT and not _unjudged(f)]) for k, v in by.items()}
     parts: list[str] = []
     hints: list[str] = []
     main = next((f for f in by.get("color", []) if f["details"].get("main")), None)
@@ -373,8 +399,18 @@ def summarize(pm: dict[str, Any], scene: Scene | None, errors: list[str], kinds:
             parts.append(_count(confident[kind], kind))
     if "defects" in kinds:
         if defects.available():
-            found = [k for k in ("scratch", "spot", "dent", "stain") if by.get(k)]
-            parts.append(", ".join(_count(len(by[k]), k) for k in found) if found else "no scratches found")
+            judged = {k: [f for f in by.get(k, []) if not _unjudged(f)] for k in ("scratch", "spot", "dent", "stain")}
+            found = [k for k, v in judged.items() if v]
+            if found:
+                parts.append(", ".join(_count(len(judged[k]), k) for k in found))
+            elif possible_marks:
+                parts.append("surface not judged")
+            else:
+                parts.append("no scratches found")
+            if possible_marks:
+                n = len(possible_marks)
+                hints.append(f"{n} possible surface {'mark' if n == 1 else 'marks'} - not judged (teach a good-part "
+                             "reference to judge surfaces).")
         else:
             hints.append("The surface check (scratches, spots, dents, stains) is not available in this build.")
     text_lines = by.get("text", [])
