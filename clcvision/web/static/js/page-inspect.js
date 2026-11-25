@@ -14,10 +14,14 @@ const KINDS = [["codes", "Codes"], ["labels", "Labels"], ["text", "Text"], ["out
 const TABS = [["look", "Look for"], ["deep", "Deep inspect"], ["results", "Results"], ["identify", "Identify"], ["drawing", "Drawing"],
   ["program", "Make program"]];
 const TYPE_VAR = { code: "--accent", label: "--text", text: "--muted", clip: "--ok", tab: "--info", fastener: "--warn", hole: "--fault",
-  slot: "--fault", edge: "--link", color: "--faint", scratch: "--ng", spot: "--ng", dent: "--ng", stain: "--ng", mark: "--idle", other: "--idle" };
+  slot: "--fault", edge: "--link", color: "--faint", scratch: "--ng", spot: "--ng", dent: "--ng", stain: "--ng", mark: "--idle", other: "--idle",
+  possible: "--idle" };
 const TYPE_WORD = { code: "Codes", label: "Labels", text: "Text", clip: "Clips", tab: "Tabs", fastener: "Fasteners", hole: "Holes", slot: "Slots",
-  edge: "Straight edges", color: "Colour regions", scratch: "Scratches", spot: "Spots", dent: "Dents", stain: "Stains", mark: "Other marks", other: "Other" };
+  edge: "Straight edges", color: "Colour regions", scratch: "Scratches", spot: "Spots", dent: "Dents", stain: "Stains", mark: "Other marks", other: "Other",
+  possible: "Possible marks - not judged" };
 const ORDER = Object.keys(TYPE_WORD);
+// lane CAM2: surface marks found without a taught good-part reference are possible marks, not judged (grey, own group)
+const groupOf = (f) => (f.details && f.details.judged === false ? "possible" : f.type);
 const qs = new URLSearchParams(location.search);
 const S = { caps: [], cameras: [], ptz: null, history: [], cap: null, img: null, imgScale: 1, poly: [], closed: false, mode: "pan",
   view: { k: 1, x: 0, y: 0 }, pm: null, sel: null, hidden: new Set(["mark", "edge", "color"]), tab: qs.get("tab") || "look",
@@ -144,9 +148,9 @@ function draw() {
   if (S.pm) {
     if (S.pm.outline && !S.hidden.has("outline")) { g.lineWidth = 2; g.strokeStyle = cssVar("--warn"); g.setLineDash([6, 4]); path(S.pm.outline, true); g.stroke(); g.setLineDash([]); }
     for (const f of S.pm.features) {
-      if (S.hidden.has(f.type) && S.sel !== f.id) continue;
+      if (S.hidden.has(groupOf(f)) && S.sel !== f.id) continue;
       const sel = S.sel === f.id; g.lineWidth = sel ? 3 : (f.confidence >= 0.5 ? 2 : 1);
-      g.strokeStyle = sel ? cssVar("--focus") : colourOf(f.type);
+      g.strokeStyle = sel ? cssVar("--focus") : colourOf(groupOf(f));
       path(f.polygon, f.polygon.length > 2); g.stroke();
       if (sel || S.view.k > 0.35) { const q = toScreen(f.polygon[0]); g.font = "11px " + cssVar("--font"); g.fillStyle = g.strokeStyle; g.fillText(f.id, q[0] + 2, q[1] - 3); }
     }
@@ -393,7 +397,7 @@ function resultsTab() {
   if (!S.pm) return el("div", { class: "ins-note" }, S.cap ? "Not analysed yet: draw the area and press Analyse." : "Pick a picture first.");
   const s = S.pm.summary || {};
   const groups = {};
-  for (const f of S.pm.features) (groups[f.type] = groups[f.type] || []).push(f);
+  for (const f of S.pm.features) (groups[groupOf(f)] = groups[groupOf(f)] || []).push(f);
   const t = S.pm.timings_ms || {};
   const timing = Object.entries(t).filter(([k]) => k !== "total").sort((a, b) => b[1] - a[1]).map(([k, v]) => k + " " + Math.round(v)).join(" - ");
   const selF = S.sel && S.pm.features.find((x) => x.id === S.sel);

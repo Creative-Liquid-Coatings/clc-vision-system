@@ -20,8 +20,10 @@ from __future__ import annotations
 
 import collections
 import logging
+import select
 import socket
 import struct
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -62,6 +64,22 @@ def next_block(a: int, extended: bool = False) -> int:
     if extended:
         return a + 1
     return 1 if a >= 0xFFFF else a + 1
+
+
+def raise_thread_priority() -> bool:
+    """Run the calling thread (the GVSP receive thread) above normal priority. Only this thread of this program
+    changes; nothing in Windows is configured. On a PC busy with other programs the receive thread then still empties
+    the socket while the frame arrives (the camera of record cannot send lost packets again)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentThread.restype = ctypes.c_void_p
+        k32.SetThreadPriority.argtypes = (ctypes.c_void_p, ctypes.c_int)
+        return bool(k32.SetThreadPriority(k32.GetCurrentThread(), 2))       # THREAD_PRIORITY_HIGHEST
+    except Exception:  # noqa: BLE001 - priority is an optimisation only
+        return False
 
 
 # --------------------------------------------------------------------------------------------- codec
@@ -173,6 +191,9 @@ class _Active:
         "extended",
         "first_t",
         "gap",
+        "gap_rounds",
+        "gap_t",
+        "count_at_request",
         "got",
         "last_request",
         "last_t",
@@ -183,6 +204,8 @@ class _Active:
         "n_hint",
         "n_max",
         "overflow",
+        "recovered",
+        "req_upto",
         "requested",
         "resent",
         "rounds",
@@ -208,9 +231,14 @@ class _Active:
         self.first_t = now
         self.last_t = now
         self.gap = False
+        self.gap_t = now
+        self.count_at_request = 0
+        self.gap_rounds = 0
         self.rounds = 0
         self.last_request = 0.0
         self.requested = 0
+        self.req_upto = -1            # mid-frame gap requests already cover packet ids up to here (asked once each)
+        self.recovered = 0
         self.resent = 0
         self.unavailable = 0
         self.data_bytes = 0
@@ -222,12 +250,12 @@ class _Active:
             return self.n_data + 1
         return (self.n_hint if self.n_hint is not None else self.n_max) + 1
 
-    def missing(self, upto: int) -> list[tuple[int, int]]:
-        """Ranges of packet ids < = upto not yet received (unavailable ones are marked 2 and skipped)."""
+    def missing(self, upto: int, start: int = 0) -> list[tuple[int, int]]:
+        """Ranges of packet ids start..upto not yet received (unavailable ones are marked 2 and skipped)."""
         ranges: list[tuple[int, int]] = []
         got = self.got
         end = min(upto, len(got) - 1)
-        pos = 0
+        pos = max(0, start)
         while pos <= end:
             start = got.find(0, pos, end + 1)
             if start < 0:
@@ -253,6 +281,7 @@ class StreamStats:
     resend_requests: int = 0
     resend_packets_requested: int = 0
     resent_received: int = 0
+    recovered_packets: int = 0
     unavailable: int = 0
     late_packets: int = 0
     foreign_packets: int = 0
@@ -272,8 +301,14 @@ class StreamStats:
         camera (Cognex CIC, 12 MP, 2026-11-25) showed 151 requested / 0 resent / 0 missing in 5 frames: counting
         requests reported 0.35 % "loss" on a perfect link. Requests are reported as resend_request_percent."""
         total = self.packets + self.missing_packets
-        lost = min(self.resend_packets_requested, self.resent_received) + self.missing_packets
+        lost = min(self.resend_packets_requested, self.resent_received + self.recovered_packets) + self.missing_packets
         return round(100.0 * lost / total, 3) if total else 0.0
+
+    def recovered_percent(self) -> float:
+        """Packets that came only after this PC asked again, in % of all packets (lane CAM2: the Cognex CIC re-sends
+        with a plain status, not the PACKET_RESEND status, so resent_received stays 0 for it)."""
+        total = self.packets + self.missing_packets
+        return round(100.0 * (self.resent_received + self.recovered_packets) / total, 3) if total else 0.0
 
     def resend_request_percent(self) -> float:
         """Packets this PC asked the camera to send again (reordered or lost), in % of all packets."""
@@ -284,6 +319,7 @@ class StreamStats:
         d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k != "started"}
         d["loss_percent"] = self.loss_percent()
         d["resend_request_percent"] = self.resend_request_percent()
+        d["recovered_percent"] = self.recovered_percent()
         return d
 
 
@@ -296,7 +332,8 @@ class StreamReceiver:
     def __init__(self, local_ip: str = "0.0.0.0", *, port: int = 0, rcvbuf: int = DEFAULT_RCVBUF,
                  resend: ResendFn | None = None, packet_timeout_s: float = 0.02, resend_holdoff_s: float = 0.002,
                  resend_interval_s: float = 0.025, max_resend_rounds: int = 4, block_timeout_s: float = 0.4,
-                 keep_blocks: int = 8) -> None:
+                 keep_blocks: int = 8, gap_requests: bool = False, max_tail_rounds: int = 20,
+                 round_packets: int = 1024) -> None:
         self.local_ip = local_ip
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -312,6 +349,12 @@ class StreamReceiver:
         self.resend_interval_s = resend_interval_s
         self.max_resend_rounds = max_resend_rounds
         self.block_timeout_s = block_timeout_s
+        # lane CAM2: no requests while the frame is still arriving (on the real Cognex they doubled the inbound load
+        # exactly when the network card was dropping packets); after the frame, rounds of at most round_packets go on
+        # while each round brings packets back (at least max_resend_rounds, at most max_tail_rounds)
+        self.gap_requests = bool(gap_requests)
+        self.max_tail_rounds = max(int(max_tail_rounds), int(max_resend_rounds))
+        self.round_packets = max(1, int(round_packets))
         self.stats = StreamStats()
         self._payload_size = 0
         self._packet_size = 0
@@ -330,6 +373,8 @@ class StreamReceiver:
         self.last_packet_t = 0.0
         self.source: tuple[str, int] | None = None
         self._reset_ids = False
+        self.priority_raised = False
+        self.resend_ignored = False       # set when a camera never answers resend requests (see _finish)
 
     # -- control ----------------------------------------------------------------------------------
     def configure(self, payload_size: int, packet_size: int) -> None:
@@ -433,46 +478,66 @@ class StreamReceiver:
 
     # -- receive loop -------------------------------------------------------------------------------
     def _run(self) -> None:
+        """Drain the socket without a timeout per packet (non-blocking recv, select only when it is empty).
+
+        Lane CAM2 (real Cognex CIC, 12 MP = 8755 packets, 2026-11-25): with a busy PC the thread fell behind the wire
+        (transfer 240-330 ms for a 100 ms burst) and the old loop judged blocks while their packets were still waiting
+        in the socket buffer: gap requests used up the resend rounds and the block was finished "incomplete" mid-frame
+        (thousands of late packets afterwards; 11 of 30 pictures lost on an idle PC, 24 of 30 loaded). Now a block is
+        only judged incomplete when the socket is empty (everything that arrived has been placed) and its data stopped
+        coming, and the thread runs at raised priority so other work on the PC does not starve it."""
+        self.priority_raised = raise_thread_priority()
         sock = self._sock
+        try:
+            sock.setblocking(False)
+        except OSError:
+            return
         buf = bytearray(65536)
         view = memoryview(buf)
         recv_into = sock.recvfrom_into
-        timeout = 0.05
-        sock.settimeout(timeout)
-        last_tick = time.perf_counter()
+        perf = time.perf_counter
+        packet = self._packet
+        tick = self._tick
+        wait = select.select
+        stats = self.stats
+        last_tick = perf()
+        src: Any = None
         while self._running:
-            want = 0.002 if self._active else 0.05
-            if want != timeout:
-                timeout = want
-                try:
-                    sock.settimeout(timeout)
-                except OSError:
-                    break
             try:
                 n, addr = recv_into(buf)
-            except TimeoutError:
-                n = 0
+            except BlockingIOError:
+                now = perf()
+                tick(now, True)               # the socket is empty: gaps are real now
+                last_tick = now
+                try:
+                    wait((sock,), (), (), 0.002 if self._active else 0.05)
+                except (OSError, ValueError):
+                    if not self._running:
+                        break
+                    time.sleep(0.002)
+                continue
             except ConnectionResetError:
                 continue
             except OSError:
                 break
-            now = time.perf_counter()
-            if n:
-                self.last_packet_t = now
+            now = perf()
+            self.last_packet_t = now
+            if addr != src:
+                src = addr
                 self.source = (str(addr[0]), int(addr[1]))
-                if self._test_mode:
-                    self._test_len = n
-                    self.stats.test_packets += 1
-                    self._test_event.set()
-                    self._test_mode = False
-                    continue
-                try:
-                    self._packet(view, n, now)
-                except (struct.error, ValueError, IndexError):
-                    self.stats.foreign_packets += 1
-            if now - last_tick >= 0.002:
+            if self._test_mode:
+                self._test_len = n
+                stats.test_packets += 1
+                self._test_event.set()
+                self._test_mode = False
+                continue
+            try:
+                packet(view, n, now)
+            except (struct.error, ValueError, IndexError):
+                stats.foreign_packets += 1
+            if now - last_tick >= 0.005:
                 last_tick = now
-                self._tick(now)
+                tick(now, False)              # packets still queued: early gap requests only, never give up
         with self._cond:
             self._running = False
             self._cond.notify_all()
@@ -530,8 +595,12 @@ class StreamReceiver:
         if status == STATUS_RESEND:
             blk.resent += 1
             stats.resent_received += 1
-        if pid > blk.max_pid + 1:
+        elif pid <= blk.req_upto or (blk.rounds and pid < blk.max_pid):
+            blk.recovered += 1                 # a packet this PC asked for again (camera resent it or it came late)
+            stats.recovered_packets += 1
+        if pid > blk.max_pid + 1 and not blk.gap:
             blk.gap = True
+            blk.gap_t = now
         blk.max_pid = max(blk.max_pid, pid)
         if fmt == FMT_PAYLOAD:
             size = n - hl
@@ -562,44 +631,77 @@ class StreamReceiver:
         if blk.n_data is not None and blk.leader is not None and blk.trailer_y is not None and blk.complete():
             self._finish(blk, True, now)
 
-    def _tick(self, now: float) -> None:
+    def _tick(self, now: float, drained: bool = True) -> None:
+        """Finish complete blocks; ask for missing packets; judge a block incomplete only when drained (the socket is
+        empty) and its data stopped: packets still waiting in the socket buffer are never counted as lost."""
         if not self._active:
             return
+        resend = None if self.resend_ignored else self.resend
         for blk in list(self._active.values()):
             if blk.complete():
                 self._finish(blk, True, now)
                 continue
+            if not drained:
+                if resend is None or not self.gap_requests or not blk.gap \
+                        or blk.gap_rounds >= 2 * self.max_resend_rounds \
+                        or now - blk.gap_t < self.resend_holdoff_s or now - blk.last_request < self.resend_interval_s:
+                    continue
+                self._request(blk, blk.max_pid - 1 if blk.max_pid > 0 else 0, now, tail=False)
+                continue
             idle = now - blk.last_t
-            if idle >= self.block_timeout_s or (blk.rounds >= self.max_resend_rounds
-                                                and now - blk.last_request >= max(self.resend_interval_s * 2,
-                                                                                  self.packet_timeout_s)):
+            if idle >= self.block_timeout_s:
                 self._finish(blk, False, now)
                 continue
-            if self.resend is None or blk.rounds >= self.max_resend_rounds:
+            more = blk.rounds < self.max_resend_rounds or \
+                (blk.rounds < self.max_tail_rounds and blk.data_bytes > blk.count_at_request)
+            exhausted = resend is None or not more
+            quiet = idle >= self.packet_timeout_s and \
+                now - blk.last_request >= max(self.resend_interval_s * 2, self.packet_timeout_s)
+            if exhausted and quiet and (blk.n_data is not None or blk.rounds >= self.max_resend_rounds):
+                self._finish(blk, False, now)
                 continue
-            if now - blk.last_request < self.resend_interval_s:
+            if resend is None or now - blk.last_request < self.resend_interval_s:
                 continue
             if idle >= self.packet_timeout_s:
-                upto = blk.last_pid()              # tail and trailer included
-            elif blk.gap and idle >= self.resend_holdoff_s:
-                upto = blk.max_pid - 1 if blk.max_pid > 0 else 0
-            else:
-                continue
-            ranges = blk.missing(upto)
-            if not ranges:
-                blk.gap = False
-                continue
+                if more:
+                    self._request(blk, blk.last_pid(), now, tail=True)       # tail and trailer included
+            elif self.gap_requests and blk.gap and now - blk.gap_t >= self.resend_holdoff_s \
+                    and blk.gap_rounds < 2 * self.max_resend_rounds:
+                self._request(blk, blk.max_pid - 1 if blk.max_pid > 0 else 0, now, tail=False)
+
+    def _request(self, blk: _Active, upto: int, now: float, *, tail: bool) -> None:
+        """Ask the camera for missing packets. Mid-frame (gap) requests ask each packet once (a storm of repeated
+        requests made the real Cognex re-send so much that the PC's network card dropped even more); a tail round,
+        after the data stopped, asks again for everything still missing."""
+        ranges = blk.missing(upto) if tail else blk.missing(upto, blk.req_upto + 1)
+        if not tail:
+            blk.req_upto = max(blk.req_upto, upto)
+        if not ranges:
+            blk.gap = False
+            return
+        if tail:
             blk.rounds += 1
-            blk.last_request = now
-            for first, last in ranges[:64]:
-                try:
-                    self.resend(blk.block_id, first, last, blk.extended)
-                except Exception:  # noqa: BLE001 - a failed request is just a lost chance
-                    _log.debug("PACKETRESEND request failed", exc_info=True)
-                count = last - first + 1
-                blk.requested += count
-                self.stats.resend_requests += 1
-                self.stats.resend_packets_requested += count
+        else:
+            blk.gap_rounds += 1
+        blk.last_request = now
+        blk.count_at_request = blk.data_bytes      # progress check of the next round
+        resend = self.resend
+        if resend is None:
+            return
+        budget = self.round_packets
+        for first, last in ranges[:64]:
+            if budget <= 0:
+                break
+            last = min(last, first + budget - 1)
+            budget -= last - first + 1
+            try:
+                resend(blk.block_id, first, last, blk.extended)
+            except Exception:  # noqa: BLE001 - a failed request is just a lost chance
+                _log.debug("PACKETRESEND request failed", exc_info=True)
+            count = last - first + 1
+            blk.requested += count
+            self.stats.resend_requests += 1
+            self.stats.resend_packets_requested += count
 
     def _finish(self, blk: _Active, complete: bool, now: float) -> None:
         self._active.pop(blk.block_id, None)
@@ -628,10 +730,16 @@ class StreamReceiver:
         else:
             self.stats.frames_incomplete += 1
             self.stats.missing_packets += missing
+        st = self.stats
+        if not self.resend_ignored and st.resend_packets_requested >= 5000 and st.resent_received == 0 \
+                and st.recovered_packets == 0 and st.unavailable == 0:
+            self.resend_ignored = True         # the camera never answers: stop asking (CPU and link stay free)
+            _log.info("GVSP: the camera answered none of %d re-requested packets; no more resend requests",
+                      st.resend_packets_requested)
         block = Block(block_id=blk.block_id, seq=blk.seq, extended=blk.extended, leader=blk.leader, data=blk.buf,
                       data_bytes=blk.data_bytes, complete=complete, total_packets=upto + 1,
                       missing_packets=0 if complete else missing, resend_requested=blk.requested,
-                      resent_received=blk.resent, first_t=blk.first_t, last_t=blk.last_t,
+                      resent_received=blk.resent + blk.recovered, first_t=blk.first_t, last_t=blk.last_t,
                       trailer_size_y=blk.trailer_y, reason=reason, leader_status=blk.leader_status)
         with self._cond:
             if blk.seq > self._drop_upto:

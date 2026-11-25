@@ -12,8 +12,11 @@ drawing's silhouette boundary onto the observed boundary, then onto the image ed
 """
 from __future__ import annotations
 
+import hashlib
 import math
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -175,8 +178,61 @@ def reduced_size(w: int, h: int, scale: float) -> tuple[int, int]:
     return round(w * scale), round(h * scale)
 
 
-def _boundary_points(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float, n: int = 260) -> np.ndarray | None:
-    mask = silhouette_mask(model, pose, size, scale)
+class _Views:
+    """Silhouette masks and boundary points of one model on one reduced image, memoised by pose (lane SPEED2).
+
+    A registration renders the same pose several times: the end pose of every fit is rendered by the overlap check,
+    by the first round of the edge refinement and by the final edge-fit measure. The results are pure functions of
+    (model, pose, size, scale), so a memo gives exactly the same arrays. Only end poses ('keep') are memorised; the
+    poses inside a fit are rendered once anyway.
+    """
+
+    def __init__(self, model: CadModel, size: tuple[int, int], scale: float) -> None:
+        self.model, self.size, self.scale = model, size, scale
+        self._masks: dict[tuple[Any, ...], np.ndarray] = {}
+        self._bpts: dict[tuple[Any, ...], np.ndarray | None] = {}
+        self._last: tuple[np.ndarray, np.ndarray] | None = None     # (rvec + tvec, mask) of the latest render
+
+    def _guide(self, pose: CameraPose) -> np.ndarray | None:
+        """The latest mask when it was rendered at a nearby pose (a step of the same fit): silhouette_mask's guide.
+        The result does not depend on the guide; a far one would only cost time."""
+        if self._last is None:
+            return None
+        x = np.r_[pose.rvec, pose.tvec]
+        prev, mask = self._last
+        d = np.abs(x - prev)
+        if float(d[:3].max()) < 0.05 and float(d[3:].max()) < 0.05 * max(1.0, float(np.abs(x[3:]).max())):
+            return mask
+        return None
+
+    @staticmethod
+    def key(pose: CameraPose) -> tuple[Any, ...]:
+        return (tuple(float(v) for v in pose.rvec), tuple(float(v) for v in pose.tvec), float(pose.f))
+
+    def mask(self, pose: CameraPose, keep: bool = False) -> np.ndarray:
+        k = self.key(pose)
+        hit = self._masks.get(k)
+        if hit is None:
+            hit = silhouette_mask(self.model, pose, self.size, self.scale, guide=self._guide(pose))
+            hit.setflags(write=False)
+            self._last = (np.r_[pose.rvec, pose.tvec], hit)
+            if keep:
+                self._masks[k] = hit
+        return hit
+
+    def boundary(self, pose: CameraPose, n: int = 260) -> np.ndarray | None:
+        k = self.key(pose) + (n,)
+        if k in self._bpts:
+            return self._bpts[k]
+        out = _boundary_from_mask(self.model, pose, self.mask(pose), self.size, self.scale, n)
+        if out is not None:
+            out.setflags(write=False)
+        self._bpts[k] = out
+        return out
+
+
+def _boundary_from_mask(model: CadModel, pose: CameraPose, mask: np.ndarray, size: tuple[int, int], scale: float,
+                        n: int = 260) -> np.ndarray | None:
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:
         return None
@@ -186,30 +242,49 @@ def _boundary_points(model: CadModel, pose: CameraPose, size: tuple[int, int], s
     samples = c[np.linspace(0, len(c) - 1, min(n, len(c))).astype(int)].astype(np.float64)
     uv = project(model.vertices, pose, size, scale)
     ok = np.isfinite(uv).all(axis=1)
-    _d, nearest = cKDTree(uv[ok]).query(samples)
+    # lane SPEED2: an unbalanced tree builds ~1.7x faster; a nearest-neighbour query is exact whatever the tree's
+    # shape (checked: the same 3D points on 80 random poses, duplicate vertices included)
+    _d, nearest = cKDTree(uv[ok], balanced_tree=False, compact_nodes=False).query(samples)
     return model.vertices[ok][nearest]
 
 
-def _iou(model: CadModel, pose: CameraPose, observed: np.ndarray, size: tuple[int, int], scale: float) -> float:
-    r = silhouette_mask(model, pose, size, scale) > 0
+def _boundary_points(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float, n: int = 260) -> np.ndarray | None:
+    return _boundary_from_mask(model, pose, silhouette_mask(model, pose, size, scale), size, scale, n)
+
+
+def _iou(model: CadModel, pose: CameraPose, observed: np.ndarray, size: tuple[int, int], scale: float,
+         views: _Views | None = None) -> float:
+    r = (views.mask(pose, keep=True) if views is not None else silhouette_mask(model, pose, size, scale)) > 0
     o = observed > 0
     return float((r & o).sum()) / max(1.0, float((r | o).sum()))
 
 
 def _fit(model: CadModel, pose: CameraPose, distance: np.ndarray, size: tuple[int, int], scale: float,
-         rounds: int, clip: float) -> CameraPose:
+         rounds: int, clip: float, views: _Views | None = None) -> CameraPose:
     x = np.r_[pose.rvec, pose.tvec]
     f = pose.f
+    fs = f * scale
+    cx, cy = size[0] * scale / 2.0, size[1] * scale / 2.0
+    h, w = distance.shape
     for _ in range(rounds):
-        bpts = _boundary_points(model, CameraPose(tuple(x[:3]), tuple(x[3:]), f), size, scale)
+        p = CameraPose(tuple(x[:3]), tuple(x[3:]), f)
+        bpts = views.boundary(p) if views is not None else _boundary_points(model, p, size, scale)
         if bpts is None:
             break
 
         def residual(q: np.ndarray, bpts: np.ndarray = bpts) -> np.ndarray:
-            uv = project(bpts, CameraPose(tuple(q[:3]), tuple(q[3:]), f), size, scale)
+            # lane SPEED2: render.project inlined (the same operations in the same order: R from cv2.Rodrigues of
+            # the same 3 numbers, points @ R.T + t, f * x / z + c); the general path stays for points behind the camera
+            xc = bpts @ cv2.Rodrigues(np.asarray(q[:3], np.float64))[0].T + np.asarray(q[3:], np.float64)
+            z = xc[:, 2]
+            if bool((z > 1e-6).all()):
+                uv = np.empty((len(xc), 2))
+                uv[:, 0] = fs * xc[:, 0] / z + cx
+                uv[:, 1] = fs * xc[:, 1] / z + cy
+            else:
+                uv = project(bpts, CameraPose(tuple(q[:3]), tuple(q[3:]), f), size, scale)
             if not np.isfinite(uv).all():
                 return np.full(len(bpts), clip)
-            h, w = distance.shape
             u = np.clip(uv[:, 0], 0, w - 1.001)
             v = np.clip(uv[:, 1], 0, h - 1.001)
             out = np.hypot(uv[:, 0] - u, uv[:, 1] - v)
@@ -225,13 +300,57 @@ def _fit(model: CadModel, pose: CameraPose, distance: np.ndarray, size: tuple[in
     return CameraPose(tuple(float(v) for v in x[:3]), tuple(float(v) for v in x[3:]), f)
 
 
+_RESULTS: OrderedDict[str, Registration] = OrderedDict()
+_RESULTS_LOCK = threading.Lock()
+RESULT_CACHE = 8
+
+
+def _result_key(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int], focal: float,
+                hint: CameraPose | None, mask: np.ndarray | None) -> str:
+    hsh = hashlib.blake2b(digest_size=20)
+    for arr in (image, mask):
+        if arr is None:
+            hsh.update(b"none")
+            continue
+        a = np.ascontiguousarray(arr)
+        hsh.update(repr((a.shape, a.dtype.str)).encode())
+        hsh.update(memoryview(a).cast("B"))
+    hsh.update(repr((model.mesh_sha256, model.part_number, tuple(int(v) for v in box), float(focal),
+                     None if hint is None else _Views.key(hint))).encode())
+    return hsh.hexdigest()
+
+
 def register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int], *, focal: float | None = None,
              hint: CameraPose | None = None, mask: np.ndarray | None = None) -> Registration:
-    """Rigid pose of 'model' for the part inside 'box' (full-frame px). Raises RegistrationError when it fails."""
+    """Rigid pose of 'model' for the part inside 'box' (full-frame px). Raises RegistrationError when it fails.
+
+    Speed (lane SPEED2, 2026-11-25; identical poses and scores): each pose is rendered once (_Views), the fit's
+    residual is computed without the general projection's overhead, and the same image + drawing + area + start pose
+    answers from a small cache (the Inspect page often compares the same capture again with other settings).
+    Fitting the candidate views side by side on threads was tried and dropped: the fit is held by the GIL (no gain)
+    and concurrent BLAS calls hung once (OpenBLAS thread server)."""
     t0 = time.perf_counter()
+    w = image.shape[1]
+    focal_used = float(focal or (hint.f if hint else 0.615 * w))
+    key = _result_key(image, model, box, focal_used, hint, mask)
+    with _RESULTS_LOCK:
+        hit = _RESULTS.get(key)
+        if hit is not None:
+            _RESULTS.move_to_end(key)
+    if hit is not None:
+        return Registration(hit.pose, hit.iou, hit.edge_fit_px, (time.perf_counter() - t0) * 1000.0, dict(hit.info))
+    reg = _register(image, model, box, focal_used, hint, mask, t0)
+    with _RESULTS_LOCK:
+        _RESULTS[key] = reg
+        while len(_RESULTS) > RESULT_CACHE:
+            _RESULTS.popitem(last=False)
+    return Registration(reg.pose, reg.iou, reg.edge_fit_px, reg.timing_ms, dict(reg.info))
+
+
+def _register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int], focal: float,
+              hint: CameraPose | None, mask: np.ndarray | None, t0: float) -> Registration:
     h, w = image.shape[:2]
     size = (w, h)
-    focal = float(focal or (hint.f if hint else 0.615 * w))
     observed = mask if mask is not None else segment_part(image, box)
     if int((observed > 0).sum()) < 0.002 * w * h:
         raise RegistrationError("no part found inside the search area (segmentation is empty)")
@@ -242,11 +361,16 @@ def register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int],
     hyps = [{"coarse_iou": None, "pose": hint}] if hint is not None else hypotheses(model, observed, focal, size)
     if not hyps:
         raise RegistrationError("the segmented part has no usable outline")
+    views = _Views(model, size, scale)
+
+    def fit_one(hyp: dict[str, Any]) -> tuple[float, CameraPose]:
+        pose = _fit(model, hyp["pose"], dist_mask, size, scale, rounds=3, clip=60.0, views=views)
+        return _iou(model, pose, obs_small, size, scale, views), pose
+
     best: tuple[float, CameraPose] | None = None
     tried = []
     for hyp in hyps[:6]:
-        pose = _fit(model, hyp["pose"], dist_mask, size, scale, rounds=3, clip=60.0)
-        iou = _iou(model, pose, obs_small, size, scale)
+        iou, pose = fit_one(hyp)
         tried.append(round(iou, 3))
         if best is None or iou > best[0]:
             best = (iou, pose)
@@ -261,11 +385,11 @@ def register(image: np.ndarray, model: CadModel, box: tuple[int, int, int, int],
     band = cv2.dilate(edge, np.ones((15, 15), np.uint8))
     edges[band == 0] = 0
     dist_edge = cv2.distanceTransform(255 - edges, cv2.DIST_L2, 3)
-    refined = _fit(model, pose, dist_edge, size, scale, rounds=2, clip=10.0)
-    iou2 = _iou(model, refined, obs_small, size, scale)
+    refined = _fit(model, pose, dist_edge, size, scale, rounds=2, clip=10.0, views=views)
+    iou2 = _iou(model, refined, obs_small, size, scale, views)
     if iou2 >= iou - 0.03:
         pose, iou = refined, iou2
-    bpts = _boundary_points(model, pose, size, scale)
+    bpts = views.boundary(pose)
     fit_px = float("nan")
     if bpts is not None:
         uv = project(bpts, pose, size, scale)

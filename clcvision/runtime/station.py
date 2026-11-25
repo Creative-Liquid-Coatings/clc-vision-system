@@ -44,13 +44,15 @@ from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIV
 from .aim import AimShooter, aimed_roles, off_target, overview_program, target_ok, target_point
 from .autoselect import AutoSelect
 from .autotrigger import AutoTrigger
-from .evidence import EvidenceWriter, overlay_path
+from .evidence import BackgroundEvidence, EvidenceWriter, overlay_path
 from .services import ServiceError
 
 log = logging.getLogger(__name__)
 
 STATION_TOOL_ID = "_station"
 KV_TRIAL = "station.trial_program"   # setup / trial: {number, revision, user, ts, state}
+KV_EVIDENCE_AFTER = "station.evidence_after"   # "Save pictures after the result" (lane SPEED2), default off
+FAULT_PICTURE_NOT_SAVED = 5004
 MODES = ("production", "test")
 MODE_ALIASES = {"run": "production", "setup": "test", "simulation": "test", "trial": "test"}
 DEFAULT_MODE = "test"           # a fresh install stays out of production until someone deliberately selects it
@@ -138,6 +140,49 @@ def _focus_overshoot(program: Program, cam: Any) -> int:
 
 FOCUS_LAND_S = 4.0       # at most this long for a PTZ camera's focus to reach a value written on its own
 MOTION_KEYS = ("Pan", "Tilt", "Zoom", "Focus")
+# Lane CAM2: keys a station default may never write under a program (they move the camera, or the program decides them)
+_DEFAULT_NEVER = frozenset({"Pan", "Tilt", "Zoom", "Roll", "Iris", "GevSCPSPacketSize", "GevSCPD",
+                            "DeviceLinkThroughputLimit"})
+_GEOMETRY = frozenset({"Width", "Height", "OffsetX", "OffsetY"})
+
+
+def _feature_group(name: str) -> str:
+    """Settings that belong together (ExposureTime / ExposureAuto, Gain / GainAuto, Focus / FocusAuto, white balance,
+    the picture area): when a program sets one of them, the station default supplies none of that group, so an auto
+    mode from the default can never block the program's own value."""
+    if name in _GEOMETRY:
+        return "geometry"
+    n = name
+    for prefix in ("BalanceWhite", "BalanceRatio", "WhiteBalance"):
+        if n.startswith(prefix):
+            return "whitebalance"
+    changed = True
+    while changed:
+        changed = False
+        for suffix in ("Selector", "Auto", "Abs", "Raw", "Mode", "Time"):
+            if n.endswith(suffix) and len(n) > len(suffix):
+                n = n[: -len(suffix)]
+                changed = True
+    return n
+
+
+def default_part(program_features: dict[str, Any], default_features: dict[str, Any]) -> dict[str, Any]:
+    """The station default's settings a program role does not set itself (lane CAM2).
+
+    applied profile = station default overlaid with the program's own settings: the default part is written first, the
+    program's own settings last (unchanged, so their read-back, mismatch check and settings hash are exactly as
+    before). Never in the default part: pan / tilt / zoom (and focus on a program that moves the camera), network keys,
+    and any group of settings the program sets one member of."""
+    moving = any(k in program_features for k in ("Pan", "Tilt", "Zoom"))
+    groups = {_feature_group(k) for k in program_features}
+    out: dict[str, Any] = {}
+    for k, v in (default_features or {}).items():
+        if k in program_features or k in _DEFAULT_NEVER or _feature_group(k) in groups:
+            continue
+        if moving and k in ("Focus", "FocusAuto"):
+            continue
+        out[k] = v
+    return out
 
 
 def _motion_keys(features: dict[str, Any], read_back: Any) -> list[str]:
@@ -201,6 +246,7 @@ class StationServiceImpl:
         self._library = library
         self._clock = clock or utc_now
         self._evidence = evidence or EvidenceWriter(Path(settings.data_dir))
+        self._evidence_bg = BackgroundEvidence(self._evidence, self._picture_not_saved)
         self._aim = AimShooter(fleet, self._station_id)   # aimed follow-up shots (CameraRole.aim)
         self.auto_select = AutoSelect(store, audit, programs)   # optional program identification on trigger
         self._lock = threading.RLock()          # in-memory state below
@@ -298,6 +344,8 @@ class StationServiceImpl:
     def close(self) -> None:
         if hasattr(self, "auto_trigger"):
             self.auto_trigger.stop()
+        if hasattr(self, "_evidence_bg"):
+            self._evidence_bg.close(timeout_s=30.0)
         with self._lock:
             pool, self._pool = self._pool, None
         if pool is not None:
@@ -340,6 +388,8 @@ class StationServiceImpl:
             "auto_trigger": self.auto_trigger.status() if hasattr(self, "auto_trigger") else None,
             "trigger_source": self._trigger_source(),
             "test_set": self.auto_select.test_set(),
+            "evidence_after": self.evidence_after(),
+            "pictures_pending": self._evidence_bg.pending() if hasattr(self, "_evidence_bg") else 0,
             "last_result": last,
             "challenge": self._challenge_due() if self._challenges is not None else None,
             "ts": iso(self._clock()),
@@ -1016,7 +1066,8 @@ class StationServiceImpl:
                 continue
             if b is None:
                 continue
-            key = (program.number, program.revision, cam.role, b.serial, _settings_key(cam))
+            base = self._default_for(cam)
+            key = (program.number, program.revision, cam.role, b.serial, _settings_key(cam), repr(sorted(base.items())))
             if keys.get(cam.role) == key:
                 if self._camera_still_set(cam, b.serial):
                     continue
@@ -1024,6 +1075,7 @@ class StationServiceImpl:
             profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
                                     strobe=dict(cam.strobe))
             epoch = self.__dict__.get("_settings_epoch", 0)
+            self._write_default_part(cam, base)     # the station default under the program's settings (lane CAM2)
             try:
                 applied = self._fleet.apply_profile(self._station_id, cam.role, profile)
             except Exception as exc:  # noqa: BLE001
@@ -1074,6 +1126,38 @@ class StationServiceImpl:
                                            cam.role))
         return problems
 
+    def _default_for(self, cam: Any) -> dict[str, Any]:
+        """The part of the role camera's station default this program role does not set (see default_part)."""
+        fn = getattr(self._fleet, "station_default_profile", None)
+        if not callable(fn):
+            return {}
+        try:
+            profile = fn(self._station_id, cam.role)
+        except Exception:  # noqa: BLE001 - no default: the program's own settings only, as before
+            log.debug("station default of role %s not available", cam.role, exc_info=True)
+            return {}
+        return default_part(dict(cam.features), dict(profile.features)) if profile is not None else {}
+
+    def _write_default_part(self, cam: Any, base: dict[str, Any]) -> None:
+        """Write the station default part before the program's own settings. Only logged when the camera does not take
+        it: the production mismatch check compares the program's own keys, exactly as before (lane CAM2)."""
+        rec = {"features": {**base, **dict(cam.features)}, "program_keys": sorted(cam.features),
+               "default_keys": sorted(base)}
+        self.__dict__.setdefault("_applied_profiles", {})[cam.role] = rec
+        if not base:
+            return
+        try:
+            applied = self._fleet.apply_profile(self._station_id, cam.role, CameraProfile(
+                role=cam.role, imaging_class="station-default", features=dict(base)))
+        except Exception as exc:  # noqa: BLE001 - the program's own settings are still written and checked
+            log.warning("station default part for role %s not written: %s", cam.role, exc)
+            rec["default_not_taken"] = sorted(base)
+            return
+        if not applied.ok:
+            rec["default_not_taken"] = sorted(applied.mismatches)
+            log.info("station default part for role %s read back differently: %s", cam.role,
+                     ", ".join(sorted(applied.mismatches)))
+
     def _ensure_station_default(self, cam: Any, keys: dict[str, Any]) -> None:
         """A program without camera settings for a role gets the camera's station default (fleet/station_defaults.py)
         instead of whatever the previous program left on the camera (real Cognex 2026-11-25: a USB-PTZ program's
@@ -1090,7 +1174,12 @@ class StationServiceImpl:
             log.debug("station default of role %s not available", cam.role, exc_info=True)
             return
         if profile is None:
+            self.__dict__.setdefault("_applied_profiles", {})[cam.role] = {
+                "features": {}, "program_keys": [], "default_keys": [], "note": "no station default: camera as it is"}
             return
+        self.__dict__.setdefault("_applied_profiles", {})[cam.role] = {
+            "features": {k: v for k, v in profile.features.items() if k not in _DEFAULT_NEVER}, "program_keys": [],
+            "default_keys": sorted(k for k in profile.features if k not in _DEFAULT_NEVER)}
         key = ("station-default", cam.role, b.serial, profile.settings_sha256())
         if keys.get(cam.role) == key:
             return
@@ -1138,7 +1227,23 @@ class StationServiceImpl:
             program_revision=program.revision if program is not None else 0,
             program_signature=program.plc_signature() if program is not None else 0,
             variant=run.variant, total=total, camera_serials=dict(run.serials), settings_hashes=dict(run.hashes),
-            started_at=run.started, is_test=run.is_test, challenge_part=run.challenge_part, source=run.source)
+            started_at=run.started, is_test=run.is_test, challenge_part=run.challenge_part, source=run.source,
+            camera_profiles=self._profiles_record(program))
+
+    def _profiles_record(self, program: Program | None) -> dict[str, dict[str, Any]]:
+        """The full camera profile each role ran with (lane CAM2): station default part + the program's own settings,
+        and which keys came from where. Aimed roles carry the program's settings (their shots set their own)."""
+        if program is None:
+            return {}
+        known = self.__dict__.get("_applied_profiles") or {}
+        out: dict[str, dict[str, Any]] = {}
+        for cam in program.cameras:
+            rec = known.get(cam.role)
+            if rec is None or rec.get("program_keys") != sorted(cam.features):
+                rec = {"features": dict(cam.features), "program_keys": sorted(cam.features), "default_keys": []}
+            out[cam.role] = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
+                             for k, v in rec.items()}
+        return out
 
     def _not_evaluated(self, run: _Run, program: Program | None, reasons: list[Reason]) -> InspectionResult:
         result = self._base_result(run, program, TotalStatus.NOT_EVALUATED)
@@ -1251,9 +1356,60 @@ class StationServiceImpl:
         with ThreadPoolExecutor(max_workers=min(4, len(roles)), thread_name_prefix="evidence") as pool:
             return dict(zip(roles, pool.map(save, roles)))
 
+    # ------------------------------------------------------------------ evidence after the result (lane SPEED2)
+    def evidence_after(self) -> bool:
+        """Station setting "Save pictures after the result" (default off: the pictures are written before the result
+        is published, and a failed picture makes the result NOT_EVALUATED)."""
+        try:
+            return self._store.kv_get(KV_EVIDENCE_AFTER, False) is True
+        except Exception:  # noqa: BLE001 - unreadable setting: the strict default
+            return False
+
+    def set_evidence_after(self, on: bool, user: str) -> dict[str, Any]:
+        on = bool(on)
+        with self._store.transaction():
+            before = self._store.kv_get(KV_EVIDENCE_AFTER, False) is True
+            self._store.kv_set(KV_EVIDENCE_AFTER, on)
+            self._audit.log("station.evidence_after", user or "system", {"before": before, "after": on})
+        self._emit_status()
+        return {"evidence_after": on}
+
+    def _picture_not_saved(self, inspection_id: int, role: str, error: str) -> None:
+        """A picture of an already published result could not be written: latch the fault (audited); the verdict
+        stays as published."""
+        self.raise_fault(FAULT_PICTURE_NOT_SAVED, "Picture not saved",
+                         "Check the disk where pictures are stored (free space, permissions), then reset the fault. "
+                         "The result was published; its picture is missing.",
+                         plc_reset=True, details={"inspection_id": int(inspection_id), "role": role,
+                                                  "error": str(error)[:300]})
+
+    def _save_evidence_after(self, run: _Run, program: Program | None, result: InspectionResult,
+                             images: dict[str, np.ndarray]) -> InspectionResult:
+        t0 = time.perf_counter()
+        for role in images:
+            result.evidence[role] = str(self._evidence.png_path(run.iid, role, run.day))
+        render = getattr(self._engine, "render_overlays", None)
+        tools, total = list(result.tools), result.total
+
+        def overlay(role: str, image: Any) -> Any:
+            role_tools = [t for t in tools if program is not None and program.tool(t.tool_id) is not None
+                          and program.tool(t.tool_id).camera_role == role]
+            return render(image, role_tools, total=total)
+
+        try:
+            self._evidence_bg.submit(run.iid, run.day, images, overlay if callable(render) else None)
+        except Exception as exc:  # noqa: BLE001 - the writer is closed or stuck: the result still goes out
+            log.exception("pictures of %s not queued", run.iid)
+            self._picture_not_saved(run.iid, ",".join(images), f"not queued: {exc}")
+        run.timings["evidence"] = _ms(t0)
+        return result
+
     def _save_evidence(self, run: _Run, program: Program | None, result: InspectionResult,
                        images: dict[str, np.ndarray]) -> InspectionResult:
-        """Lossless PNG per role (+ overlay thumbnail). A failed PNG turns any verdict into NOT_EVALUATED."""
+        """Lossless PNG per role (+ overlay thumbnail). A failed PNG turns any verdict into NOT_EVALUATED.
+        With "Save pictures after the result" on, the pictures are written after the result is published instead."""
+        if images and self.evidence_after():
+            return self._save_evidence_after(run, program, result, images)
         t0 = time.perf_counter()
         pngs = self._encode_evidence(run, images)
         for role, image in images.items():
@@ -1418,6 +1574,7 @@ class StationServiceImpl:
     def evidence_files(self, inspection_id: int) -> dict[str, dict[str, str | None]]:
         """role -> {"image": lossless PNG, "overlay": JPEG thumbnail or None} for one result."""
         out: dict[str, dict[str, str | None]] = {}
+        self._evidence_bg.wait_for(inspection_id, 5.0)     # pictures still being written after the result
         for role, png in self.result(inspection_id).evidence.items():
             ovl = overlay_path(png)
             out[role] = {"image": png, "overlay": str(ovl) if ovl.exists() else None}

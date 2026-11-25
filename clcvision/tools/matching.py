@@ -40,6 +40,9 @@ MAX_CANDIDATES = 6
 FINAL_CANDIDATES = 3
 LOCAL_RADIUS = 2
 CANDIDATE_DROP = 0.25     # candidates scoring this much below the best are dropped while tracking
+FAST_MAX_PIXELS = 1_000_000   # fast mode: refine on the first pyramid level whose template has at most this many px
+FAST_LOCAL_RADIUS = 2     # fast mode: the full-size look around the refined pose (px; one NCC map, its cost is the
+                          # template's size, not the radius - a wider map rarely needs a second, re-centred look)
 
 
 @dataclass(frozen=True)
@@ -153,7 +156,7 @@ class PatternModel:
     """Prepared template (pyramid + top-level rotations). Immutable after construction; thread-safe."""
 
     def __init__(self, template: np.ndarray, mask: np.ndarray | None, ref_xy: tuple[float, float],
-                 angle_range_deg: float, levels: int | None = None) -> None:
+                 angle_range_deg: float, levels: int | None = None, fast: bool = False) -> None:
         templ = np.ascontiguousarray(template, np.float32)
         support = np.ones_like(templ) if mask is None else (np.asarray(mask) > 0).astype(np.float32)
         if templ.ndim != 2 or templ.shape != support.shape:
@@ -178,6 +181,12 @@ class PatternModel:
             self.top_angles = [0.0]
         self.top_rotated = [top.rotated(a) for a in self.top_angles]
         self.size = (int(template.shape[1]), int(template.shape[0]))
+        # fast (lane SPEED2, program option fast_locator): the level the candidates are refined on. 0 = full size,
+        # exactly as before; templates of at most FAST_MAX_PIXELS always refine at full size.
+        self.refine_level = 0
+        if fast:
+            while self.refine_level < self.top_level and self.levels[self.refine_level].templ.size > FAST_MAX_PIXELS:
+                self.refine_level += 1
 
     @property
     def top_level(self) -> int:
@@ -194,10 +203,13 @@ class PatternModel:
         for _ in range(self.top_level):
             pyramid.append(cv2.pyrDown(pyramid[-1]))
         cands = self._top_candidates(pyramid[-1], max_candidates, drop)
-        for level in range(self.top_level - 1, 0, -1):
+        for level in range(self.top_level - 1, self.refine_level, -1):
             cands = self._track(pyramid[level], level, cands, max_candidates, drop)
         cands = cands[:FINAL_CANDIDATES] if max_matches == 1 else cands
-        matches = [m for m in pmap(lambda c: self._final(pyramid[0], c), cands) if m is not None]
+        if self.refine_level == 0:
+            matches = [m for m in pmap(lambda c: self._final(pyramid[0], c), cands) if m is not None]
+        else:
+            matches = [m for m in pmap(lambda c: self._final_fast(pyramid, c), cands) if m is not None]
         matches.sort(key=lambda m: -m.score)
         kept: list[Match] = []
         for m in matches:
@@ -272,8 +284,28 @@ class PatternModel:
         out = [best for best in pmap(track, cands) if best is not None]
         return self._nms(out, limit, drop)
 
-    def _final(self, image: np.ndarray, cand) -> Match | None:
+    def _final_fast(self, pyramid: list[np.ndarray], cand) -> Match | None:
+        """Fast mode: the level-0 refinement done on the refine level, then one sub-pixel look at full size (score and
+        position from the full picture, angle from the refine level)."""
+        level = self.refine_level
+        factor = 2 ** level
+        coarse = self._final(pyramid[level], (cand[0] / factor, cand[1] / factor, cand[2]), level)
+        if coarse is None:
+            return None
         lev = self.levels[0]
+        origin = np.array([coarse.x * factor, coarse.y * factor], np.float64)
+        angle = coarse.angle_deg
+        res, r = lev.response(pyramid[0], origin, angle, FAST_LOCAL_RADIUS)
+        iy, ix = np.unravel_index(int(np.argmax(res)), res.shape)
+        if 0 < ix < res.shape[1] - 1 and 0 < iy < res.shape[0] - 1:
+            hit = lev.peak(res, r, origin, FAST_LOCAL_RADIUS, subpixel=True)
+        else:                                  # peak on the map's edge: look again around it
+            hit = lev.score_at(pyramid[0], lev.peak(res, r, origin, FAST_LOCAL_RADIUS)[0], angle, FAST_LOCAL_RADIUS,
+                               subpixel=True)
+        return Match(float(hit[0][0]), float(hit[0][1]), float(angle), float(hit[1]))
+
+    def _final(self, image: np.ndarray, cand, level: int = 0) -> Match | None:
+        lev = self.levels[level]
         origin = np.array([cand[0], cand[1]], np.float64)
         angle = cand[2]
         if self.angle_range > 0:

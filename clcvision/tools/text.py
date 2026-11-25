@@ -30,9 +30,12 @@ import csv
 import io
 import math
 import os
+import queue
 import re
 import shutil
 import subprocess
+import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -131,11 +134,129 @@ class Word:
     line: tuple[int, int, int]
 
 
+WORKER_ENV = "CLCV_TESSERACT_WORKER"     # "0": always start tesseract.exe per read (the behaviour before 2026-11-25)
+
+
+class _Worker:
+    """The persistent Tesseract process of clcvision.tools.ocr_worker (lane SPEED2): one per station process, used
+    one read at a time. Any trouble (no libtesseract next to tesseract.exe, start failure, crash, timeout) ends the
+    worker; that read is done by tesseract.exe and the next read starts a new worker (at most every RETRY_S)."""
+
+    RETRY_S = 30.0
+    START_S = 20.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._replies: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        self._folder: str | None = None
+        self._failed_at = 0.0
+        self.last_error = ""
+
+    def _reader(self, proc: subprocess.Popen[bytes], replies: queue.Queue[dict[str, Any] | None]) -> None:
+        from .ocr_worker import receive
+        assert proc.stdout is not None
+        try:
+            while True:
+                msg = receive(proc.stdout)
+                replies.put(msg)
+                if msg is None:
+                    return
+        except Exception:  # noqa: BLE001 - a broken pipe ends the worker
+            replies.put(None)
+
+    def _stop(self, why: str) -> None:
+        proc, self._proc = self._proc, None
+        self.last_error = why
+        self._failed_at = time.monotonic()
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _start(self, folder: str) -> bool:
+        from .ocr_worker import library_path
+        if library_path(folder) is None:
+            return False
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen([sys.executable, "-m", "clcvision.tools.ocr_worker", folder], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=flags,
+                                cwd=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        replies: queue.Queue[dict[str, Any] | None] = queue.Queue()
+        threading.Thread(target=self._reader, args=(proc, replies), name="ocr-worker-reader", daemon=True).start()
+        self._proc, self._replies, self._folder = proc, replies, folder
+        try:
+            hello = replies.get(timeout=self.START_S)
+        except queue.Empty:
+            hello = None
+        if not hello or not hello.get("ready"):
+            self._stop(f"OCR worker did not start: {(hello or {}).get('error', 'no answer')}")
+            return False
+        return True
+
+    def read(self, exe: str, image: np.ndarray, psm: int, allow: str, timeout_s: float) -> str | None:
+        """TSV text, or None when the worker cannot do this read (the caller uses tesseract.exe)."""
+        if os.environ.get(WORKER_ENV, "1") == "0":
+            return None
+        folder = os.path.dirname(os.path.abspath(exe))
+        with self._lock:
+            if self._proc is None or self._proc.poll() is not None or self._folder != folder:
+                if self._proc is not None:
+                    self._stop("OCR worker ended")
+                if time.monotonic() - self._failed_at < self.RETRY_S and self._failed_at > 0:
+                    return None
+                if not self._start(folder):
+                    self._failed_at = self._failed_at or time.monotonic()
+                    return None
+            from .ocr_worker import send
+            img = np.ascontiguousarray(image, np.uint8)
+            proc = self._proc
+            assert proc is not None and proc.stdin is not None
+            try:
+                send(proc.stdin, {"psm": int(psm), "allow": allow or "", "w": int(img.shape[1]), "h": int(img.shape[0])},
+                     img.tobytes())
+                reply = self._replies.get(timeout=max(0.1, float(timeout_s)))
+            except queue.Empty:
+                self._stop(f"OCR took longer than {timeout_s:g} s")
+                raise OcrError(f"OCR took longer than {timeout_s:g} s and was stopped") from None
+            except OSError as exc:
+                self._stop(f"OCR worker pipe: {exc}")
+                return None
+            if reply is None:
+                self._stop("OCR worker ended")
+                return None
+            if "tsv" not in reply:
+                raise OcrError(f"Tesseract failed: {reply.get('error', 'no message')}")
+            return str(reply["tsv"])
+
+    def close(self) -> None:
+        with self._lock:
+            self._stop("closed")
+            self._failed_at = 0.0
+
+
+_WORKER = _Worker()
+
+
 def run_tesseract(image: np.ndarray, psm: int, allow: str, timeout_s: float) -> tuple[list[Word], float]:
-    """One Tesseract call on a grey uint8 picture through stdin; returns the words (TSV) and the call time (ms)."""
+    """One Tesseract read of a grey uint8 picture; returns the words (TSV) and the call time (ms).
+
+    lane SPEED2: through the persistent worker process (clcvision.tools.ocr_worker: same Tesseract build, same calls,
+    identical words on the regression set, ~1/3 of the time); tesseract.exe per read when the worker is not available
+    or CLCV_TESSERACT_WORKER=0."""
     exe = find_tesseract()
     if exe is None:
         raise OcrError(f"Tesseract OCR is not installed (looked at {TESSERACT_ENV}, PATH and {TESSERACT_PATHS[0]})")
+    start = time.perf_counter()
+    tsv = _WORKER.read(exe, image, psm, allow, timeout_s)
+    if tsv is not None:
+        return parse_tsv(tsv), (time.perf_counter() - start) * 1000.0
+    return _run_cli(exe, image, psm, allow, timeout_s)
+
+
+def _run_cli(exe: str, image: np.ndarray, psm: int, allow: str, timeout_s: float) -> tuple[list[Word], float]:
+    """One tesseract.exe call on the picture through stdin (the original way)."""
     ok, buf = cv2.imencode(".png", image)
     if not ok:
         raise OcrError("could not encode the picture for OCR")

@@ -77,10 +77,15 @@ def silhouette_edges(model: CadModel, pose: CameraPose) -> tuple[np.ndarray, np.
     xc = camera_points(model.vertices, pose)
     if float(xc[:, 2].min()) <= 1.0:
         return None
+    # lane SPEED2: the face normals component by component on 1-D columns (the same products and differences as
+    # np.cross / einsum on (N, 3) rows - checked equal on random poses - without the row gathers and temporaries)
     f = model.faces
-    a, b, c = xc[f[:, 0]], xc[f[:, 1]], xc[f[:, 2]]
-    normal = np.cross(b - a, c - a)
-    facing = np.einsum("ij,ij->i", normal, a) < 0.0          # True: front-facing (normal towards the camera)
+    X, Y, Z = xc[:, 0], xc[:, 1], xc[:, 2]
+    f0, f1, f2 = f[:, 0], f[:, 1], f[:, 2]
+    ax, ay, az = X[f0], Y[f0], Z[f0]
+    ux, uy, uz = X[f1] - ax, Y[f1] - ay, Z[f1] - az
+    vx, vy, vz = X[f2] - ax, Y[f2] - ay, Z[f2] - az
+    facing = ((uy * vz - uz * vy) * ax + (uz * vx - ux * vz) * ay + (ux * vy - uy * vx) * az) < 0.0
     adj = model.edge_faces
     boundary = adj[:, 1] < 0
     second = np.where(boundary, adj[:, 0], adj[:, 1])
@@ -91,11 +96,51 @@ def silhouette_edges(model: CadModel, pose: CameraPose) -> tuple[np.ndarray, np.
     return uv, model.edges[keep]
 
 
+def _flood_filled(canvas: np.ndarray) -> np.ndarray | None:
+    """Filled silhouette of a drawn edge canvas: everything not 4-connected to the canvas frame. None = no undrawn
+    pixel on the frame (the caller returns a full mask, as before)."""
+    border = np.argwhere(np.r_[canvas[0], canvas[-1], canvas[:, 0], canvas[:, -1]] == 0)
+    if border.size == 0:
+        return None
+    flood = canvas.copy()
+    holder = np.zeros((flood.shape[0] + 2, flood.shape[1] + 2), np.uint8)
+    cv2.floodFill(flood, holder, (0, 0), 128, flags=4)
+    return (flood != 128).astype(np.uint8) * 255
+
+
+DEEP_MARGIN_PX = 2.5     # guided drawing: a skipped edge's midpoint pixel lies this much deeper than its half length
+
+
+def _deep_inside(filled: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """Which edges (fixed-point px, shift 4, canvas coordinates) lie wholly inside 'filled', with room to spare.
+
+    An edge drawn by cv2 (LINE_8) only sets pixels whose centres are within ~0.71 px of the ideal segment; every point
+    of the segment is within half its length of its midpoint, and the midpoint within 0.71 px of its pixel centre c.
+    So when the exact Euclidean distance from c to the nearest pixel outside 'filled' exceeds half the length + 2.5 px,
+    none of the edge's pixels can be outside."""
+    dist = cv2.distanceTransform(filled, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    h, w = filled.shape
+    p = pts.astype(np.float64) / 16.0
+    mid = 0.5 * (p[:, 0] + p[:, 1])
+    half = 0.5 * np.hypot(p[:, 1, 0] - p[:, 0, 0], p[:, 1, 1] - p[:, 0, 1])
+    cx, cy = np.rint(mid[:, 0]), np.rint(mid[:, 1])
+    ok = (cx >= 0) & (cx < w) & (cy >= 0) & (cy < h)
+    deep = np.zeros(len(pts), bool)
+    ix, iy = cx[ok].astype(np.intp), cy[ok].astype(np.intp)
+    deep[ok] = dist[iy, ix] > half[ok] + DEEP_MARGIN_PX
+    return deep
+
+
 def silhouette_mask(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float = 1.0,
-                    box: tuple[int, int, int, int] | None = None) -> np.ndarray:
+                    box: tuple[int, int, int, int] | None = None, guide: np.ndarray | None = None) -> np.ndarray:
     """Filled outer silhouette (uint8 0/255) of the model at this pose, on an image of 'size' reduced by 'scale'.
 
     box (x0, y0, x1, y1, in the reduced image) restricts the raster to a window; the part may extend beyond it.
+    guide (lane SPEED2): the filled silhouette of a nearby pose on the same raster (e.g. the previous step of a fit).
+    Most outline-capable edges lie deep inside the part; drawing them cannot change which pixels the flood fill from
+    the frame reaches. With a guide, the edges near the guide's outline are drawn first, the part is filled, and every
+    edge not provably deep inside that fill (see _deep_inside) is drawn as well before the final fill - so the result
+    is exactly the mask without a guide, whatever the guide (a poor guide only saves less time).
     """
     w, h = round(size[0] * scale), round(size[1] * scale)
     x0, y0, x1, y1 = box if box is not None else (0, 0, w, h)
@@ -114,16 +159,36 @@ def silhouette_mask(model: CadModel, pose: CameraPose, size: tuple[int, int], sc
     inside = np.all((seg >= lo + pad - 1e4) & (seg <= hi + pad + 1e4), axis=(1, 2))
     seg = np.clip(seg[inside], -1e4, 1e4)
     pts = np.round(seg * 16.0).astype(np.int32)
-    cv2.polylines(canvas, list(pts.reshape(-1, 2, 1, 2)), False, 255, 1, cv2.LINE_8, 4)
-    # outside = everything 4-connected to the canvas frame that is not an edge pixel
-    flood = canvas.copy()
-    holder = np.zeros((flood.shape[0] + 2, flood.shape[1] + 2), np.uint8)
-    border = np.argwhere(np.r_[canvas[0], canvas[-1], canvas[:, 0], canvas[:, -1]] == 0)
-    if border.size == 0:
+    if guide is not None and guide.shape == out.shape and len(pts) > 2000:
+        filled = _guided(canvas, pts, guide, pad)
+    else:
+        cv2.polylines(canvas, pts.reshape(-1, 2, 1, 2), False, 255, 1, cv2.LINE_8, 4)
+        filled = _flood_filled(canvas)
+    if filled is None:
         return np.full_like(out, 255)
-    cv2.floodFill(flood, holder, (0, 0), 128, flags=4)
-    filled = (flood != 128).astype(np.uint8) * 255
     return filled[pad:-pad, pad:-pad]
+
+
+def _guided(canvas: np.ndarray, pts: np.ndarray, guide: np.ndarray, pad: int) -> np.ndarray | None:
+    """silhouette_mask's guided drawing (identical result, see there); canvas is drawn on."""
+    g = np.zeros_like(canvas)
+    g[pad:-pad, pad:-pad] = guide
+    first = ~_deep_inside(g, pts)                        # near (or outside) the guide's outline
+    cv2.polylines(canvas, pts[first].reshape(-1, 2, 1, 2), False, 255, 1, cv2.LINE_8, 4)
+    if canvas[0, 0]:
+        # the flood seed itself is drawn: take the plain path (draw everything) rather than reason about it
+        cv2.polylines(canvas, pts[~first].reshape(-1, 2, 1, 2), False, 255, 1, cv2.LINE_8, 4)
+        return _flood_filled(canvas)
+    filled = _flood_filled(canvas)
+    if filled is None:
+        cv2.polylines(canvas, pts[~first].reshape(-1, 2, 1, 2), False, 255, 1, cv2.LINE_8, 4)
+        return _flood_filled(canvas)
+    rest = pts[~first]
+    late = rest[~_deep_inside(filled, rest)]
+    if len(late):
+        cv2.polylines(canvas, late.reshape(-1, 2, 1, 2), False, 255, 1, cv2.LINE_8, 4)
+        filled = _flood_filled(canvas)
+    return filled
 
 
 def outline_polygon(mask: np.ndarray, epsilon: float = 1.0) -> np.ndarray:

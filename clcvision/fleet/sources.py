@@ -502,8 +502,35 @@ def _gige_checks(drv: dict[str, Any]) -> list[dict[str, str]]:
     else:
         loss = float(loss)
         req = drv.get("resend_request_percent")
-        extra = f" (re-requested {float(req):g} %: packets out of order or lost)" if req else ""
-        c.append(_check("Packet loss", "ok" if loss <= 0.1 else ("warn" if loss < 2 else "bad"), f"{loss:g} %{extra}"))
+        frames0 = (drv.get("frames") or {}).get("statuses") or []
+        whole = bool(frames0) and all(s in ("OK", "CONFIG_MISMATCH", "NON_PRODUCTION") for s in frames0)
+        if loss > 0.1 and whole:
+            # lane CAM2: lost on the way, sent again by the camera: every picture arrived
+            c.append(_check("Packet loss", "warn", f"{loss:g} % of the packets came only after this PC asked again "
+                                                   "(re-sent by the camera); every test picture arrived complete"))
+        else:
+            extra = f" (re-requested {float(req):g} %: packets out of order or lost)" if req else ""
+            c.append(_check("Packet loss", "ok" if loss <= 0.1 else ("warn" if loss < 2 else "bad"),
+                            f"{loss:g} %{extra}"))
+    nic = drv.get("nic") or {}
+    if nic.get("name") and nic.get("dropped_during_test") is not None:
+        dropped = int(nic["dropped_during_test"])
+        got = int(nic.get("packets_during_test") or 0)
+        settings = nic.get("settings") or {}
+        facts = ", ".join(f"{label} {settings[k]}" for k, label in (("jumbo", "Jumbo Packet"),
+                                                                   ("receive_buffers", "Receive Buffers"),
+                                                                   ("eee", "Energy Efficient Ethernet"))
+                          if settings.get(k))
+        c.append(_check("Network card buffer", "ok" if dropped == 0 else "warn",
+                        (f"{nic['name']} dropped {dropped} of {dropped + got} image packets during the test"
+                         if dropped else f"{nic['name']} dropped no image packets during the test") +
+                        (f" ({facts})" if facts else "")))
+    pacing = drv.get("pacing") or {}
+    if pacing.get("mode") == "auto" and pacing.get("ticks") is not None:
+        c.append(_check("Packet pacing", "ok", f"Automatic: {pacing.get('target_mbps')} Mbit/s, a full picture "
+                                               f"{pacing.get('frame_wire_ms')} ms on the cable ({pacing.get('reason')})"))
+    elif pacing.get("mode") == "profile":
+        c.append(_check("Packet pacing", "ok", f"Set by the camera profile (GevSCPD {pacing.get('ticks')})"))
     frames = drv.get("frames") or {}
     statuses = frames.get("statuses") or []
     if frames.get("fps") is not None:

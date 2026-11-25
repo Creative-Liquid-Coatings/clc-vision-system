@@ -30,6 +30,7 @@ from ..engine import TeachError, execute, teach_tool, tool_types
 from ..model.program import CameraRole, Limits, Program, Reason, ROISpec, ToolSpec
 from ..model.status import ToolStatus, TotalStatus
 from ..scan.build import _relax_quality, merge_resources, quality_gate
+from ..tools.options import with_new_program_options
 from .detect.base import to_bgr8
 from .identify import PART_REF_KEY, part_reference
 
@@ -354,6 +355,7 @@ def make_program(pm: dict[str, Any], image: np.ndarray, *, features: list[str] |
     prog.resources = {"colors": [{"name": prog.tool("part_colour").params["expected"], "L": lab_hint["part_colour"][0],
                                   "a": lab_hint["part_colour"][1], "b": lab_hint["part_colour"][2]}]} \
         if prog.tool("part_colour") is not None else {}
+    prog.resources = with_new_program_options(prog.resources)     # lane SPEED2: new programs use the speed options
     _teach(prog, "locator", img, notes)
     if prog.tool("clip_model") is not None and not _teach(prog, "clip_model", img, notes):
         _drop(prog, ["clip_model", "clip_count"], dropped, "the clip template could not be taught")

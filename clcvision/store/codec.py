@@ -142,6 +142,7 @@ def inspection_result_from_dict(data: dict[str, Any]) -> InspectionResult:
         reason_code=_opt_int(data.get("reason_code")),
         camera_serials={str(k): str(v) for k, v in (data.get("camera_serials") or {}).items()},
         settings_hashes={str(k): str(v) for k, v in (data.get("settings_hashes") or {}).items()},
+        camera_profiles={str(k): dict(v) for k, v in (data.get("camera_profiles") or {}).items() if isinstance(v, dict)},
         timings_ms={str(k): _float(v) for k, v in (data.get("timings_ms") or {}).items()},
         started_at=str(data.get("started_at") or ""),
         finished_at=str(data.get("finished_at") or ""),

@@ -418,6 +418,11 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
         if not callable(latest):
             return self.snapshot(serial)
         frame = latest(self.PREVIEW_WAIT_MS)
+        meta = (getattr(frame, "meta", None) or {}) if frame is not None else {}
+        if frame is not None and frame.image.size == 0 and meta.get("error"):
+            # the driver's own reason (e.g. GigE packets lost, with its advice), not a generic one (lane CAM2)
+            raise ServiceError("preview-failed", f"Camera {serial}: {meta['error']}",
+                               str(meta.get("action") or "Wait a few seconds; if it stays black, check the cable."))
         if frame is None or frame.image.size == 0:
             raise ServiceError("preview-failed", f"Camera {serial} has not delivered an image yet.",
                                "Wait a few seconds; if it stays black, check the cable or the other program.")

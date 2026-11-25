@@ -30,7 +30,7 @@ function metaOf(d) {
 function blankProgram() {
   return { number: S.boot.next_number, revision: 1, name: "New program", part_numbers: [], variants: {},
     cameras: [{ role: "main", imaging_class: "", features: {}, strobe: {}, nominal_mm_per_px: null }],
-    tools: [], expressions: {}, challenge_parts: [], max_cycle_ms: 1500, resources: { regression: { ok: [], ng: [] } },
+    tools: [], expressions: {}, challenge_parts: [], max_cycle_ms: 1500, resources: { regression: { ok: [], ng: [] }, options: { fast_locator: true } },
     state: "draft", author: S.boot.user.name, approved_by: null, approved_at: null, notes: "", revision_note: "" };
 }
 
@@ -315,6 +315,8 @@ async function main() {
       const q = S.boot.revision ? "?rev=" + encodeURIComponent(S.boot.revision) : "";
       const data = await api("GET", "/api/studio/programs/" + S.boot.number + q, undefined, { quiet: true });
       setProgram(data.program, metaOf(data));
+      // QA2 #4 (lane CAM2): a program made on the Inspect page opens on the capture it was made from
+      S.sourceImage = data.source_image_id || null;
     } catch (err) {
       fatal(err);
       return;
@@ -324,7 +326,8 @@ async function main() {
   setStep(initialStep(), { quiet: true });
   renderAll();
   await library.load();
-  const first = library.firstImage();
+  const source = S.sourceImage && S.libraryById && S.libraryById[S.sourceImage] ? S.sourceImage : null;
+  const first = source || library.firstImage();
   if (first) library.pick(first);
   if (S.boot.mode === "new") settingsDialog();
 }

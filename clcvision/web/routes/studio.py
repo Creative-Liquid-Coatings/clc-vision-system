@@ -668,10 +668,78 @@ def studio_tool_types(request: Request) -> JSONResponse:
     return _json({"engine": flags, "types": types})
 
 
+SOURCE_COLLECTION = "inspect-captures"
+
+
+def source_capture_id(ctx: AppContext, program: Program) -> str | None:
+    """The Inspect capture a program was made from (QA2 #4, lane CAM2): resources["source_capture"] (the contract for
+    the Inspect page and the 'Build a full program' wizard), else the capture named in the draft's notes ("Made from the
+    part map of capture <id>"), else the newest capture that links back to this program number."""
+    import re
+
+    from ...inspect import get_captures
+    try:
+        store = get_captures(ctx)
+    except Exception:  # noqa: BLE001 - no capture store on this station
+        return None
+    res = program.resources if isinstance(program.resources, dict) else {}
+    cands: list[str] = []
+    if isinstance(res.get("source_capture"), str):
+        cands.append(res["source_capture"])
+    hit = re.search(r"part map of capture ([A-Za-z0-9_.-]+)", program.notes or "")
+    if hit:
+        cands.append(hit.group(1))
+    for cid in cands:
+        try:
+            if cid and store.exists(cid):
+                return cid
+        except Exception:  # noqa: BLE001 - a malformed id
+            continue
+    try:
+        for meta in store.list(limit=200):
+            link = (meta.get("extra") or {}).get("program") or {}
+            if int(link.get("number") or -1) == int(program.number) and meta.get("id"):
+                return str(meta["id"])
+    except Exception:  # noqa: BLE001
+        log.debug("capture lookup for program %s failed", program.number, exc_info=True)
+    return None
+
+
+def source_image_id(ctx: AppContext, program: Program, user: str = "") -> str | None:
+    """Library id of the program's source picture: the capture is copied once into the 'inspect-captures' collection
+    (studio runs, teaching and the regression sets work on library images), then found again by its capture id."""
+    cid = source_capture_id(ctx, program)
+    lib = getattr(ctx, "library", None)
+    if not cid or lib is None:
+        return None
+    try:
+        for meta in lib.list(SOURCE_COLLECTION, limit=1000):
+            if cid in str(meta.get("filename") or meta.get("id") or ""):
+                return str(meta["id"])
+        import cv2
+
+        from ...inspect import get_captures
+        ok, buf = cv2.imencode(".png", np.asarray(get_captures(ctx).image(cid)))
+        if not ok:
+            return None
+        ensure = getattr(lib, "ensure_collection", None)
+        if callable(ensure) and not any(c.get("id") == SOURCE_COLLECTION for c in lib.collections()):
+            ensure(SOURCE_COLLECTION, "Inspect captures", "upload", "Pictures programs were made from on the Inspect page")
+        return str(lib.add(buf.tobytes(), f"{cid}.png", SOURCE_COLLECTION, user=user or "studio")["id"])
+    except Exception:  # noqa: BLE001 - the studio still opens, on its usual first picture
+        log.warning("source picture %s of program %s not available", cid, program.number, exc_info=True)
+        return None
+
+
 @router.get("/api/studio/programs/{number}")
 def studio_get_program(request: Request, number: int, rev: int | None = None) -> JSONResponse:
     ctx = get_ctx(request)
-    return _json(program_payload(ctx, current_user(request), _load_program(ctx, number, rev)))
+    user = current_user(request)
+    prog = _load_program(ctx, number, rev)
+    payload = program_payload(ctx, user, prog)
+    payload["source_image_id"] = source_image_id(ctx, prog, (user or {}).get("name", "") if isinstance(user, dict)
+                                                 else "")
+    return _json(payload)
 
 
 @router.post("/api/studio/programs")
