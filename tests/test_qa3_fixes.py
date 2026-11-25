@@ -224,7 +224,8 @@ def test_deep_inspect_title_and_snapshot_size_header():
 def test_inspect_drawing_tab_words_and_no_404_probe():
     ins = src("js/page-inspect.js")
     assert 'const has = JSON.stringify(S.cap.artifacts || []).includes("drawing-compare.json");' in ins
-    assert 'cad3d: "3D CAD"' in ins and "(about 30-60 s)" in ins and "(about 15-20 s)" not in ins
+    # the 3D note says how long it takes and how to make it fast (SPEED3: the compare starts from Identify's pose)
+    assert 'cad3d: "3D CAD"' in ins and "Run Identify first" in ins and "a few seconds" in ins and "(about 15-20 s)" not in ins
 
 
 def test_disk_texts_have_no_nested_brackets():
