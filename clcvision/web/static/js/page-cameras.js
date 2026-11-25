@@ -1,7 +1,7 @@
 // Cameras: plug and play (new camera found / camera missing, polled every few seconds), drivers, network discovery,
 // station bindings with life-cycle transitions, replacement wizard, snapshot preview, profile apply with read-back,
 // and imaging health against the commissioning baseline.
-import { el, api, badge, fmtNum, statusClass, toast } from "/static/js/common.js";
+import { el, api, badge, fmtNum, statusClass, toast, progRev } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, stateBadge, button, act, dialog, fmtAge, loading, confirmBox } from "/static/js/ui.js";
 import { openLive, addNetworkCamera, modeText, openDiagnostics } from "/static/js/page-cameras-live.js";
 import { addCameraCard } from "/static/js/page-cameras-add.js";
@@ -69,7 +69,7 @@ async function applyProfile(b, btn) {
       r.mismatches.length + " feature(s) read back differently. The binding must not be verified until this is resolved (re-apply, or replace the camera: fault 2002)."),
     table([{ label: "Feature", render: (x) => el("strong", {}, x.k) }, { label: "Requested", render: (x) => String(x.req) },
       { label: "Read back", render: (x) => el("span", { class: x.bad ? "ng-text" : "" }, String(x.rb)) }, { label: "", render: (x) => x.bad ? badge("NG") : badge("OK") }], rows),
-    kv([["Program", "P" + r.program.number + " r" + r.program.revision], ["Settings SHA-256 (read back)", el("span", { class: "hash" }, r.settings_sha256)],
+    kv([["Program", progRev(r.program.number, r.program.revision)], ["Settings SHA-256 (read back)", el("span", { class: "hash" }, r.settings_sha256)],
       ["Profile SHA-256 (requested)", el("span", { class: "hash" }, r.profile_sha256)]])));
 }
 

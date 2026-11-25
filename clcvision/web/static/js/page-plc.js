@@ -1,7 +1,7 @@
 // PLC / IO: who the PLC master is, live assemblies (1 s), heartbeats, handshake logic-analyser trace, virtual PLC
 // panel, fault codes, exports (incl. the Modbus register map).
 // The panel is built once (inputs keep their values); only the live sections are redrawn on each poll.
-import { el, api, svgEl, fmtNum, toast } from "/static/js/common.js";
+import { el, api, svgEl, fmtNum, toast, progNo, progRev } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, lamp, button, act } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
@@ -178,7 +178,7 @@ async function tagsCard() {
     try {
       const r = await api("GET", "/api/plc/checks/" + sel.value + "?" + qs(), undefined, { quiet: true });
       csvLink.href = "/api/plc/checks/" + sel.value + ".csv?revision=" + r.revision + "&" + qs();
-      table1.replaceChildren(el("div", { class: "small muted", style: { margin: "4px 0 8px" } }, "Program " + r.number + " r" + r.revision + " (" + r.state + "), signature " + r.signature_hex + ". Check n is Res.CheckStatus[n-1] and FailMask bit n-1; Res.FirstFailCheck = n."),
+      table1.replaceChildren(el("div", { class: "small muted", style: { margin: "4px 0 8px" } }, "Program " + progRev(r.number, r.revision) + " (" + r.state + "), signature " + r.signature_hex + ". Check n is Res.CheckStatus[n-1] and FailMask bit n-1; Res.FirstFailCheck = n."),
         table([{ label: "Check", cls: "num", render: (x) => x.check }, { label: "Name", render: (x) => x.name }, { label: "Tool id", render: (x) => el("span", { class: "mono small" }, x.tool_id) },
           { label: "Gating", render: (x) => (x.gating ? "yes" : "report only") }, { label: "FailMask bit", cls: "num", render: (x) => (x.fail_mask_bit ?? "-") },
           { label: "Status tag", render: (x) => el("span", { class: "mono small" }, x.check_status_tag || x.note) }, { label: "Value tag", render: (x) => el("span", { class: "mono small" }, x.check_value_tag || "-") }], r.items));
@@ -195,7 +195,7 @@ async function tagsCard() {
   try {
     const progs = (await api("GET", "/api/programs", undefined, { quiet: true })).items || [];
     const cur = snap && snap.active_program ? snap.active_program.number : null;
-    sel.replaceChildren(...progs.map((p) => { const o = el("option", { value: String(p.number) }, "P" + p.number + "  " + p.name); if (p.number === cur) o.selected = true; return o; }));
+    sel.replaceChildren(...progs.map((p) => { const o = el("option", { value: String(p.number) }, progNo(p.number) + "  " + p.name); if (p.number === cur) o.selected = true; return o; }));
   } catch (err) { /* the table shows the error */ }
   refresh();
   return card(cardHead("Tags for your PLC project", el("span", { class: "small muted" }, "name the tags like your PLC program; the check map says which bit is which check")),

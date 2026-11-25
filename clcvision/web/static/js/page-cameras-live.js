@@ -4,7 +4,7 @@
 // focus meter with peak hold (measured on the server on full-resolution pixels of the focus box), exposure histogram
 // with clipped highs / lows, framing grid and a "part fills x %" guide. Settings are written immediately and read back;
 // the video mode is remembered per camera; "Save to program" copies the settings into a draft revision.
-import { el, api, fmtNum, toast } from "/static/js/common.js";
+import { el, api, fmtNum, toast, progRev } from "/static/js/common.js";
 import { can, needRole, kv, button, act, dialog, helpTip } from "/static/js/ui.js";
 
 const ORDER = ["ExposureTime", "Gain", "Brightness", "Contrast", "Gamma", "Saturation", "Sharpness",
@@ -412,7 +412,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     const n = Number(progIn.value);
     if (!progIn.value || !Number.isInteger(n)) { toast("Enter the program number first", "warn"); return; }
     const r = await act(b, () => api("POST", "/api/cameras/" + enc + "/save-to-program", { program_number: n, role: roleIn.value.trim() || "main" }));
-    if (r) toast("Saved to P" + r.program.number + " r" + r.program.revision + " (" + r.program.state + "): " + Object.keys(r.features).length + " settings", "ok");
+    if (r) toast("Saved to " + progRev(r.program.number, r.program.revision) + " (" + r.program.state + "): " + Object.keys(r.features).length + " settings", "ok");
   }, { disabled: !can("engineer"), why: needRole("engineer") });
 
   // per-kind diagnostics (GigE subnet / firewall / packets, USB mode and bandwidth, IP latency / frame age /

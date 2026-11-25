@@ -185,7 +185,7 @@ def test_picker_list_logic(tmp_path: Path) -> None:
     out = json.loads(done.stdout)
     assert out["idle"] == ["117:13:draft", "117:12:active", "118:3:verified"]     # retired and check-less programs left out
     assert out["trial"] == ["117:13", "118:3"]                                    # no stale "active" row during a trial
-    assert out["label"] == "P117 r12  LH  (active)"
+    assert out["label"] == "No.117 rev 12  LH  (active)"
 
 
 def test_no_template_literals_in_changed_modules() -> None:

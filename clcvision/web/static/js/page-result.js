@@ -1,5 +1,5 @@
 // Evidence record of one inspection: images with overlays, every check vs limits, timings, traceability.
-import { el, api, badge, fmtTime, fmtNum, fmtSig } from "/static/js/common.js";
+import { el, api, badge, fmtTime, fmtNum, fmtSig, progRev } from "/static/js/common.js";
 import { empty, errorBox, mount, card, cardHead, table, kv, checkView } from "/static/js/ui.js";
 import { evidenceViewer, highlight } from "/static/js/overlay.js";
 
@@ -45,7 +45,7 @@ function render(r) {
     el("div", { class: "grid-2 collapse-md" },
       card("Traceability", kv([
         ["Inspection", r.id], ["Part sequence", r.part_seq],
-        ["Program", "P" + r.program_number + " r" + r.program_revision + (r.program.name ? " - " + r.program.name : "") + (r.program.found ? "" : " (not found)")],
+        ["Program", progRev(r.program_number, r.program_revision) + (r.program.name ? " - " + r.program.name : "") + (r.program.found ? "" : " (not found)")],
         ["Signature", el("span", { class: "mono" }, fmtSig(r.program_signature))], ["Variant", r.variant],
         ["Started", fmtTime(r.started_at)], ["Finished", fmtTime(r.finished_at)], ["Source", r.source],
         ["Camera serials", Object.entries(r.camera_serials).map(([k, v]) => k + ": " + v).join(", ")],

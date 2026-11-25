@@ -182,7 +182,7 @@ def test_run_picker_asks_once_before_starting_a_trial() -> None:
     assert "if (!ok) { pickKey = \"\"; render(); return; }" in sw              # Cancel: no request, picker shows the truth
     assert sw.index("if (!ok)") < post
     assert "if (!sel.value || asking) return;" in sw                           # asked once, not stacked
-    assert 'const trialQuestion = (c) => "Put P" + c.number + " r" + c.revision + " (" + (c.state || "?") + ") on trial?";' in run
+    assert 'const trialQuestion = (c) => "Put No." + String(c.number).padStart(3, "0") + " rev " + c.revision + " (" + (c.state || "?") + ") on trial?";' in run
     assert "pickList = choices;" in run
 
 
@@ -234,7 +234,7 @@ def test_role_in_and_trial_question_run(tmp_path: Path) -> None:
     assert done.returncode == 0, done.stderr
     out = json.loads(done.stdout)
     assert out["roles"] == ["engineer", "engineer", "quality", "engineer", "", "", "", ""]
-    assert out["q"] == "Put P118 r3 (verified) on trial?"
+    assert out["q"] == "Put No.118 rev 3 (verified) on trial?"
 
 
 def test_no_template_literals_in_changed_modules() -> None:

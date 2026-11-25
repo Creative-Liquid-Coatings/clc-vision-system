@@ -652,6 +652,9 @@ class FakeStation:
         self._mode, self._next_id, self._seq = "production", 10001, 4511
         self._counters = {"total": 1834, "ok": 1801, "ng": 29, "not_evaluated": 2, "timeout": 1, "aborted": 1,
                           "test": 0, "challenge": 0, "missed_triggers": 0}
+        # like the real station: Test-mode results have their own counters (status "test_counters"); the trigger
+        # counter of the top bar and the Run screen adds both (QA pass 2026-11-25: it stood still in Test mode here)
+        self._test_counters = {"total": 0, "ok": 0, "ng": 0, "not_evaluated": 0, "timeout": 0, "aborted": 0}
         self._since = _iso(t0 - dt.timedelta(hours=5, minutes=12))
         self._faults: list[dict[str, Any]] = []
         self._listeners: list[Callable[..., None]] = []
@@ -766,6 +769,9 @@ class FakeStation:
                     "active_program": {"number": prog.number, "revision": prog.revision, "name": prog.name, "signature": sig,
                                        "signature_hex": format_signature(sig)} if prog else None,
                     "not_ready": reasons, "conditions": conds, "counters": {**self._counters, "since": self._since},
+                    "test_counters": {**self._test_counters, "since": self._since,
+                                      "yield_pct": round(100.0 * self._test_counters["ok"] / self._test_counters["total"], 2)
+                                      if self._test_counters["total"] else None},
                     "cycle_ms": {"n": len(times), "last": prod[0].timings_ms["total"] if prod else None, "p50": pick(0.5),
                                  "p95": pick(0.95), "max": times[-1] if times else None},
                     "faults": [dict(f) for f in self._faults], "part_seq": self._seq,
@@ -832,6 +838,10 @@ class FakeStation:
                 self._counters["challenge"] += 1
             elif r.is_test:
                 self._counters["test"] += 1
+                self._test_counters["total"] += 1
+                key = r.total.name.lower()
+                if key in self._test_counters:
+                    self._test_counters[key] += 1
             else:
                 self._counters["total"] += 1
                 key = r.total.name.lower()
@@ -897,6 +907,7 @@ class FakeStation:
     def reset_counters(self, user: str) -> dict[str, Any]:
         with self._lock:
             self._counters = {k: 0 for k in self._counters}
+            self._test_counters = {k: 0 for k in self._test_counters}
             self._since = _iso(_now())
         self.audit.log("station.reset_counters", user)
         return self.status()

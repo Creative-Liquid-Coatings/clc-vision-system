@@ -106,7 +106,7 @@ function whyLine(r) {
   return f ? f.name + ": " + (f.message || String(f.status_name || "").replaceAll("_", " ")) : (r.headline || "");
 }
 // night 2 QA: with "Identify part" on, each part is judged by the program that recognised it - the tile names it
-const metaLine = (r) => (has(r.program_number) ? "P" + r.program_number + (has(r.program_revision) ? " r" + r.program_revision : "") + "  -  " : "") +
+const metaLine = (r) => (has(r.program_number) ? "No." + String(r.program_number).padStart(3, "0") + (has(r.program_revision) ? " rev " + r.program_revision : "") + "  -  " : "") +
   "#" + r.id + "  -  part " + r.part_seq + (has(r.cycle_ms) ? "  -  " + ms(r.cycle_ms) : "");
 
 function updateJudge(st, r) {
@@ -124,7 +124,7 @@ function firstFail(r) {
   const f = r.first_fail_detail;
   const ne = r.total_name === "NOT_EVALUATED";
   return el("div", { class: "firstfail" + (ne ? " ne" : ""), role: "note" },
-    el("div", { class: "ff-act" }, el("span", { class: "ff-label" }, "Action"), (f && f.action) || r.action || "-"),
+    el("div", { class: "ff-act", title: (f && f.action) || r.action || "" }, el("span", { class: "ff-label" }, "Action"), (f && f.action) || r.action || "-"),
     f && f.reason_code !== null ? el("div", { class: "ff-code muted small" }, "Reason code " + f.reason_code) : null);
 }
 
@@ -134,30 +134,55 @@ function updateFirstFail(r) {
 }
 
 // ------------------------------------------------------------------------------------------------ banners
+// QA pass (2026-11-25): the right column stays compact in every station state, so the judgement and the Result tab are
+// in view without scrolling at 1366x768. A trial is one chip line; the not-ready reasons are one strip (first reason,
+// "+N" more) whose details (every reason with its action, Diagnostics) open on click; challenge notes are one line too.
+let stripOpen = false;    // the reasons strip is open (kept when the status updates)
+
+function trialStrip(st) {
+  const t = st.trial;
+  const end = can("technician") ? button("End trial", async (e, b) => { if (await act(b, () => api("DELETE", "/api/station/trial"), "Trial ended")) load(); }, { kind: "sm" }) : null;
+  const text = "No." + pad3(t.number) + " rev " + t.revision + "  -  " + t.state + ", not approved";
+  return el("div", { class: "run-strip info", role: "status" },
+    el("span", { class: "rs-chip" }, "TRIAL"),
+    el("span", { class: "rs-txt tnum", title: "On trial: " + text + ". Results are TEST and never release a part." }, text),
+    helpTip("", el("p", {}, el("b", {}, "What is a trial? "), "Results are flagged TEST and never release a part."),
+      el("p", {}, "Production needs Quality to approve this revision, then activate it on the Programs page."),
+      el("p", {}, "Engineers switch the trial program with the Program list above.")), end);
+}
+
+function reasonStrip(kind, chip, title, reasons, alert) {
+  const all = reasons.map((r) => r.text + (r.action ? "  >  " + r.action : "")).join("\n");
+  const d = el("details", { class: "run-strip rs-reasons " + kind, role: alert ? "alert" : null, open: stripOpen ? true : null },
+    el("summary", { title: title + ":\n" + all + "\n(click for details)" },
+      el("span", { class: "rs-chip" }, chip),
+      el("span", { class: "rs-txt" }, reasons[0].text),
+      reasons.length > 1 ? el("span", { class: "rs-more tnum", title: reasons.length + " reasons" }, "+" + (reasons.length - 1)) : null,
+      el("span", { class: "rs-open", "aria-hidden": "true" })),
+    el("div", { class: "rs-body" },
+      el("div", { class: "b-title" }, title),
+      el("ul", {}, reasons.map((r) => el("li", {}, r.text, r.action ? el("span", { class: "act" }, "  >  " + r.action) : null))),
+      el("a", { class: "btn sm", href: "/diagnostics" }, "Diagnostics")));
+  d.addEventListener("toggle", () => { stripOpen = d.open; });
+  return d;
+}
+
 function banners(st, ch) {
   const out = [];
-  if (st.trial) {
-    const t = st.trial;
-    const end = can("technician") ? button("End trial", async (e, b) => { if (await act(b, () => api("DELETE", "/api/station/trial"), "Trial ended")) load(); }, { kind: "sm" }) : null;
-    out.push(el("div", { class: "banner info compact" }, el("div", { class: "grow row gap-s wrap" },
-      el("span", { class: "b-title" }, "TRIAL: P" + t.number + " r" + t.revision + " (" + t.state + ", not approved)"),
-      helpTip("What is a trial?", el("p", {}, "Results are flagged TEST and never release a part."),
-        el("p", {}, "Production needs Quality to approve this revision, then activate it on the Programs page."),
-        el("p", {}, "Engineers switch the trial program with the Program list above."))), end));
-  }
+  if (st.trial) out.push(trialStrip(st));
   const reasons = (st.not_ready || []).filter((r) => r.bit !== 1);
   if (reasons.length && (st.mode === "production" || st.state === "FAULT")) {
-    out.push(el("div", { class: "banner " + (st.state === "FAULT" ? "fault" : "warn"), role: "alert" },
-      el("div", { class: "grow" },
-        el("div", { class: "b-title" }, st.state === "FAULT" ? "Station fault" + (st.mode === "production" ? ": production is held" : "") : "Not ready: the PLC will not trigger"),
-        el("ul", {}, reasons.map((r) => el("li", {}, r.text, r.action ? el("span", { class: "act" }, "  >  " + r.action) : null)))),
-      el("a", { class: "btn sm", href: "/diagnostics" }, "Diagnostics")));
+    const fault = st.state === "FAULT";
+    out.push(reasonStrip(fault ? "fault" : "warn", fault ? "FAULT" : "NOT READY",
+      fault ? "Station fault" + (st.mode === "production" ? ": production is held" : "") : "Not ready: the PLC will not trigger", reasons, true));
   }
   if (ch && ch.error) {
-    out.push(el("div", { class: "banner warn" }, el("div", {}, el("div", { class: "b-title" }, ch.error), ch.action || "")));
+    out.push(el("div", { class: "run-strip warn" }, el("span", { class: "rs-chip" }, "CHALLENGE"),
+      el("span", { class: "rs-txt", title: ch.error + (ch.action ? "\n" + ch.action : "") }, ch.error), el("a", { class: "btn sm", href: "/challenge" }, "Challenge")));
   } else if (ch && ch.state === "DUE_SOON") {
-    out.push(el("div", { class: "banner info" }, el("div", { class: "grow" }, el("div", { class: "b-title" }, "Challenge parts due " + fmtAge(ch.due_at)),
-      "Plan the red-rabbit run before " + fmtTime(ch.due_at) + "."), el("a", { class: "btn sm", href: "/challenge" }, "Challenge")));
+    out.push(el("div", { class: "run-strip info" }, el("span", { class: "rs-chip" }, "CHALLENGE"),
+      el("span", { class: "rs-txt", title: "Plan the red-rabbit run before " + fmtTime(ch.due_at) + "." }, "Challenge parts due " + fmtAge(ch.due_at)),
+      el("a", { class: "btn sm", href: "/challenge" }, "Challenge")));
   }
   return out;
 }
@@ -182,9 +207,7 @@ function nextStep(st) {
   }
   const reasons = (st.not_ready || []).filter((r) => r.bit !== 1);
   if (!reasons.length) return null;
-  return el("div", { class: "next-step" }, el("div", { class: "grow" }, el("div", { class: "b-title" }, "Before the next test"),
-    el("ul", {}, reasons.map((r) => el("li", {}, r.text, r.action ? el("span", { class: "act" }, "  >  " + r.action) : null)))),
-    el("a", { class: "btn sm", href: "/diagnostics" }, "Diagnostics"));
+  return reasonStrip("info", "CHECK SETUP", "Before the next test", reasons, false);   // one line; details on click
 }
 
 function updateBanners(st, ch) {
@@ -360,7 +383,7 @@ function statusLine(st, r) {
   return [
     el("span", { class: "rs-mode" }, "RUN"),
     st.mode === "test" ? el("span", { class: "rs-test", title: "Test mode: results are TEST and never release a part" }, "TEST") : null,
-    prog ? el("span", { class: "rs-prog", title: "P" + prog.number + " r" + prog.revision + " " + (prog.name || "") },
+    prog ? el("span", { class: "rs-prog", title: "No." + pad3(prog.number) + " rev " + prog.revision + " " + (prog.name || "") },
       el("b", { class: "tnum" }, "No." + pad3(prog.number)), el("span", { class: "rs-pname" }, prog.name || ""), el("small", { class: "tnum" }, "r" + prog.revision))
       : el("span", { class: "rs-prog muted" }, "No program"),
     item("Trigger", has(stationCount(st)) ? String(stationCount(st)) : "-", "rs-count"),
@@ -570,11 +593,15 @@ function statsMessage() {
   if (statsErr) return el("div", { class: "rt-empty" }, el("strong", {}, statsErr.message || "Statistics are not available"), " ",
     button("Retry", () => loadStats(true), { kind: "sm" }));
   if (!stats) return el("div", { class: "loading rt-empty" }, el("span", { class: "spinner" }), "Loading statistics...");
-  if (!stats.count) return el("div", { class: "muted small rt-empty" }, "No results of this program yet.");
+  if (!stats.count) {
+    return el("div", { class: "muted small rt-empty" }, stats.cleared && stats.cleared.at
+      ? "No results since the statistics were cleared (" + fmtTime(stats.cleared.at) + (stats.cleared.by ? ", " + stats.cleared.by : "") + "). They start again with the next result."
+      : "No results of this program yet.");
+  }
   return null;
 }
 
-const winText = (s) => "Last " + s.count + (s.count < s.limit ? " (of " + s.limit + ")" : "") + " results of No." + pad3(s.program) + " r" + s.revision +
+const winText = (s) => "Last " + s.count + (s.count < s.limit ? " (of " + s.limit + ")" : "") + " results of No." + pad3(s.program) + " rev " + s.revision +
   (s.window && s.window.since ? "  -  since " + fmtTime(s.window.since) : "") +
   (s.cleared && s.cleared.at ? "  -  cleared " + fmtTime(s.cleared.at) + (s.cleared.by ? " by " + s.cleared.by : "") : "");
 
@@ -881,7 +908,7 @@ function updateBar(st, latest, busy) {
 
 // Program picker (Casey 2026-11-22, night pass): an engineer switches the program on trial from the bar, without
 // leaving the Run page. It uses POST /api/station/trial {number, revision}; lower roles see it read-only.
-const progLabel = (c) => "P" + c.number + " r" + c.revision + "  " + (c.name || "") + (c.state ? "  (" + c.state + ")" : "");
+const progLabel = (c) => "No." + String(c.number).padStart(3, "0") + " rev " + c.revision + "  " + (c.name || "") + (c.state ? "  (" + c.state + ")" : "");
 
 // During a trial the station reports the trial revision as its active program, so /api/programs marks that revision
 // "active" too: the label uses the stored life-cycle state, and the extra "active revision" row is added only when no
@@ -944,7 +971,7 @@ function programPicker(st, busy) {
 }
 
 // Night UI2: switching the trial program asks once (OK/Cancel; Escape cancels) before POST /api/station/trial.
-const trialQuestion = (c) => "Put P" + c.number + " r" + c.revision + " (" + (c.state || "?") + ") on trial?";
+const trialQuestion = (c) => "Put No." + String(c.number).padStart(3, "0") + " rev " + c.revision + " (" + (c.state || "?") + ") on trial?";
 
 async function switchProgram(sel) {
   if (!sel.value || asking) return;
@@ -962,7 +989,7 @@ async function switchProgram(sel) {
   if (!ok) { pickKey = ""; render(); return; }       // rebuild the picker: it shows the program still on the station
   switching = true; render();
   try {
-    const st = await act(null, () => api("POST", "/api/station/trial", { number, revision }), "P" + number + " r" + revision + " is on trial (Test mode)");
+    const st = await act(null, () => api("POST", "/api/station/trial", { number, revision }), "No." + pad3(number) + " rev " + revision + " is on trial (Test mode)");
     if (st) { status = st; data.status = st; window.dispatchEvent(new CustomEvent("clcv:station", { detail: st })); }
   } finally {
     switching = false; pickKey = ""; render(); load();

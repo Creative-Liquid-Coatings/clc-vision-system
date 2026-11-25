@@ -4,7 +4,7 @@
 // readability check says in plain words whether the camera position can read the code and the date sticker.
 // Everything runs in Test mode: results are TEST and never release a part. Quality approval comes later.
 // Deep links (resume / screenshots): /setup?images=id1,id2&step=2|3, /setup?setup=<id>&step=4|5|6[&extra=id,id][&sel=id]
-import { el, api, toast, fmtNum } from "/static/js/common.js";
+import { el, api, toast, fmtNum, progRev } from "/static/js/common.js";
 import { can, needRole, card, cardHead, button, act, mount, errorBox, signIn, helpTip, confirmBox } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
@@ -485,7 +485,7 @@ function saveStep() {
     }
     const r = await act(b, () => api("POST", "/api/quick-setup/" + S.setup.setup_id + "/save", { number: Number(num.value), name: name.value,
       part_numbers: S.part && S.part.trim() ? [S.part.trim()] : [], trial: true }),
-      (x) => "Program " + x.saved.number + " r" + x.saved.revision + " saved" + (x.saved.trial.set ? " and on trial" : ""));
+      (x) => "Program " + progRev(x.saved.number, x.saved.revision) + " saved" + (x.saved.trial.set ? " and on trial" : ""));
     if (!r) return;
     S.saved = r.saved;
     if (run && r.saved.trial && r.saved.trial.set) location.href = r.run_url || "/run";
@@ -500,7 +500,7 @@ function saveStep() {
           button("Save", (e, b) => save(b, false), { kind: "big", disabled: !can("engineer"), why: needRole("engineer") }),
           button("Save & run", (e, b) => save(b, true), { kind: "primary big", disabled: !can("engineer"), why: needRole("engineer") })),
         S.saved ? el("div", { class: "banner " + (S.saved.trial.set ? "ok" : "warn") }, el("div", {}, el("div", { class: "b-title" },
-          "Program " + S.saved.number + " r" + S.saved.revision + " saved as a draft."),
+          "Program " + progRev(S.saved.number, S.saved.revision) + " saved as a draft."),
           S.saved.trial.set ? "It is on trial: the Run page shows its results (TEST)." : "Not on trial: " + (S.saved.trial.why || ""),
           el("div", { class: "row gap-s wrap", style: { marginTop: "8px" } }, el("a", { class: "btn primary", href: "/run" }, "Open Run"),
             el("a", { class: "btn", href: "/programs/" + S.saved.number + "/studio" }, "Open in Studio")))) : null),

@@ -142,7 +142,7 @@ def test_tile_names_the_program_that_judged_the_part(tmp_path: Path) -> None:
     out = run_node(tmp_path, "const has = (v) => v !== null && v !== undefined;\nconst ms = (v) => v + ' ms';\n" + line +
                    "\nconsole.log(JSON.stringify([metaLine({ id: 7, part_seq: 3, cycle_ms: 2270, program_number: 303, program_revision: 1 })," +
                    " metaLine({ id: 8, part_seq: 4, cycle_ms: null })]));\n")
-    assert out == ["P303 r1  -  #7  -  part 3  -  2270 ms", "#8  -  part 4"]
+    assert out == ["No.303 rev 1  -  #7  -  part 3  -  2270 ms", "#8  -  part 4"]   # program numbers as No.000 (QA pass)
 
 
 @pytest.mark.skipif(NODE is None, reason="node is not on PATH")

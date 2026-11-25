@@ -63,6 +63,8 @@ export function pad3(n) {
   return String(Math.max(0, Math.trunc(v))).padStart(3, "0");
 }
 export const progNo = (n) => "No." + pad3(n);
+// QA pass (2026-11-25): one way to name a program revision everywhere a user reads it: "No.117 rev 12".
+export const progRev = (n, rev) => progNo(n) + (rev === null || rev === undefined ? "" : " rev " + rev);
 
 export function fmtNum(v, digits = 2) {
   if (v === null || v === undefined || Number.isNaN(v)) return "-";
