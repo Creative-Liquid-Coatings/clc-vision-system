@@ -51,6 +51,8 @@ POSITION_TOLERANCE = {"Pan": 1.0, "Tilt": 1.0, "Zoom": 200.0}   # a PTZ webcam r
 
 
 QUICK_FOCUS_RATIO = 0.9      # quick focus: the learned focus alone is kept when it is this sharp vs the recent best
+AF_STABLE_PAIRS = 2          # autofocus settled: this many frame pairs in a row agree in sharpness (and focus read-back)
+AF_SETTLE_MS = 4000.0        # longest wait for the autofocus after an aimed move
 
 
 def quick_focus(program: Program | None) -> bool:
@@ -248,6 +250,12 @@ class AimShot:
     retried: bool = False        # the whole focus bracket was blurred and was run again
     error: str = ""
     home_error: str = ""
+    aim_by: str = "linear"       # "model": the calibrated PTZ model aimed it (pinhole); "linear": overview px / degree
+    aim_note: str = ""           # why a camera's PTZ model was not used
+    move_retries: int = 0        # the move was sent again because the camera did not report the target
+    focus_wait_ms: float | None = None   # waited for the autofocus to settle (shots without a focus bracket)
+    af_settled: bool | None = None       # the autofocus settled (sharpness and focus read-back steady) in time
+    quick: bool = False          # quick focus: the learned focus alone was sharp enough (no bracket)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -257,9 +265,11 @@ class AimShooter:
     """Takes aimed shots through the fleet and keeps track of cameras still on their way back home."""
 
     def __init__(self, fleet: Any, station_id: str, *, sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.perf_counter) -> None:
+                 clock: Callable[[], float] = time.perf_counter,
+                 models: Callable[[str], Any] | None = None) -> None:
         self._fleet = fleet
         self._station = station_id
+        self._models = models          # camera role -> the PTZ model of its bound camera (or None)
         self._sleep = sleep
         self._clock = clock
         self._homing: dict[str, tuple[int, CameraRole, int]] = {}  # role -> (max_settle_ms, CameraRole, overshoot)
@@ -313,16 +323,32 @@ class AimShooter:
         """Send a camera back to its overview settings (a tour cut short); the next wait_home confirms it."""
         return self._start_homing(role, home, aim)
 
+    def model_for(self, aim: AimSpec, home: CameraRole, shape: tuple[int, ...]) -> tuple[Any | None, str]:
+        """(the PTZ model that aims this shot, or None; why a model of this camera is not used)."""
+        if self._models is None:
+            return None, ""
+        try:
+            model = self._models(aim.camera_role)
+        except Exception:  # noqa: BLE001 - no model: the shot aims like before
+            log.warning("PTZ model of role %s not readable", aim.camera_role, exc_info=True)
+            return None, ""
+        if model is None:
+            return None, ""
+        problem = model_problem(model, aim, home.features, shape)
+        return (None, problem) if problem else (model, "")
+
     def shoot(self, cam: CameraRole, home: CameraRole, target_px: tuple[float, float],
-              shape: tuple[int, ...], *, go_home: bool = True) -> tuple[Frame | None, AimShot]:
+              shape: tuple[int, ...], *, go_home: bool = True, quick: bool = False) -> tuple[Frame | None, AimShot]:
         """One aimed shot. go_home=False keeps the camera zoomed in for the next target of a tour (it still
-        goes home after a failure)."""
+        goes home after a failure). quick: the program's "quick focus" option (see quick_focus())."""
         aim = cam.aim
         if aim is None:
             raise ValueError(f"camera role '{cam.role}' has no aim")
         t0 = self._clock()
-        pan, tilt = aim_angles(aim, home.features, target_px, shape)
-        shot = AimShot(cam.role, aim.target_tool, (round(target_px[0], 1), round(target_px[1], 1)), pan, tilt, aim.zoom)
+        model, model_note = self.model_for(aim, home, shape)
+        pan, tilt = aim_angles(aim, home.features, target_px, shape, model=model)
+        shot = AimShot(cam.role, aim.target_tool, (round(target_px[0], 1), round(target_px[1], 1)), pan, tilt, aim.zoom,
+                       aim_by="model" if model is not None else "linear", aim_note=model_note)
         steps = focus_steps(aim)
         features: dict[str, Any] = {"Pan": pan, "Tilt": tilt, "Zoom": aim.zoom}
         if steps:
@@ -341,17 +367,41 @@ class AimShooter:
             applied = self._apply(aim.camera_role, cam, features)     # same values: confirms where it stopped
             missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
             if missed:
-                shot.error = "the camera did not reach " + _describe(missed)
-                return None, shot
-            # with an overshoot the sweep comes down onto the first step itself; without one, the image taken on
-            # arrival is already at the first step
-            best, best_s = self._sweep(aim, cam, steps, shot, None if steps and aim.focus_overshoot else frame)
+                # a command over the USB controls sometimes never arrives (the zoom reads 0; lane PTZ2): send the
+                # move once more and wait for the picture again before giving up
+                shot.move_retries = 1
+                log.warning("aimed shot %s: the camera did not reach %s; sending the move again", cam.role,
+                            _describe(missed))
+                self._apply(aim.camera_role, cam, features)
+                frame, waited2 = self._wait_still(aim.camera_role, aim.settle_ms, aim.max_settle_ms)
+                shot.settle_ms = round(waited + waited2, 1)
+                if frame is None:
+                    shot.error = f"image still moving {waited2:.0f} ms after sending the move again"
+                    return None, shot
+                applied = self._apply(aim.camera_role, cam, features)
+                missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
+                if missed:
+                    shot.error = "the camera did not reach " + _describe(missed) + " (move sent twice)"
+                    return None, shot
+            if not steps:
+                # no focus bracket: the camera's autofocus (or its fixed focus) decides. A picture can be still while
+                # the autofocus is still hunting (a blurred close-up, lane AUTO): wait until it has settled
+                frame = self._settle_focus(aim.camera_role, frame, shot)
+            key = (cam.role, aim.target_tool, aim.zoom)
+            ref = self._sharp_ref.get(key)
+            best = None
+            best_s = -1.0
+            if quick and steps and ref and aim.focus is not None:
+                best, best_s = self._quick(aim, cam, shot, ref)
+            if best is None:
+                # with an overshoot the sweep comes down onto the first step itself; without one, the image taken on
+                # arrival is already at the first step (a failed quick try went back above the bracket)
+                first = None if steps and (aim.focus_overshoot or shot.bracket) else frame
+                best, best_s = self._sweep(aim, cam, steps, shot, first)
             if best is None:
                 shot.error = "no image after setting the focus"
                 return None, shot
             if steps:
-                key = (cam.role, aim.target_tool, aim.zoom)
-                ref = self._sharp_ref.get(key)
                 if ref and best_s < FOCUS_RETRY_RATIO * ref:
                     # the whole bracket was blurred: the focus drive missed or had not finished a move
                     shot.retried = True
@@ -457,6 +507,71 @@ class AimShooter:
         """A frame exposed after the last setting change (the focus drive needs a frame or two to get there)."""
         self._grab(role)
         return self._grab(role)
+
+    def _focus_readback(self, role: str) -> float | None:
+        """The focus value the camera reports now (read only), or None when it cannot be read."""
+        read = getattr(self._fleet, "controls", None)
+        binding = getattr(self._fleet, "binding", None)
+        if not callable(read) or not callable(binding):
+            return None
+        try:
+            b = binding(self._station, role)
+            if b is None:
+                return None
+            value = (((read(b.serial) or {}).get("controls") or {}).get("Focus") or {}).get("value")
+            return None if value is None or isinstance(value, bool) else float(value)
+        except Exception:  # noqa: BLE001 - only a hint; the picture's sharpness decides on its own
+            return None
+
+    def _settle_focus(self, role: str, frame: Frame, shot: AimShot) -> Frame:
+        """Wait for the autofocus to settle before a shot without a focus bracket: the picture's sharpness must agree
+        within FOCUS_STABLE over AF_STABLE_PAIRS frame pairs in a row, and the focus the camera reports (when it can
+        be read) must not change meanwhile. At most AF_SETTLE_MS; then the sharpest frame seen is taken (logged).
+        A still picture is not enough: the autofocus hunts after the zoom stops (lane AUTO, 2026-11-25: a blurred
+        last close-up made three holes NG)."""
+        t0 = self._clock()
+        prev_s = sharpness(frame.image)
+        prev_f = self._focus_readback(role)
+        best, best_s = frame, prev_s
+        steady = 0
+        while True:
+            nxt = self._grab(role)
+            waited = (self._clock() - t0) * 1000.0
+            if nxt is not None:
+                s = sharpness(nxt.image)
+                f = self._focus_readback(role)
+                same_s = abs(s - prev_s) <= FOCUS_STABLE * max(s, prev_s, 1e-6)
+                same_f = f is None or prev_f is None or abs(f - prev_f) <= 3.0
+                steady = steady + 1 if same_s and same_f else 0
+                prev_s, prev_f = s, f
+                if s > best_s:
+                    best, best_s = nxt, s
+                if steady >= AF_STABLE_PAIRS:
+                    shot.focus_wait_ms, shot.af_settled = round(waited, 1), True
+                    return nxt
+            if waited > AF_SETTLE_MS:
+                shot.focus_wait_ms, shot.af_settled = round(waited, 1), False
+                log.warning("aimed shot %s: the autofocus did not settle within %.0f ms; the sharpest frame is used",
+                            shot.role, waited)
+                return best
+
+    def _quick(self, aim: AimSpec, cam: CameraRole, shot: AimShot, ref: float) -> tuple[Frame | None, float]:
+        """Quick focus: the learned focus first (the camera landed above the bracket, so this move comes down onto
+        it, like every bracket step). Sharp enough (QUICK_FOCUS_RATIO of this target's recent best): that frame is
+        the shot. Otherwise the focus goes back above the bracket and the full bracket runs (None)."""
+        role = aim.camera_role
+        assert aim.focus is not None
+        self._apply(role, cam, {"Focus": aim.focus})
+        frame, s = self._focused(role)
+        if frame is not None:
+            shot.bracket.append((aim.focus, round(s, 1)))
+            if s >= QUICK_FOCUS_RATIO * ref:
+                shot.quick = True
+                shot.focus, shot.sharpness = aim.focus, round(s, 1)
+                return frame, s
+        steps = focus_steps(aim)
+        self._apply(role, cam, {"Focus": steps[0] + aim.focus_overshoot})
+        return None, -1.0
 
     def _wait_still(self, role: str, min_ms: float, max_ms: float) -> tuple[Frame | None, float]:
         t0 = self._clock()

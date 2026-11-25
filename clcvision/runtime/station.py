@@ -41,7 +41,7 @@ from ..plc.map import (NR_CAMERA, NR_CHALLENGE, NR_FAULT, NR_HEARTBEAT, NR_OFFLI
 from ..store.codec import to_jsonable
 from ..store.db import (KV_ACTIVE_PROGRAM, KV_COUNTERS, KV_FAULTS, KV_LAST_ACTIVATION, KV_MODE, KV_TEST_COUNTERS,
                         Store, iso, utc_now)
-from .aim import AimShooter, aimed_roles, off_target, overview_program, target_ok, target_point
+from .aim import AimShooter, aimed_roles, off_target, overview_program, quick_focus, target_ok, target_point
 from .autoselect import AutoSelect
 from .autotrigger import AutoTrigger
 from .evidence import EvidenceWriter, overlay_path
@@ -201,7 +201,7 @@ class StationServiceImpl:
         self._library = library
         self._clock = clock or utc_now
         self._evidence = evidence or EvidenceWriter(Path(settings.data_dir))
-        self._aim = AimShooter(fleet, self._station_id)   # aimed follow-up shots (CameraRole.aim)
+        self._aim = AimShooter(fleet, self._station_id, models=self._ptz_model)   # aimed shots (CameraRole.aim)
         self.auto_select = AutoSelect(store, audit, programs)   # optional program identification on trigger
         self._lock = threading.RLock()          # in-memory state below
         self._trigger_lock = threading.Lock()   # held for a whole trigger: BUSY
@@ -918,6 +918,30 @@ class StationServiceImpl:
         budget = max(1, int(program.max_cycle_ms - ((time.perf_counter() - run.t0) * 1000.0 - settings_ms - home_ms)))
         return AutoSelect.record(self._execute(run, program, images, budget), decision)
 
+    def _ptz_model(self, role: str) -> Any:
+        """The saved PTZ model (data_dir/ptz/<serial>.json) of the camera bound to a role, or None; reloaded when the
+        file changes (a recalibration). Aimed shots use it when it is calibrated (runtime/aim.py model_problem)."""
+        try:
+            b = self._fleet.binding(self._station_id, role)
+        except Exception:  # noqa: BLE001 - no binding: no model
+            return None
+        if b is None:
+            return None
+        from ..ptz.model import PtzModel, safe_name
+        folder = Path(self._settings.data_dir) / "ptz"
+        try:
+            st = (folder / f"{safe_name(b.serial)}.json").stat()
+        except OSError:
+            return None
+        key = (b.serial, st.st_mtime_ns, st.st_size)
+        cache: dict[str, Any] = self.__dict__.setdefault("_ptz_models", {})
+        hit = cache.get(role)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        model = PtzModel.load(folder, b.serial)
+        cache[role] = (key, model)
+        return model
+
     def _wait_home(self, aims: dict[str, Any], program: Program | None = None) -> list[Reason]:
         """A camera that took an aimed shot must be back at its overview settings, and still, before the next
         overview grab (it returns while the result is reported)."""
@@ -965,7 +989,8 @@ class StationServiceImpl:
             for i, (role, aim, point, home) in enumerate(plan):
                 # a tour: the camera stays zoomed in between targets and goes home after its last one
                 last = all(later.camera_role != aim.camera_role for _, later, _, _ in plan[i + 1:])
-                frame, shot = self._aim.shoot(cams[role], home, point, images[aim.camera_role].shape, go_home=last)
+                frame, shot = self._aim.shoot(cams[role], home, point, images[aim.camera_role].shape, go_home=last,
+                                              quick=quick_focus(program))
                 if shot.homed:
                     homed.add(aim.camera_role)
                 run.timings[f"aim_{role}"] = float(shot.total_ms)
