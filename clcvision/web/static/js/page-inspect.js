@@ -604,4 +604,5 @@ function programTab() {
 
 // ------------------------------------------------------------------ start
 layout(); renderTabs(); renderTab(); renderTools(); hint();
+if (can("technician")) $("page-actions")?.append(el("a", { class: "btn", href: "/auto-program", title: "Build a full program (all clips, holes and the label with PTZ close-ups) from this picture's part", onclick: (e) => { if (S.cap) e.currentTarget.href = "/auto-program?capture=" + encodeURIComponent(S.cap.id); } }, "Build a full program"));
 loadSources().then(() => { const c = qs.get("capture"); if (c) openCapture(c).catch(() => toast("That picture is gone.", "error")); });

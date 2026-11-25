@@ -9,6 +9,7 @@ Ids sort by creation time: d20261125-110501-1a2b3c.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -74,6 +75,18 @@ def detect_format(filename: str, data: bytes) -> str:
         return "picture"
     raise DrawingError(f"'{filename}' is not a drawing file this station can read.",
                        "Upload a DXF (ASCII), SVG or a picture (PNG / JPEG) of the drawing.")
+
+
+def _mesh_sha(npz: bytes, meta_json: bytes) -> str:
+    """The mesh checksum of a CAD archive: the one its .json declares (what load_model checks), else of the .npz."""
+    try:
+        doc = json.loads(meta_json.decode("utf-8-sig"))
+        sha = doc.get("mesh_sha256") if isinstance(doc, dict) else None
+    except (UnicodeDecodeError, ValueError):
+        sha = None
+    if isinstance(sha, str) and re.match(r"^[0-9a-fA-F]{64}$", sha):
+        return sha.lower()
+    return hashlib.sha256(npz).hexdigest()
 
 
 def parse_drawing(filename: str, data: bytes, *, units: str | None = None, mm_per_px: float | None = None,
@@ -264,11 +277,25 @@ class DrawingStore:
         if not npz.is_file() or not js.is_file():
             raise DrawingError(f"Part {part_number} is not in the CAD library.")
         files = [(npz.name, npz.read_bytes()), (js.name, js.read_bytes())]
+        # QA2 #27: the same model (same mesh checksum) already in the drawings -> that one, not a duplicate
+        same = self.find_mesh(_mesh_sha(files[0][1], files[1][1]))
+        if same is not None:
+            return {**same, "already": True,
+                    "message": f"{part_number} is already in the drawings as '{same.get('title') or same['id']}'."}
         for cand in (folder / "cad_feature_sites.json", folder.parent / "cad_feature_sites.json"):
             if cand.is_file():
                 files.append((cand.name, cand.read_bytes()))
                 break
         return self.create_bundle(files, user=user)
+
+    def find_mesh(self, sha: str | None) -> dict[str, Any] | None:
+        """The stored 3D drawing whose mesh checksum is 'sha', if any."""
+        if not sha:
+            return None
+        for other in self.list(limit=1000):
+            if other.get("format") == "cad3d" and str(other.get("mesh_sha256") or "").lower() == sha.lower():
+                return other
+        return None
 
     def meta(self, did: str) -> dict[str, Any]:
         return json.loads((self._dir(did) / "meta.json").read_text(encoding="utf-8"))

@@ -1,0 +1,462 @@
+"""One-click full program - teach the checks from the close-ups and build the DRAFT program (lane AUTO, 2026-11-25).
+
+The program (never approved or activated here):
+
+  camera role "main"      the overview: Pan / Tilt / Zoom of the overview pose (+ continuous autofocus), mm units
+    locator               locate.cad - the part found by its drawing (both hands), the fixture of everything below
+    silhouette            inspect.silhouette - short shot / flash against the drawing's outline
+    paint                 color.id on a calm patch of the part
+    scratches / spots     surface.scratch / surface.spots on the visible face (only when they pass on the source)
+  camera role "shot_NN"   one per planned shot, aimed by the runtime (AimSpec: camera "main", target = the locator
+                          + the shot centre in part mm, zoom, autofocus) - the station's aimed-shot support
+    shot_NN_at            locate.pattern on the middle of the close-up: takes up the run-time aim scatter
+    clip_N                compare.template round the clip (missing / unseated clip = large difference)
+    mount_hole_N          presence.area inside the hole (blocked hole = the opening's grey is gone)
+    label                 code.read with the expected content (code.find when no code reads on the good part)
+
+Every tool is taught on the GOOD part's pictures, its limits set from the measured values with margins, then the
+program is run on the same pictures (verification); a tool that still fails there is left out and listed.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import cv2
+import numpy as np
+
+from ..engine import TeachError, execute, teach_tool, tool_types
+from ..model.program import (
+    AimSpec,
+    CameraRole,
+    Limits,
+    Program,
+    Reason,
+    ROISpec,
+    ToolSpec,
+)
+from ..model.status import ToolStatus, TotalStatus
+from ..scan.build import merge_resources
+from .autoprogram import code_pattern
+
+MAIN = "main"
+
+
+def surface_types() -> list[str]:
+    have = {t["type"] for t in tool_types()}
+    return [t for t in ("surface.scratch", "surface.spots") if t in have]
+
+
+def _pyramid(w: float, h: float) -> int:
+    return int(max(1, min(4, math.floor(math.log2(max(8.0, min(w, h)) / 12.0)) + 1)))
+
+
+def _gray(img: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+
+
+def refine_site(img: np.ndarray, x: float, y: float, r_px: float, kind: str) -> tuple[float, float, bool]:
+    """Centre of the feature nearest the predicted point: the blob (bright or dark, Otsu in a window of 3 radii)
+    whose size is closest to the expected one. Returns the prediction when nothing fits."""
+    g = _gray(img)
+    h, w = g.shape
+    half = int(max(12, 3.0 * r_px))
+    x0, y0 = int(max(0, x - half)), int(max(0, y - half))
+    x1, y1 = int(min(w, x + half)), int(min(h, y + half))
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return x, y, False
+    win = cv2.GaussianBlur(g[y0:y1, x0:x1], (0, 0), 1.2)
+    t, _ = cv2.threshold(win, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    want = math.pi * r_px * r_px * (0.5 if kind == "clip" else 1.0)
+    best: tuple[float, float, float] | None = None
+    for polarity in (1, 0):
+        b = ((win > t) if polarity else (win <= t)).astype(np.uint8)
+        n, _, stats, cents = cv2.connectedComponentsWithStats(b)
+        for i in range(1, n):
+            a = float(stats[i, cv2.CC_STAT_AREA])
+            if a < 0.25 * want or a > 3.0 * want:
+                continue
+            bx, by, bw, bh = (int(v) for v in stats[i, :4])
+            if bx == 0 or by == 0 or bx + bw >= win.shape[1] or by + bh >= win.shape[0]:
+                continue                                  # touches the window: background, not the feature
+            cx, cy = float(cents[i][0]) + x0, float(cents[i][1]) + y0
+            d = math.hypot(cx - x, cy - y) / max(r_px, 1.0)
+            score = d + abs(math.log(a / want))
+            if d < 1.6 and (best is None or score < best[2]):
+                best = (cx, cy, score)
+    if best is None:
+        return x, y, False
+    return best[0], best[1], True
+
+
+def calm_patch(img: np.ndarray, mask: np.ndarray, avoid: list[tuple[float, float]], side: int) -> tuple[int, int] | None:
+    """Centre of a square of 'side' px inside the part mask with the least texture, away from the sites."""
+    g = _gray(img).astype(np.float32)
+    k = max(3, side | 1)
+    m1 = cv2.blur(g, (k, k))
+    m2 = cv2.blur(g * g, (k, k))
+    var = m2 - m1 * m1
+    inner = cv2.erode((mask > 0).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+    for x, y in avoid:
+        cv2.circle(inner.view(np.uint8), (int(x), int(y)), int(1.5 * side), 0, -1)
+    if not inner.any():
+        return None
+    var[~inner] = np.inf
+    _, _, _, (mx, my) = cv2.minMaxLoc(-var)          # the largest -var = the calmest square
+    return int(mx), int(my)
+
+
+def place_in_closeup(overview: np.ndarray, closeup: np.ndarray, over_view: Any, close_view: Any,
+                     scale: int = 4) -> dict[str, Any]:
+    """Where the close-up really points, relative to where the camera model says it points.
+
+    The overview is warped into the close-up's predicted view (pan / tilt / zoom through the camera model) and phase
+    correlated with the real close-up: the shift (close-up px) is the camera's aim error at this pose - boresight,
+    backlash and an uncalibrated zoom table. Predicted close-up px + shift = real close-up px."""
+    ch, cw = closeup.shape[:2]
+    sw, sh = max(16, cw // scale), max(16, ch // scale)
+    xs, ys = np.meshgrid((np.arange(sw) + 0.5) * cw / sw - 0.5, (np.arange(sh) + 0.5) * ch / sh - 0.5)
+    az, el = close_view.to_angles(xs, ys)
+    ox, oy, _front = over_view.to_pixels(az, el)
+    pred = cv2.remap(_gray(overview).astype(np.float32), ox.astype(np.float32), oy.astype(np.float32),
+                     cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    act = cv2.resize(_gray(closeup).astype(np.float32), (sw, sh), interpolation=cv2.INTER_AREA)
+    ratio = float(close_view.f) / max(float(over_view.f), 1e-6)            # close-up px per overview px
+    sigma = 0.5 * ratio * sw / cw
+    if sigma > 0.5:
+        act = cv2.GaussianBlur(act, (0, 0), sigma)
+    pred = cv2.GaussianBlur(pred, (0, 0), 0.7)
+    act = cv2.GaussianBlur(act, (0, 0), 0.7)
+    pred = (pred - pred.mean()) / max(float(pred.std()), 1e-6)
+    act = (act - act.mean()) / max(float(act.std()), 1e-6)
+    win = cv2.createHanningWindow((sw, sh), cv2.CV_32F)
+    (dx, dy), resp = cv2.phaseCorrelate(pred.astype(np.float32), act.astype(np.float32), win)
+    return {"dx": round(float(dx) * cw / sw, 1), "dy": round(float(dy) * ch / sh, 1), "response": round(float(resp), 3),
+            "zoom_ratio": round(ratio, 3)}
+
+
+def _teach(prog: Program, tid: str, imgs: dict[str, np.ndarray], notes: list[str]) -> bool:
+    temp = prog.model_copy(deep=True)
+    temp.tool(tid).enabled = True
+    for cam in temp.cameras:                  # teach on the stored close-ups: no aiming (the teach session's
+        cam.aim = None                        # program is cut down to the tool and its fixtures)
+    try:
+        out = teach_tool(temp, tid, [imgs])
+    except TeachError as exc:
+        notes.append(f"{tid}: could not be taught ({exc}).")
+        return False
+    spec = out.spec.model_copy(deep=True)
+    spec.enabled = prog.tool(tid).enabled
+    spec.gating = prog.tool(tid).gating
+    prog.tools = [spec if t.id == tid else t for t in prog.tools]
+    prog.resources = merge_resources(prog.resources or {}, out.resources or {})
+    return True
+
+
+def _drop(prog: Program, ids: list[str], dropped: list[dict[str, str]], why: str) -> None:
+    for tid in ids:
+        t = prog.tool(tid)
+        if t is not None:
+            dropped.append({"id": tid, "type": t.type, "name": t.name, "why": why})
+    prog.tools = [t for t in prog.tools if t.id not in ids]
+
+
+def _poly_mm(pose: Any, pts_px: np.ndarray) -> list[tuple[float, float]]:
+    mm = pose.inverse_apply(np.asarray(pts_px, np.float64).reshape(-1, 2))
+    return [(round(float(a), 3), round(float(b), 3)) for a, b in mm]
+
+
+def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str, Any], sites: list[dict[str, Any]],
+                  shots: dict[str, np.ndarray], ptz_model: Any | None, cad_folder: str, name: str, number: int,
+                  author: str = "", home_features: dict[str, Any] | None = None, twin: str | None = None,
+                  label_content: str | None = None, part_mask: np.ndarray | None = None,
+                  source: str = "", shot_focus: dict[str, float | None] | None = None,
+                  focus_overshoot: int = 0) -> tuple[Program, dict[str, Any]]:
+    """The draft program and a report (per-site rows for the Review step, dropped tools, verification run)."""
+    h, w = overview.shape[:2]
+    notes: list[str] = []
+    dropped: list[dict[str, str]] = []
+    rows: dict[str, dict[str, Any]] = {}
+    pn = ident["part_number"]
+    ppm = float(np.median([s["px_per_mm"] for s in sites])) if sites else 1.0
+    s = ppm
+    imgs: dict[str, np.ndarray] = {MAIN: overview}
+    box = ident.get("box") or [0, 0, w, h]
+    bx0, by0, bx1, by1 = (float(v) for v in box)
+    pad = 0.06 * max(bx1 - bx0, by1 - by0)
+    bx0, by0, bx1, by1 = max(0.0, bx0 - pad), max(0.0, by0 - pad), min(w - 1.0, bx1 + pad), min(h - 1.0, by1 + pad)
+    parts = [pn] + ([twin] if twin else [])
+    cad_res = {"library": str(cad_folder), "part_numbers": parts, "pose_hints": {pn: ident["pose"]}}
+    for alt in ident.get("alternatives") or []:
+        if alt["part_number"] != pn and alt.get("pose"):
+            cad_res["pose_hints"][alt["part_number"]] = alt["pose"]
+    main = CameraRole(role=MAIN, features=dict(home_features or {}), nominal_mm_per_px=round(1.0 / s, 6))
+    tools: list[ToolSpec] = [ToolSpec(
+        id="locator", type="locate.cad", name=f"Part {pn} (from its drawing)", fixture=None,
+        roi=ROISpec(shape="rect", cx=round((bx0 + bx1) / 2 / s, 3), cy=round((by0 + by1) / 2 / s, 3),
+                    w=round((bx1 - bx0) / s, 3), h=round((by1 - by0) / s, 3)),
+        params={"part_numbers": parts, "expected_part": pn, "focal_px": round(float(ident["focal_px"]), 2),
+                "search": "auto", "search_area": "roi"},
+        reasons=[Reason(code=1, text="Part not found or wrong part", action="Check the part, its hand and that it "
+                                                                         "lies in view.")])]
+    prog = Program(number=int(number), name=name, part_numbers=parts[:1], cameras=[main], tools=tools,
+                   max_cycle_ms=60000, resources={"cad": cad_res}, author=author)
+    if not _teach(prog, "locator", imgs, notes):
+        raise ValueError("The drawing could not be taught as the locator on the overview: " + "; ".join(notes))
+    ex = execute(prog, imgs)
+    loc = next((r for r in ex.tools if r.tool_id == "locator"), None)
+    if loc is None or loc.pose is None or loc.status != ToolStatus.OK:
+        raise ValueError(f"The taught locator does not find the part on its own overview "
+                         f"({getattr(loc, 'message', '')}).")
+    pose = loc.pose
+    rows["locator"] = {"id": "locator", "name": "Part located by its drawing", "shot": "overview",
+                       "check": f"{pn} found", "tool": "locator"}
+    # overview checks
+    prog.tools.append(ToolSpec(id="silhouette", type="inspect.silhouette", name="Outline vs drawing (short shot / flash)",
+                               fixture="locator", roi=ROISpec(shape="rect", cx=0, cy=0, w=10, h=10),
+                               params={"cad_tool": "locator"}))
+    rows["silhouette"] = {"id": "silhouette", "name": "Outline vs drawing", "shot": "overview",
+                          "check": "Short shot / flash", "tool": "silhouette"}
+    site_px = [(st["x"], st["y"]) for st in sites]
+    mask = part_mask
+    if mask is None:
+        from ..cad.render import CameraPose
+        from .auto_cad import shade
+        model = None
+        try:
+            from ..cad.model import CadLibrary
+            model = CadLibrary(cad_folder).get(pn)
+        except Exception:  # noqa: BLE001
+            model = None
+        if model is not None:
+            r = shade(model, CameraPose.from_dict(ident["pose"]), (w, h), 1.0)
+            mask = r.mask
+    if mask is not None:
+        side = int(max(8, 0.05 * max(bx1 - bx0, by1 - by0)))
+        c = calm_patch(overview, mask, site_px, side)
+        if c is not None:
+            (cx_mm, cy_mm), = pose.inverse_apply(np.array([[c[0], c[1]]], np.float64))
+            prog.tools.append(ToolSpec(id="paint", type="color.id", name="Paint colour", fixture="locator",
+                                       roi=ROISpec(shape="rect", cx=round(float(cx_mm), 3), cy=round(float(cy_mm), 3),
+                                                   w=round(side / s, 3), h=round(side / s, 3)),
+                                       params={"expected": "Part colour", "max_de": 8.0}))
+            prog.resources["colors"] = [{"name": "Part colour", "L": 30.0, "a": 0.0, "b": 0.0}]
+            rows["paint"] = {"id": "paint", "name": "Paint colour", "shot": "overview",
+                             "check": "Colour as taught (dE00 8)", "tool": "paint"}
+        cnts, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if cnts:
+            cnt = max(cnts, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+            cen = cnt.mean(axis=0)
+            cnt = cen + (cnt - cen) * 0.9
+            step = max(1, len(cnt) // 48)
+            for t in surface_types():
+                tid = t.split(".")[1] if t.split(".")[1] != "spots" else "spots"
+                tid = {"scratch": "scratches"}.get(tid, tid)
+                prog.tools.append(ToolSpec(id=tid, type=t, name={"scratches": "Scratches", "spots": "Spots"}[tid],
+                                           fixture="locator",
+                                           roi=ROISpec(shape="polygon", points=_poly_mm(pose, cnt[::step]))))
+                rows[tid] = {"id": tid, "name": prog.tool(tid).name, "shot": "overview",
+                             "check": "On the visible face", "tool": tid}
+    # aimed shots
+    by_id = {st["id"]: st for st in sites}
+    ppd_pan, ppd_tilt = plan["overview_px_per_deg"]
+    home = plan.get("home") or {}
+    over_m = ptz_model.scaled_to(w, h) if ptz_model is not None and (ptz_model.width, ptz_model.height) != (w, h)         else ptz_model
+    placements: dict[str, Any] = {}
+    for shot in plan["shots"]:
+        sid = shot["id"]
+        img = shots.get(sid)
+        if img is None:
+            notes.append(f"{sid}: no close-up was taken; its sites are left out.")
+            continue
+        imgs[sid] = img
+        sh, sw = img.shape[:2]
+        (ox, oy), = pose.inverse_apply(np.array([[shot["x"], shot["y"]]], np.float64))
+        # focus: the value the close-up was sharp at (autofocus or bracket during capture), bracketed +-80 at run
+        # time. Leaving it to the camera's autofocus (focus=None) gave a blurred last shot in a trial on the
+        # simulator: the runtime's "picture is still" test passes while the autofocus is still hunting.
+        fval = (shot_focus or {}).get(sid)
+        aim = AimSpec(camera_role=MAIN, target_tool="locator", target_offset_mm=(round(float(ox), 3), round(float(oy), 3)),
+                      zoom=float(shot["zoom"]), focus=None if fval is None else int(round(float(fval))),
+                      focus_span=80, focus_step=80, focus_overshoot=int(focus_overshoot),
+                      pan_px_per_deg=float(ppd_pan), tilt_px_per_deg=float(ppd_tilt), settle_ms=300,
+                      max_settle_ms=10000)
+        prog.cameras.append(CameraRole(role=sid, aim=aim))
+        ppd = ptz_model.ppd(shot["zoom"]) if ptz_model is not None else sw / 60.0
+        unc = float(min(0.3 * sw, max(24.0, 0.8 * ppd)))
+        cxp, cyp = sw / 2.0, sh / 2.0
+        pw, ph = 0.5 * sw, 0.5 * sh
+        at = f"{sid}_at"
+        prog.tools.append(ToolSpec(
+            id=at, type="locate.pattern", camera_role=sid, name=f"{sid.replace('_', ' ').capitalize()}: picture in place",
+            fixture=None, roi=ROISpec(shape="rect", cx=round(cxp, 2), cy=round(cyp, 2), w=round(pw, 2), h=round(ph, 2)),
+            params={"angle_range_deg": 4.0, "search_area": "roi", "search_margin_mm": round(unc, 1),
+                    "pyramid_levels": _pyramid(pw, ph)},
+            limits={"score": Limits(lo=0.5)},
+            reasons=[Reason(code=1, text="Close-up does not show the taught area",
+                            action="Check the part position and the camera's aim.")]))
+        if not _teach(prog, at, imgs, notes):
+            _drop(prog, [at], dropped, "the close-up could not be taught")
+            prog.cameras = [c for c in prog.cameras if c.role != sid]
+            continue
+        f_zoom = ptz_model.f(shot["zoom"]) if ptz_model is not None else float(sw)
+        shift = (0.0, 0.0)
+        if ptz_model is not None and home:
+            pl = place_in_closeup(overview, img, over_m.view(home["pan"], home["tilt"], home["zoom"]),
+                                  ptz_model.view(shot["pan"], shot["tilt"], shot["zoom"]))
+            placements[sid] = pl
+            if pl["response"] >= 0.12 and abs(pl["dx"]) < 0.4 * sw and abs(pl["dy"]) < 0.4 * sh:
+                shift = (pl["dx"], pl["dy"])
+            else:
+                notes.append(f"{sid}: the close-up could not be matched with the overview (match {pl['response']:.2f}); "
+                             "sites are placed where the camera model says.")
+        for site_id in shot["sites"]:
+            st = by_id.get(site_id)
+            if st is None:
+                continue
+            spx0 = shot["site_px"].get(site_id) or [cxp, cyp]
+            spx = [float(spx0[0]) + shift[0], float(spx0[1]) + shift[1]]
+            sppm = f_zoom / max(st["depth_mm"], 1e-6)
+            r_px = st["radius_mm"] * sppm
+            x, y, found = refine_site(img, spx[0], spx[1], r_px if st["kind"] != "label" else 20 * sppm,
+                                      st["kind"] if st["kind"] != "label" else "clip")
+            if st["kind"] == "label":
+                x, y, found = spx[0], spx[1], False
+            rel = (round(x - cxp, 2), round(y - cyp, 2))
+            row = {"id": site_id, "name": st["name"], "shot": sid, "check": st["check"], "kind": st["kind"],
+                   "close_up_px": [round(x, 1), round(y, 1)], "predicted_px": [round(v, 1) for v in spx0],
+                   "aim_offset_px": [round(shift[0], 1), round(shift[1], 1)], "found": bool(found),
+                   "offset_px": round(math.hypot(x - spx[0], y - spx[1]), 1), "px_per_mm": round(sppm, 3)}
+            if st["kind"] == "clip":
+                side = 30.0 * sppm
+                prog.tools.append(ToolSpec(
+                    id=site_id, type="compare.template", camera_role=sid, name=f"{st['name']} present and seated",
+                    fixture=at, roi=ROISpec(shape="rect", cx=rel[0], cy=rel[1], w=round(side, 1), h=round(side, 1)),
+                    params={"abs_threshold": 45.0, "var_threshold": 3.0, "segment_px": 16, "normalize_mean": True,
+                            "min_defect_px": int(max(20, 0.02 * side * side))},
+                    limits={"defect_area_px": Limits(hi=round(0.06 * side * side, 1))},
+                    reasons=[Reason(code=1, text=f"{st['name']} missing or not seated", action="Fit the clip.")]))
+                if not _teach(prog, site_id, imgs, notes):
+                    _drop(prog, [site_id], dropped, "the clip template could not be taught")
+                    continue
+                row["tool"] = site_id
+            elif st["kind"] == "hole":
+                g = cv2.GaussianBlur(_gray(img), (0, 0), 1.0)
+                yy, xx = np.ogrid[:sh, :sw]
+                d2 = (xx - x) ** 2 + (yy - y) ** 2
+                inside = g[d2 <= (0.5 * r_px) ** 2]
+                ring = g[(d2 >= (1.4 * r_px) ** 2) & (d2 <= (2.0 * r_px) ** 2)]
+                gi = float(np.median(inside)) if inside.size else 128.0
+                gr = float(np.median(ring)) if ring.size else 128.0
+                mode = "bright" if gi > gr else "dark"
+                prog.tools.append(ToolSpec(
+                    id=site_id, type="presence.area", camera_role=sid, name=f"{st['name']} open", fixture=at,
+                    roi=ROISpec(shape="circle", cx=rel[0], cy=rel[1], r=round(max(3.0, 0.55 * r_px), 2)),
+                    params={"mode": mode, "threshold": round((gi + gr) / 2.0, 1)},
+                    limits={"area_pct": Limits(lo=50.0, unit="%")},
+                    reasons=[Reason(code=1, text=f"{st['name']} blocked", action="Clear the hole (flash, plug).")]))
+                row.update({"tool": site_id, "inside_grey": round(gi, 1), "ring_grey": round(gr, 1), "mode": mode})
+            else:
+                side_w, side_h = 110.0 * sppm, 70.0 * sppm
+                regex, why = code_pattern(label_content) if label_content else ("", "")
+                prog.tools.append(ToolSpec(
+                    id="label", type="code.read", camera_role=sid, name="Label code", fixture=at,
+                    roi=ROISpec(shape="rect", cx=rel[0], cy=rel[1], w=round(min(side_w, sw), 1),
+                                h=round(min(side_h, sh), 1)),
+                    params={"expected_regex": regex or None, "search": "anywhere"},
+                    reasons=[Reason(code=1, text="Label missing or unreadable", action="Check the label.")]))
+                row.update({"tool": "label", "expected": why})
+            rows[site_id] = row
+    # first run: measured values -> limits; then drop what still fails on the good part
+    report = _settle(prog, imgs, notes, dropped, rows)
+    prog.max_cycle_ms = int(min(120000, max(5000, plan.get("estimate_s", 10) * 1600 + 4000)))
+    prog.notes = (f"Built by 'Build a full program' from {source or 'an overview'}: {pn} {ident.get('hand') or ''} "
+                  f"seen from side {ident.get('side')}, {len(plan['shots'])} aimed shots. Draft: teach on more good "
+                  "parts and check every limit before approval.")
+    report.update({"notes": notes, "dropped": dropped, "rows": list(rows.values()), "placements": placements,
+                   "roles": [c.role for c in prog.cameras], "tools": [t.id for t in prog.tools]})
+    return prog, report
+
+
+def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], dropped: list[dict[str, str]],
+            rows: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    ex = execute(prog, imgs)
+    for r in ex.tools:
+        t = prog.tool(r.tool_id)
+        if t is None:
+            continue
+        v = r.values or {}
+        if t.type == "presence.area" and isinstance(v.get("area_pct"), (int, float)):
+            t.limits = {"area_pct": Limits(lo=round(max(5.0, 0.55 * float(v["area_pct"])), 2), unit="%")}
+        elif t.type == "compare.template" and isinstance(v.get("defect_area_px"), (int, float)):
+            roi_area = float(t.roi.w * t.roi.h) if t.roi.shape == "rect" else 1000.0
+            t.limits = {"defect_area_px": Limits(hi=round(max(float(v["defect_area_px"]) * 2.0 + 0.01 * roi_area,
+                                                              0.04 * roi_area), 1))}
+        elif t.type == "locate.pattern" and isinstance(v.get("score"), (int, float)):
+            t.limits = {"score": Limits(lo=round(max(0.45, min(0.6, float(v["score"]) - 0.25)), 3))}
+        elif t.type == "color.id" and all(isinstance(v.get(k), (int, float)) for k in ("L", "a", "b")):
+            prog.resources["colors"] = [{"name": t.params["expected"], "L": round(float(v["L"]), 3),
+                                         "a": round(float(v["a"]), 3), "b": round(float(v["b"]), 3)}]
+        elif t.type == "code.read" and r.status == ToolStatus.OK and not t.params.get("expected_regex"):
+            text = v.get("text")
+            if isinstance(text, str) and text:
+                regex, why = code_pattern(text)
+                t.params["expected_regex"] = regex
+                if t.id in rows:
+                    rows[t.id]["expected"] = why
+        elif t.type == "inspect.silhouette":
+            lim = {}
+            for k, base in (("missing_pct", 2.0), ("extra_pct", 3.0), ("largest_missing_pct", 1.0),
+                            ("out_of_view_pct", 1.0)):
+                if isinstance(v.get(k), (int, float)):
+                    lim[k] = Limits(hi=round(max(base, float(v[k]) * 1.5 + 1.0), 2))
+            if lim:
+                t.limits = lim
+    for _ in range(3):
+        ex = execute(prog, imgs)
+        bad = [r for r in ex.tools if r.status != ToolStatus.OK and prog.tool(r.tool_id) is not None
+               and prog.tool(r.tool_id).enabled and prog.tool(r.tool_id).gating]
+        if not bad:
+            break
+        for r in bad:
+            t = prog.tool(r.tool_id)
+            if r.tool_id == "locator":
+                notes.append(f"The locator did not find the part on its own picture ({r.message}).")
+                continue
+            if t.type == "code.read":
+                # no readable code on the good part: keep a presence check of the label code instead
+                t.type, t.name = "code.find", "Label code present"
+                t.params = {"kinds": "any"}
+                t.limits = {"count": Limits(lo=1)}
+                if t.id in rows:
+                    rows[t.id]["check"] = "Label code present (not readable at this detail)"
+                continue
+            ids = [r.tool_id]
+            if r.tool_id.endswith("_at"):
+                ids += [x.id for x in prog.tools if x.fixture == r.tool_id]
+            _drop(prog, ids, dropped, f"did not pass on the good part: {r.status.name} {r.message or ''}".strip())
+    final = execute(prog, imgs)
+    by = {r.tool_id: r for r in final.tools}
+    for tid, row in rows.items():
+        r = by.get(row.get("tool") or tid)
+        t = prog.tool(row.get("tool") or tid)
+        if r is None or t is None:
+            row["status"] = "left out"
+            continue
+        row["status"] = r.status.name
+        row["values"] = {k: (round(x, 3) if isinstance(x, float) else x) for k, x in (r.values or {}).items()
+                         if isinstance(x, (int, float, str))}
+        row["limits"] = {k: {"lo": lim.lo, "hi": lim.hi} for k, lim in (t.limits or {}).items()}
+        row["type"] = t.type
+    return {"verification": {"total": final.total.name, "ok": final.total == TotalStatus.OK,
+                             "tools": [{"id": r.tool_id, "status": r.status.name, "message": r.message,
+                                        "time_ms": round(r.time_ms, 1)} for r in final.tools]}}
+
+
+def verify(prog: Program, imgs: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Run the program on pictures (role -> image): total and per-tool status."""
+    ex = execute(prog, imgs)
+    return {"total": ex.total.name, "ok": ex.total == TotalStatus.OK,
+            "tools": {r.tool_id: {"status": r.status.name, "message": r.message,
+                                  "values": {k: x for k, x in (r.values or {}).items() if isinstance(x, (int, float))}}
+                      for r in ex.tools}}

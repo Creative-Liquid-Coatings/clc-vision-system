@@ -1,0 +1,11 @@
+{% extends "shell.html" %}
+{% block title %}Build a full program{% endblock %}
+{% block head %}{{ super() }}<link rel="stylesheet" href="/static/css/auto-program.css">{% endblock %}
+{% block content %}
+<div class="page-head ap-head">
+  <div><h1>Build a full program</h1><div class="muted small">One overview picture of a good part: the station finds the part's drawing, plans a close-up of every clip, mounting hole and the label, takes them with the PTZ camera, teaches the checks and builds a draft program you can try at once.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-auto"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/auto-program.js"></script>{% endblock %}

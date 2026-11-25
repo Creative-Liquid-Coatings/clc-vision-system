@@ -119,7 +119,7 @@ function header() {
   mount("page-actions", helpTipRight("How a program reaches production",
     el("p", {}, "Draft > verified > approved by Quality > active in production."),
     el("p", {}, "In Test mode any draft or verified revision can be tried on the real camera: Trial on station here, or the Program list on the Run page.")),
-    empty, add);
+    empty, can("engineer") ? el("a", { class: "btn", href: "/auto-program", title: "One overview picture of a good part: the station finds its drawing, plans and takes the close-ups, teaches the checks and builds a draft" }, "New program from a part") : null, add);
   return null;
 }
 

@@ -429,8 +429,10 @@ def compare(image: np.ndarray, drawing: dict[str, Any], *, region: Any = None, p
     for st_name, word in (("missing", "missing"), ("partly blocked", "partly blocked"), ("moved", "moved"),
                           ("wrong size", "the wrong size"), ("extra", "extra (not in the drawing)")):
         if counts.get(st_name):
-            ids = ", ".join(f["id"] for f in features if f["status"] == st_name)
-            reasons.append(f"{counts[st_name]} opening(s) {word}: {ids}.")
+            # QA2 #25: at most 3 ids in one reason line ("X01, X02, X03 and 28 more")
+            ids = short_list([f["id"] for f in features if f["status"] == st_name])
+            n = counts[st_name]
+            reasons.append(f"{n} {'opening' if n == 1 else 'openings'} {word}: {ids}.")
     if material["missing"]:
         reasons.append(f"{len(material['missing'])} area(s) of missing material "
                        f"(largest {material['missing'][0]['area']:.1f} {unit}\u00b2).")
@@ -475,6 +477,22 @@ def compare(image: np.ndarray, drawing: dict[str, Any], *, region: Any = None, p
         "warnings": warnings, "timings_ms": timings,
         "image_size": [int(image.shape[1]), int(image.shape[0])],
     }
+
+
+def short_list(items: list[str], keep: int = 3) -> str:
+    """'A, B, C and 28 more' - reason lines stay one line (QA2 #25)."""
+    items = [str(x) for x in items]
+    if len(items) <= keep + 1:
+        return ", ".join(items)
+    return ", ".join(items[:keep]) + f" and {len(items) - keep} more"
+
+
+def _in_picture(pt: Any, w: int, h: int) -> bool:
+    try:
+        x, y = float(pt[0]), float(pt[1])
+    except (TypeError, ValueError, IndexError):
+        return False
+    return math.isfinite(x) and math.isfinite(y) and 0 <= x < w and 0 <= y < h
 
 
 def _material(part: PartShape, m: np.ndarray, d_out: np.ndarray, d_holes: list[np.ndarray],
@@ -576,14 +594,21 @@ def render_overlay(image: np.ndarray, report: dict[str, Any], max_side: int = 24
                         0.45 * th, RED, th, cv2.LINE_AA)
     for ft in report.get("features", []):
         stt = ft["status"]
-        col = GREEN if stt == "found" else (AMBER if stt == "extra" else RED)
-        cv2.polylines(img, [P(ft["polygon_px"])], True, col, th + (1 if stt != "found" else 0), cv2.LINE_AA, 4)
-        if stt != "found":
-            x, y = (np.asarray(ft["center_px"]) * f).astype(int)
-            r = int(max(10, 0.6 * math.sqrt(max(1.0, polygon_area(np.asarray(ft["polygon_px"]) * f)))))
+        # QA2 #24: features outside the picture have no place on it (they piled up at the top-left); plain names
+        if stt in ("out of view", "not visible") or not _in_picture(ft.get("center_px"), w, h):
+            continue
+        ok = stt in ("found", "located")
+        col = GREEN if ok else (AMBER if stt in ("extra", "not seen") else RED)
+        poly_px = ft.get("polygon_px") or []
+        if len(poly_px) >= 2:
+            cv2.polylines(img, [P(poly_px)], True, col, th + (0 if ok else 1), cv2.LINE_AA, 4)
+        if not ok:
+            x, y = (np.asarray(ft["center_px"], np.float64) * f).astype(int)
+            area_px = polygon_area(np.asarray(poly_px, np.float64) * f) if len(poly_px) >= 3 else 1.0
+            r = int(max(10, 0.6 * math.sqrt(max(1.0, area_px))))
             cv2.circle(img, (x, y), r, col, th, cv2.LINE_AA)
-            cv2.putText(img, f"{ft['id']} {stt}", (x + r + 4, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5 * th, col, th,
-                        cv2.LINE_AA)
+            cv2.putText(img, f"{ft.get('name') or ft['id']} {stt}", (x + r + 4, y), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.5 * th, col, th, cv2.LINE_AA)
     verdict = report.get("verdict", "")
     col = GREEN if verdict == "OK" else RED
     cv2.rectangle(img, (8, 8), (8 + 90 * th, 8 + 34 * th), col, -1)

@@ -100,6 +100,7 @@ def trace_picture(grey: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
     cv2.drawContours(filled, contours, big, 255, -1)
     ink_share = float(((ink > 0) & (filled > 0)).sum()) / max(1.0, float((filled > 0).sum()))
     sw = 1
+    half = 0.0
     if ink_share > 0.6:
         mode = "silhouette"
         mask = np.zeros((h, w), np.uint8)
@@ -115,6 +116,10 @@ def trace_picture(grey: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
         edge_len = sum(cv2.arcLength(c, True) for c in edges) or 1.0
         stroke = 2.0 * float((inked > 0).sum()) / edge_len
         sw = max(0, int(round(stroke / 2.0)))
+        # QA2 #19: the mask is NOT grown here any more (a whole-pixel dilation by round(stroke / 2) put hole edges
+        # up to a pixel past the stroke centre: holes read 1.7 % large); read_picture moves every traced edge to the
+        # stroke centre line with sub-pixel precision instead (half the measured stroke width)
+        half = max(0.0, stroke / 2.0)
         mask = np.zeros((h, w), np.uint8)
         # descendants of 'big': odd relative depth = inner edge of a stroke (material starts), even = outer edge of the
         # next stroke; material regions are relative depth 1 mod 4, hole interiors 3 mod 4
@@ -126,14 +131,11 @@ def trace_picture(grey: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
             if p == big and i != big:
                 members.append((d, i))
         members.sort()
-        kern = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * sw + 1, 2 * sw + 1)) if sw > 0 else None
         for d, i in members:
             if d % 2 == 0:
                 continue
             region = np.zeros((h, w), np.uint8)
             cv2.drawContours(region, contours, i, 255, -1)
-            if kern is not None:                       # from the stroke's inner edge to its centre line
-                region = cv2.dilate(region, kern)
             if d % 4 == 1:
                 mask[region > 0] = 255
             else:
@@ -142,7 +144,33 @@ def trace_picture(grey: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
             raise DrawingError("The outline in the picture is not closed.",
                                "Use a picture where the part outline is one closed line.")
         mask = cv2.bitwise_and(mask, filled)
-    return mask, {"mode": mode, "stroke_px": sw, "sheet_border": bool(frame), "base_depth": base_depth}
+    # where the true edge lies from the traced pixel centres (+ = the material grows), outer edge / hole edge:
+    # a filled silhouette's edge is half a pixel beyond its boundary pixels; on a line drawing the material mask
+    # includes the innermost ink pixels of the outline stroke (half a stroke minus half a pixel short of the centre).
+    # Holes are cleared with their boundary pixels (drawContours fills the traced pixels too), so the material
+    # starts one pixel later: 1.5 px back (minus half a stroke on a line drawing)
+    offsets = (0.5, 1.5) if mode == "silhouette" else (half - 0.5, 1.5 - half)
+    return mask, {"mode": mode, "stroke_px": sw, "half_stroke_px": round(half, 3), "sheet_border": bool(frame),
+                  "base_depth": base_depth, "edge_offset_px": [round(offsets[0], 3), round(offsets[1], 3)]}
+
+
+def _offset_edge(pts: np.ndarray, dist: float, outer: bool) -> np.ndarray:
+    """Move a traced mask edge (pixel centres of the boundary pixels) by 'dist' px away from the material: + = the
+    material grows. For an outer edge that is outwards, for a hole edge into the hole."""
+    if len(pts) < 5 or abs(dist) < 1e-6:
+        return pts
+    t = np.roll(pts, -2, axis=0) - np.roll(pts, 2, axis=0)
+    n = np.column_stack([t[:, 1], -t[:, 0]])
+    ln = np.hypot(n[:, 0], n[:, 1])
+    ln[ln == 0] = 1.0
+    n /= ln[:, None]
+    # orient n out of the polygon (probe with the shoelace sign: positive area = clockwise in image coordinates)
+    x, y = pts[:, 0], pts[:, 1]
+    signed = 0.5 * float((x * np.roll(y, -1) - np.roll(x, -1) * y).sum())
+    if signed < 0:
+        n = -n
+    # n now points out of the traced loop; material lies inside an outer loop and outside a hole loop
+    return pts + n * (dist if outer else -dist)
 
 
 def read_picture(data: bytes, *, mm_per_px: float | None = None, dpi: float | None = None) -> dict[str, Any]:
@@ -166,11 +194,15 @@ def read_picture(data: bytes, *, mm_per_px: float | None = None, dpi: float | No
         warnings.append("The picture has no scale, so the drawing is in pixels. A comparison takes the size from the "
                         "part; give mm per pixel or dpi on upload to compare real sizes.")
     contours, hier = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    off_outer, off_hole = (float(v) for v in how.get("edge_offset_px") or (0.0, 0.0))
     prims = []
-    for c in contours:
+    for ci, c in enumerate(contours):
         if cv2.contourArea(c) < 9:
             continue
         pts = c.reshape(-1, 2).astype(np.float64)
+        outer = hier is None or hier[0][ci][3] == -1
+        # QA2 #19: from the traced pixel centres to the true edge (silhouette) or the stroke centre line (line drawing)
+        pts = _offset_edge(pts, off_outer if outer else off_hole, outer)
         # pixel-centre contour of the mask: smooth the staircase a little
         if len(pts) >= 9:
             kern = np.ones(5) / 5.0

@@ -11,6 +11,10 @@ const FORMAT = { dxf: "DXF", svg: "SVG", picture: "Picture", cad3d: "3D CAD", st
 const enc = encodeURIComponent;
 const num = (v, d) => (v === null || v === undefined || !isFinite(v)) ? "-" : Number(v).toFixed(d === undefined ? 2 : d);
 const stCls = (s) => "st-" + String(s || "").replace(/\s+/g, "-");
+// QA2 #28: "512 bytes" below 1 kB (was "0 kB"), kB below 1 MB, then MB
+const fmtBytes = (n) => { n = Number(n) || 0; return n < 1024 ? n + (n === 1 ? " byte" : " bytes") : n < 1048576 ? (n / 1024).toFixed(n < 10240 ? 1 : 0) + " kB" : (n / 1048576).toFixed(1) + " MB"; };
+const featName = (f) => f.name || f.id;
+const inPic = (p, w, h) => Array.isArray(p) && p.length === 2 && isFinite(p[0]) && isFinite(p[1]) && p[0] >= 0 && p[1] >= 0 && (!w || p[0] < w) && (!h || p[1] < h);
 let drawings = [];
 let selected = qs.get("id") || "";
 
@@ -73,12 +77,12 @@ async function showDetail(id, box) {
       cad ? ["Mesh", cad.vertices + " points, " + cad.triangles + " triangles"] : null,
       cad ? ["Checksum", el("code", { class: "small" }, String(cad.mesh_sha256 || "").slice(0, 16) + "...")] : null,
       cad && cad.source_step ? ["STEP source", cad.source_step] : null,
-      ["Holes", holes.length ? el("div", { class: "dw-chips" }, holes.map((h) => el("span", { class: "dw-chip", title: h.id }, "\u00d8" + num(h.shape.diameter)))) :
-        (cad && cad.mounting_holes.length ? el("div", { class: "dw-chips" }, cad.mounting_holes.map((h) => el("span", { class: "dw-chip", title: h.id }, "\u00d8" + num(h.diameter)))) : "none")],
-      slots.length ? ["Slots", el("div", { class: "dw-chips" }, slots.map((h) => el("span", { class: "dw-chip" }, num(h.shape.length, 1) + " x " + num(h.shape.width, 1))))] : null,
+      ["Holes", holes.length ? el("div", { class: "dw-chips" }, holes.map((h) => el("span", { class: "dw-chip", title: h.id }, "\u00d8" + num(h.shape.diameter) + " " + model.units))) :
+        (cad && cad.mounting_holes.length ? el("div", { class: "dw-chips" }, cad.mounting_holes.map((h) => el("span", { class: "dw-chip", title: h.id }, "\u00d8" + num(h.diameter) + " mm"))) : "none")],
+      slots.length ? ["Slots", el("div", { class: "dw-chips" }, slots.map((h) => el("span", { class: "dw-chip" }, num(h.shape.length, 1) + " x " + num(h.shape.width, 1) + " " + model.units)))] : null,
       cuts.length ? ["Other openings", String(cuts.length)] : null,
       cad && cad.sites.length ? ["Clip sites", cad.sites.map((x) => x.id).join(", ")] : null,
-      ["File", m.filename + " (" + Math.round((m.bytes || 0) / 1024) + " kB)"],
+      ["File", m.filename + " (" + fmtBytes(m.bytes) + ")"],
       ["Added", fmtTime(m.created) + (m.user ? " by " + m.user : "")],
     ];
     const notes = (model.notes || []).map((n) => n.text).filter(Boolean);
@@ -140,13 +144,17 @@ async function cadLibraryDialog() {
   dlg.showModal();
   try {
     const r = await api("GET", "/api/drawings/cad-library", undefined, { quiet: true });
-    mount(box, r.part_numbers.length ? el("div", {},
-      el("p", { class: "small muted" }, "Qualified part models of this station (" + r.folder + "). Import one to compare parts with it."),
-      table([{ label: "Part number", key: "pn" }, { label: "", render: (x) => button("Import", async (e, b) => {
-        const m = await act(b, () => api("POST", "/api/drawings/import-cad", { part_number: x.pn }), (y) => "Imported " + y.title);
-        if (m) { dlg.close(); selected = m.id; loadList(); }
-      }) }], r.part_numbers.map((pn) => ({ pn }))))
-      : empty("The CAD library is empty.", "Put the part's .npz + .json in " + r.folder + ", or upload them here with Upload drawing."));
+    // QA2 #27: no server path in the dialog; a model already in the drawings is said, not imported twice
+    const rows = (r.items || r.part_numbers.map((pn) => ({ part_number: pn }))).map((x) => ({ pn: x.part_number, have: x.in_drawings || "" }));
+    mount(box, rows.length ? el("div", {},
+      el("p", { class: "small muted" }, "CAD library: the qualified part models of this station. Import one to compare parts with it."),
+      table([{ label: "Part number", key: "pn" }, { label: "In the drawings", render: (x) => x.have ? el("span", { class: "small muted" }, "as " + x.have) : "-" },
+        { label: "", render: (x) => button(x.have ? "Open" : "Import", async (e, b) => {
+          const m = await act(b, () => api("POST", "/api/drawings/import-cad", { part_number: x.pn }),
+            (y) => y.already ? x.pn + " is already in the drawings as " + y.title : "Imported " + y.title);
+          if (m) { dlg.close(); selected = m.id; history.replaceState(null, "", "/drawings?id=" + enc(m.id)); loadList(); }
+        }) }], rows))
+      : empty("The CAD library is empty.", "Ask the administrator to put the part's .npz + .json in the station's CAD library, or upload them here with Upload drawing."));
   } catch (err) { mount(box, errorBox(err)); }
 }
 
@@ -249,11 +257,13 @@ function overlay(w, h) {
     });
     (rep.features || []).forEach((f) => {
       const st = f.status;
-      const cls = (st === "found" || st === "located") ? (f.type === "clip site" ? "ov-feat-info" : "ov-feat-found") : st === "extra" || st === "not seen" ? "ov-feat-extra" : st === "not visible" ? "ov-feat-info" : "ov-feat-bad";
-      const tip = svgEl("title", {}, f.id + " " + f.type + ": " + st + (f.note ? " - " + f.note : ""));
+      // QA2 #24: plain names; features outside the picture are listed in the table only (they piled up top-left)
+      if (st === "out of view" || st === "not visible" || !inPic(f.center_px, w, h)) return;
+      const cls = (st === "found" || st === "located") ? (f.type === "clip site" ? "ov-feat-info" : "ov-feat-found") : st === "extra" || st === "not seen" ? "ov-feat-extra" : "ov-feat-bad";
+      const tip = svgEl("title", {}, featName(f) + " (" + f.type + "): " + st + (f.note ? " - " + f.note : ""));
       if (f.polygon_px && f.polygon_px.length >= 3) g.push(svgEl("polygon", { class: cls, "data-feat": f.id, "stroke-width": sw * 1.2, points: f.polygon_px.map((p) => p.join(",")).join(" ") }, tip));
-      else if (f.center_px) g.push(svgEl("circle", { class: cls, "data-feat": f.id, "stroke-width": sw * 1.2, cx: f.center_px[0], cy: f.center_px[1], r: sw * 6 }, tip));
-      if (st !== "found" && f.center_px) g.push(svgEl("text", { class: "ov-label", x: f.center_px[0] + sw * 8, y: f.center_px[1], "font-size": sw * 9 }, f.id + " " + st));
+      else g.push(svgEl("circle", { class: cls, "data-feat": f.id, "stroke-width": sw * 1.2, cx: f.center_px[0], cy: f.center_px[1], r: sw * 6 }, tip));
+      if (st !== "found" && st !== "located") g.push(svgEl("text", { class: "ov-label", x: f.center_px[0] + sw * 8, y: f.center_px[1], "font-size": sw * 9 }, featName(f) + " " + st));
     });
   }
   const svg = svgEl("svg", { viewBox: "0 0 " + w + " " + h, preserveAspectRatio: "none", "aria-hidden": "true" }, g);
@@ -282,6 +292,8 @@ function renderCompare() {
 function verdictCard() {
   const rep = cmp.report;
   if (!cmp.dmeta) return card("Measure the part", el("p", { class: "small muted" }, "No drawing chosen: export a measured drawing of the part below, or choose a drawing above to compare."));
+  if (cmp.job) return card("Result", el("div", { class: "cmp-verdict none busy", role: "status" }, "Comparing..."),
+    el("p", { class: "small muted" }, "The result of the last comparison is cleared until this one finishes."));
   if (!rep) return card("Result", el("div", { class: "cmp-verdict none" }, "Not compared yet"), el("p", { class: "small muted" }, "Press Compare. " + (cmp.partmap ? "The part map of this picture gives the part's outline." : "Draw an area round the part first if the picture shows more than the part.")));
   return card("Result", el("div", { class: "cmp-verdict " + (rep.verdict === "OK" ? "ok" : "ng"), role: "status" }, rep.verdict),
     el("ul", { class: "cmp-reasons" }, rep.reasons.map((r) => el("li", {}, r))),
@@ -299,7 +311,10 @@ function factsCard() {
     ["Scale", s.px_per_mm ? num(s.px_per_mm, 3) + " px/mm (" + s.source + ")" : "unknown"],
     rep.kind === "cad3d" ? ["Fit (overlap)", num(t.iou, 3) + ", " + num(t.distance_mm, 0) + " mm away"] : ["Turned", num(t.angle_deg, 2) + "\u00b0" + (t.mirrored ? ", mirrored" : "")],
     rep.kind !== "cad3d" ? ["Fit", num(t.fit_rms_px, 2) + " px rms, " + Math.round((t.inlier_share || 0) * 100) + " % of edges line up"] : null,
-    hand ? ["Hand", "expected " + (hand.expected || "-") + ", found " + (hand.found || "-") + (hand.checked_twin ? "" : " (other hand not on file)")] : null,
+    hand ? ["Hand", "expected " + (hand.expected || "-") + ", " + (hand.checked_twin && hand.confident === false
+      ? "RH or LH cannot be told from this view" + (hand.side === "B" ? " (B side)" : "")
+      : "found " + (hand.found || "-") + (hand.side === "A" || hand.side === "B" ? " (" + hand.side + " side)" : "")) + (hand.checked_twin ? "" : " (other hand not on file)")] : null,
+    rep.part ? ["Part outline", rep.part.source === "part map" ? "from the part map" : "found in the picture" + (rep.area && rep.area.drawn ? " (area + " + Math.round((rep.area.margin || 0) * 100) + " % margin)" : "")] : null,
     rep.silhouette ? ["Short shot / flash", num(rep.silhouette.missing_pct, 1) + " % / " + num(rep.silhouette.extra_pct, 1) + " %"] : null,
     ["Time", Math.round((rep.timings_ms || {}).total_ms || 0) + " ms"],
     ["Compared", fmtTime(rep.created) + (rep.user ? " by " + rep.user : "")]]));
@@ -346,7 +361,7 @@ function featuresCard() {
   const feats = rep.features || [];
   const desc = (d) => !d ? "-" : d.diameter !== undefined ? "\u00d8" + num(d.diameter) : d.length !== undefined && d.length !== null ? num(d.length, 1) + " x " + num(d.width, 1) : "-";
   return card("Holes, slots and sites", table([
-    { label: "Id", key: "id" }, { label: "Type", key: "type" },
+    { label: "Name", render: (f) => el("span", { title: f.id }, featName(f)) }, { label: "Type", key: "type" },
     { label: "Status", render: (f) => el("span", { class: stCls(f.status) }, f.status) },
     { label: "Drawing", render: (f) => desc(f.drawing) },
     { label: "Measured", render: (f) => desc(f.measured) },
@@ -366,26 +381,53 @@ function edgesCard() {
     segs, { onRow: (s) => highlight("data-seg", s.id) }));
 }
 
+function setVerdictTile() {
+  // the verdict card is the first card of the side column
+  const side = document.querySelector(".page-drawings .cmp-side");
+  if (side && side.firstChild) side.replaceChild(verdictCard(), side.firstChild);
+}
+
 async function startCompare(btn, tol, mirror) {
   const body = { capture_id: cmp.capture, drawing_id: cmp.drawing, tolerance_mm: Number(tol) || null, mirror };
   if (cmp.polygon && cmp.polygon.length >= 3) body.polygon = cmp.polygon;
   const r = await act(btn, () => api("POST", "/api/inspect/compare", body));
   if (!r) return;
   btn.disabled = true;
-  const bar = el("div", {}, el("div", { class: "small muted", id: "cmp-ptext" }, "Starting..."), el("div", { class: "cmp-progress" }, el("div", { id: "cmp-pbar" })));
+  cmp.job = r.job_id;
+  setVerdictTile();                       // QA2 #26: the old verdict is not left standing while re-comparing
+  const t0 = Date.now();
+  const cancel = button("Cancel", async (e, b) => {
+    b.disabled = true;
+    try { await api("POST", "/api/jobs/" + enc(r.job_id) + "/cancel", {}, { quiet: true }); } catch (err) { b.disabled = false; toast(err.message || "Could not cancel.", "error"); }
+  }, { title: "Stop this comparison" });
+  const bar = el("div", { class: "cmp-run" }, el("div", { class: "row gap-s cmp-run-head" }, el("div", { class: "small muted", id: "cmp-ptext" }, "Starting..."), cancel),
+    el("div", { class: "cmp-progress" }, el("div", { id: "cmp-pbar" })));
   mount("cmp-progress", bar);
+  const finish = () => { cmp.job = null; btn.disabled = false; };
   for (;;) {
     await new Promise((res) => setTimeout(res, 400));
     let j;
-    try { j = await api("GET", "/api/jobs/" + enc(r.job_id), undefined, { quiet: true }); } catch (err) { mount("cmp-progress", errorBox(err)); btn.disabled = false; return; }
+    try { j = await api("GET", "/api/jobs/" + enc(r.job_id), undefined, { quiet: true }); } catch (err) { finish(); setVerdictTile(); mount("cmp-progress", errorBox(err)); return; }
     const pb = document.getElementById("cmp-pbar"), pt = document.getElementById("cmp-ptext");
     if (pb) pb.style.width = Math.round((j.progress || 0) * 100) + "%";
     if (pt) pt.textContent = j.text || j.state;
-    if (j.state === "done") { toast("Compared: " + j.result.verdict, j.result.verdict === "OK" ? "ok" : "info"); await loadCompare(); return; }
-    if (j.state === "failed" || j.state === "error" || j.state === "cancelled") {
+    if (j.state === "done") {
+      finish();
+      await loadCompare();
+      // QA2 #26: a line under the picture instead of a toast (the toast covered the Measurements card at 1366 x 768)
+      mount("cmp-progress", el("div", { class: "small muted cmp-done", role: "status" }, "Compared: " + j.result.verdict + " (" + ((Date.now() - t0) / 1000).toFixed(1) + " s)."));
+      return;
+    }
+    if (j.state === "cancelled") {
+      finish(); await loadCompare();
+      mount("cmp-progress", el("div", { class: "small muted", role: "status" }, "Comparison cancelled. Press Compare to start again."));
+      return;
+    }
+    if (j.state === "failed" || j.state === "error") {
+      finish(); setVerdictTile();
       const e = j.error || {};
       mount("cmp-progress", errorBox({ message: e.message || (typeof e === "string" ? e : "The comparison failed."), action: e.action || "" }));
-      btn.disabled = false; return;
+      return;
     }
   }
 }
