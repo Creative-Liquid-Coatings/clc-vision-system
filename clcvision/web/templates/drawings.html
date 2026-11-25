@@ -1,0 +1,11 @@
+{% extends "shell.html" %}
+{% block title %}Drawings{% endblock %}
+{% block head %}<link rel="stylesheet" href="/static/css/drawings.css">{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div><h1 id="dw-title">Drawings</h1><div class="muted small" id="dw-sub">Engineering drawings of the parts: compare a part with its drawing, or measure a part into a drawing.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-drawings" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/page-drawings.js"></script>{% endblock %}

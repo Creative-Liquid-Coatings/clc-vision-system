@@ -1,0 +1,339 @@
+"""3D CAD drawings (2026-11-25, lane DRAW): the qualified finished-solid meshes (npz + json) the station already uses
+for locate.cad / inspect.silhouette, imported into the Drawings store, previewed and compared with a picture.
+
+Import: the archive is validated by clcvision.cad.model.load_model (strict: allow_pickle=False, exactly vertices / faces
+/ basis, mesh checksum). Optional clip sites (cad_feature_sites.json). A STEP file can be attached as the source
+document, but the station cannot tessellate STEP (no CAD kernel): the mesh must come from the CAD export.
+Compare: the part is segmented (segment.py), the model's rigid pose is registered on that silhouette
+(clcvision.cad.register), the drawing silhouette is projected (clcvision.cad.render) and judged like
+inspect.silhouette (tools.cad_tools.silhouette_compare: short shot / flash), plus per-edge deviation in mm, the mounting
+holes (open where the drawing has them) and the clip sites (where they are in the picture). With the other hand's
+model available (an LH/RH mirror pair), both are registered and the better fit names the hand.
+"""
+from __future__ import annotations
+
+import json
+import math
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+from scipy.spatial import cKDTree
+
+from ...cad.model import CadModel, CadModelError, load_model
+from ...cad.register import RegistrationError, register
+from ...cad.render import CameraPose, project, silhouette_mask
+from .geometry import perimeter, resample, seg_points, split_by_corners
+from .model import DrawingError
+from .segment import PartShape, SegmentError, from_partmap, segment_part, to_bgr
+
+SIL_PARAMS = {"band_mm": 25.0, "work_px": 240, "tolerance_mm": 2.0, "min_tolerance_px": 4.0, "iterations": 1,
+              "min_region_px": 30.0}
+
+
+def _jsonable_sites(raw: Any, part: str) -> dict[str, Any]:
+    """Clip sites of 'part' from a cad_feature_sites.json document ({"parts": {pn: {"clips": {name: [x,y,z]}}}})."""
+    if not isinstance(raw, dict):
+        return {}
+    entry = (raw.get("parts") or {}).get(part) if isinstance(raw.get("parts"), dict) else None
+    if not isinstance(entry, dict):
+        return {}
+    clips = entry.get("clips") or {}
+    return dict(clips) if isinstance(clips, dict) else {}
+
+
+def load_cad(folder: Path) -> CadModel:
+    """The CAD model stored in a drawing folder (original.npz + original.json [+ sites.json])."""
+    sites = {}
+    meta = json.loads((folder / "original.json").read_text(encoding="utf-8-sig"))
+    part = str(meta.get("part_number") or "")
+    sp = folder / "sites.json"
+    if sp.is_file():
+        try:
+            sites = _jsonable_sites(json.loads(sp.read_text(encoding="utf-8-sig")), part)
+        except ValueError:
+            sites = {}
+    return load_model(folder / "original.npz", folder / "original.json", sites)
+
+
+def _pca_pose(model: CadModel, size: tuple[int, int] = (1200, 900)) -> CameraPose:
+    """A pose looking along the model's thinnest direction (the 'drawing view'), filling about 80 % of 'size'."""
+    v = model.vertices[:: max(1, len(model.vertices) // 20000)]
+    c = v.mean(axis=0)
+    _u, _s, vt = np.linalg.svd(v - c, full_matrices=False)
+    ax, ay, az = vt[0], vt[1], vt[2]
+    if np.linalg.det(np.stack([ax, ay, az])) < 0:
+        az = -az
+    rot = np.stack([ax, ay, az])
+    rv = cv2.Rodrigues(rot)[0].ravel()
+    flat = (v - c) @ rot.T
+    span = np.ptp(flat[:, :2], axis=0)
+    f = 3000.0
+    z = f * max(span[0] / (0.8 * size[0]), span[1] / (0.8 * size[1])) + float(np.ptp(flat[:, 2]))
+    t = -rot @ c + np.array([0.0, 0.0, z])
+    return CameraPose((float(rv[0]), float(rv[1]), float(rv[2])), (float(t[0]), float(t[1]), float(t[2])), f)
+
+
+def cad_drawing_model(model: CadModel, *, source_step: str | None = None) -> dict[str, Any]:
+    """The Drawings-store model of a CAD archive: summary, holes, sites and a projected 2D outline (drawing view)."""
+    size = (1200, 900)
+    pose = _pca_pose(model, size)
+    mask = silhouette_mask(model, pose, size)
+    cs, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    zc = float((model.vertices.mean(axis=0) @ pose.rotation().T + np.asarray(pose.tvec))[2])
+    mm_per_px = zc / pose.f
+    outline = []
+    if cs:
+        c = max(cs, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+        c = cv2.approxPolyDP(c.astype(np.float32).reshape(-1, 1, 2), 0.8, True).reshape(-1, 2).astype(np.float64)
+        outline = c * mm_per_px
+    holes = []
+    hp = project(model.hole_centers, pose, size) if len(model.holes) else np.zeros((0, 2))
+    for h, p in zip(model.holes, hp):
+        holes.append({"id": h.id, "center_3d": [round(v, 3) for v in h.center], "diameter": round(2 * h.radius, 3),
+                      "view": [round(float(p[0]) * mm_per_px, 3), round(float(p[1]) * mm_per_px, 3)]})
+    sites = []
+    if model.sites:
+        names = list(model.sites)
+        sp = project(np.array([model.sites[n] for n in names]), pose, size)
+        for n, p in zip(names, sp):
+            sites.append({"id": n, "center_3d": [round(v, 3) for v in model.sites[n]],
+                          "view": [round(float(p[0]) * mm_per_px, 3), round(float(p[1]) * mm_per_px, 3)]})
+    pts = np.asarray(outline, np.float64).reshape(-1, 2)
+    lo = pts.min(axis=0) if len(pts) else np.zeros(2)
+    hi = pts.max(axis=0) if len(pts) else np.zeros(2)
+    loops = []
+    if len(pts) >= 3:
+        segs = split_by_corners(pts)
+        loops.append({"id": "L001", "role": "outline", "parent": None, "layer": "silhouette",
+                      "points": np.round(pts, 3).tolist(), "area": round(float(cv2.contourArea(pts.astype(np.float32))), 2),
+                      "perimeter": round(perimeter(pts), 2),
+                      "segments": [{"id": f"E{k + 1:02d}", "start": int(s["start"]), "end": int(s["end"]), "kind": "edge",
+                                    "radius": None, "length": round(perimeter(seg_points(pts, s), closed=False), 2)}
+                                   for k, s in enumerate(segs)], "shape": {"shape": "other"}})
+    summ = model.summary()
+    warnings = ["3D drawing: comparisons register the part's pose in the picture (part number and hand); the outline "
+                "shown is the view along the part's thinnest direction."]
+    return {"version": 1, "format": "cad3d", "units": "mm", "scale_known": True,
+            "unit_note": "3D CAD mesh in millimetres", "bbox": [round(float(lo[0]), 3), round(float(lo[1]), 3),
+                                                                 round(float(hi[0]), 3), round(float(hi[1]), 3)],
+            "outline": "L001" if loops else None, "loops": loops, "paths": [], "notes": [], "dimensions": [],
+            "warnings": warnings,
+            "summary": {"outline_size": [round(float(hi[0] - lo[0]), 2), round(float(hi[1] - lo[1]), 2)],
+                        "outline_area": loops[0]["area"] if loops else 0.0, "holes": len(holes), "slots": 0,
+                        "cutouts": 0, "hole_diameters": sorted(h["diameter"] for h in holes), "outlines": 1,
+                        "loops": len(loops), "open_paths": 0, "notes": 0, "dimensions": 0,
+                        "clip_sites": len(sites)},
+            "cad": {**summ, "mounting_holes": holes, "sites": sites, "source_step": source_step,
+                    "view_pose": pose.to_dict()},
+            "info": {}}
+
+
+def step_document_model(filename: str, data: bytes) -> dict[str, Any]:
+    head = data[:4000].decode("latin-1", "replace")
+    names = []
+    for key in ("FILE_NAME", "FILE_DESCRIPTION"):
+        i = head.find(key)
+        if i >= 0:
+            names.append(head[i:head.find(";", i) + 1][:300])
+    return {"version": 1, "format": "step", "units": "mm", "scale_known": True,
+            "unit_note": "STEP source document (not tessellated on this station)", "bbox": [0, 0, 0, 0],
+            "outline": None, "loops": [], "paths": [], "notes": [{"text": n, "pos": None, "height": 0, "kind": "header"}
+                                                                for n in names],
+            "dimensions": [],
+            "warnings": ["STEP is kept as the source document only: this station has no CAD kernel to turn STEP into "
+                         "a mesh. Upload the processed mesh (part .npz + .json from the CAD export) to compare parts."],
+            "summary": {"outline_size": [0, 0], "outline_area": 0, "holes": 0, "slots": 0, "cutouts": 0,
+                        "hole_diameters": [], "outlines": 0, "loops": 0, "open_paths": 0, "notes": len(names),
+                        "dimensions": 0}, "info": {"filename": filename}}
+
+
+def _filled(part: PartShape, shape: tuple[int, int]) -> np.ndarray:
+    m = np.zeros(shape, np.uint8)
+    cv2.fillPoly(m, [np.round(part.outer * 16).astype(np.int32).reshape(-1, 1, 2)], 255, cv2.LINE_8, 4)
+    return m
+
+
+def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partmap: dict[str, Any] | None = None,
+                tolerance_mm: float = 2.0, twin: CadModel | None = None, focal: float | None = None,
+                progress: Callable[[float, str], None] | None = None) -> dict[str, Any]:
+    prog = progress or (lambda f, t: None)
+    t0 = time.perf_counter()
+    img = to_bgr(image)
+    h, w = img.shape[:2]
+    tol = float(tolerance_mm)
+    prog(0.05, "Finding the part")
+    part = from_partmap(partmap) if partmap else None
+    if part is None:
+        try:
+            part = segment_part(img, region)
+        except SegmentError as exc:
+            raise DrawingError(str(exc), exc.action) from exc
+    lo = np.floor(part.outer.min(axis=0)).astype(int)
+    hi = np.ceil(part.outer.max(axis=0)).astype(int)
+    pad = 10
+    box = (max(0, lo[0] - pad), max(0, lo[1] - pad), min(w, hi[0] + pad), min(h, hi[1] + pad))
+    mask = _filled(part, (h, w))
+    timings = {"part_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
+    prog(0.2, f"Registering {model.part_number} {model.hand}".strip())
+    t1 = time.perf_counter()
+    tried = []
+    for cand in [model] + ([twin] if twin is not None else []):
+        try:
+            reg = register(img, cand, box, focal=focal, mask=mask)
+            tried.append((reg.iou, cand, reg))
+        except RegistrationError as exc:
+            tried.append((0.0, cand, exc))
+    timings["register_ms"] = round((time.perf_counter() - t1) * 1000.0, 1)
+    tried.sort(key=lambda x: -x[0])
+    best_iou, best_model, reg = tried[0]
+    if isinstance(reg, Exception) or best_iou <= 0:
+        raise DrawingError(f"The 3D drawing could not be lined up with the part: {reg}",
+                           "Check that this is the right part number, that the whole part is in the picture and in the "
+                           "drawn area, and try again.")
+    own = next(x for x in tried if x[1] is model)
+    hand_found = best_model.hand
+    wrong_hand = best_model is not model and best_iou > own[0] + 0.02
+    if not wrong_hand:
+        best_model, reg = model, own[2] if not isinstance(own[2], Exception) else reg
+    pose = reg.pose
+    prog(0.6, "Comparing with the drawing")
+    t2 = time.perf_counter()
+    sil = silhouette_mask(best_model, pose, (w, h))
+    cs, _ = cv2.findContours(sil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs:
+        raise DrawingError("The drawing's outline is not in the picture at the registered pose.")
+    poly = max(cs, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+    zc = float((best_model.vertices.mean(axis=0) @ pose.rotation().T + np.asarray(pose.tvec))[2])
+    ppm = pose.f / zc
+    from ...tools.cad_tools import (
+        silhouette_compare,  # import only: the station's own short shot / flash logic
+    )
+    from ...tools.common import FrameImage
+    params = dict(SIL_PARAMS, tolerance_mm=tol)
+    stats = silhouette_compare(FrameImage(img), poly, ppm, params)
+    # per-edge deviation (signed: + part beyond the drawing, - missing), in mm at the part's depth
+    outer_pts, outer_n = part.outer_with_normals(0.5)
+    tree = cKDTree(outer_pts)
+    segs = split_by_corners(poly)
+    seg_out = []
+    all_dev = []
+    for k, sg in enumerate(segs):
+        p = resample(seg_points(poly, sg), 1.0, closed=False)[0]
+        d, j = tree.query(p)
+        sign = np.where(((p - outer_pts[j]) * outer_n[j]).sum(axis=1) > 0, -1.0, 1.0)
+        dev = d * sign / ppm
+        all_dev.append(dev)
+        ia = int(np.argmax(np.abs(dev)))
+        thin = np.linspace(0, len(p) - 1, min(len(p), 120)).astype(int)
+        p90 = float(np.percentile(np.abs(dev), 90))
+        seg_out.append({"id": f"E{k + 1:02d}", "kind": "edge", "radius": None,
+                        "length": round(perimeter(p, closed=False) / ppm, 2), "max_dev": round(float(abs(dev[ia])), 3),
+                        "signed_max": round(float(dev[ia]), 3), "mean_dev": round(float(np.abs(dev).mean()), 3),
+                        "p90_dev": round(p90, 3),
+                        "status": "ok" if p90 <= tol else "out", "where_px": np.round(p[ia], 1).tolist(),
+                        "points_px": np.round(p[thin], 1).tolist(), "dev": np.round(dev[thin], 3).tolist()})
+    devs = np.concatenate(all_dev) if all_dev else np.zeros(1)
+    features = []
+    fx = cv2.dilate(mask, np.ones((3, 3), np.uint8))
+    if len(best_model.holes):
+        hp = project(best_model.hole_centers, pose, (w, h))
+        for hole, p in zip(best_model.holes, hp):
+            r_px = hole.radius * pose.f / max(1e-6, float((np.asarray(hole.center) @ pose.rotation().T + np.asarray(pose.tvec))[2]))
+            entry = {"id": hole.id, "type": "hole", "center_px": np.round(p, 1).tolist(),
+                     "drawing": {"diameter": round(2 * hole.radius, 3)},
+                     "polygon_px": np.round(np.column_stack([p[0] + r_px * np.cos(np.linspace(0, 6.283, 24)),
+                                                             p[1] + r_px * np.sin(np.linspace(0, 6.283, 24))]), 1).tolist()}
+            if not np.isfinite(p).all() or not (0 <= p[0] < w and 0 <= p[1] < h):
+                entry.update(status="not visible", note="Outside the picture.")
+            else:
+                ring = np.column_stack([p[0] + 0.5 * r_px * np.cos(np.linspace(0, 6.283, 16)),
+                                        p[1] + 0.5 * r_px * np.sin(np.linspace(0, 6.283, 16))])
+                pts = np.vstack([p[None, :], ring])
+                open_share = 1.0 - float(part.contains_fast(pts).mean())
+                entry["open_share"] = round(open_share, 3)
+                if open_share >= 0.5:
+                    entry["status"] = "found"
+                else:
+                    entry["status"] = "not seen"
+                    entry["note"] = ("No opening seen here: the hole may be missing, or it faces away from the camera "
+                                     "(seen side-on it looks closed).")
+            features.append(entry)
+    for name, xyz in (best_model.sites or {}).items():
+        p = project(np.array([xyz]), pose, (w, h))[0]
+        features.append({"id": name, "type": "clip site", "status": "located" if np.isfinite(p).all() and
+                         0 <= p[0] < w and 0 <= p[1] < h else "not visible", "center_px": np.round(p, 1).tolist(),
+                         "polygon_px": [], "note": "Clip tower position from the drawing."})
+    material = {"missing": [], "extra": []}
+    for kind, key in (("missing", "missing_contours"), ("extra", "extra_contours")):
+        for c in stats[key][:30]:
+            c = np.asarray(c, np.float64)
+            a = float(cv2.contourArea(c.astype(np.float32))) / (ppm * ppm)
+            material[kind].append({"kind": kind, "area": round(a, 2), "center_px": np.round(c.mean(axis=0), 1).tolist(),
+                                   "polygon_px": np.round(c, 1).tolist()[:200], "depth": None})
+    timings["compare_ms"] = round((time.perf_counter() - t2) * 1000.0, 1)
+    reasons = []
+    if wrong_hand:
+        reasons.append(f"Wrong hand: the part fits {best_model.part_number} {best_model.hand} better than "
+                       f"{model.part_number} {model.hand} (overlap {best_iou:.2f} against {own[0]:.2f}).")
+    out = [s for s in seg_out if s["status"] == "out"]
+    # the verdict is the station's silhouette check (inspect.silhouette default limits); the per-edge deviations of a
+    # 3D part are shown for information (a 3D edge at another depth than the part's centre reads a few mm off)
+    if stats["missing_pct"] > 2.0:
+        reasons.append(f"Short shot: {stats['missing_pct']:.1f} % of the drawing area has no material.")
+    elif stats["largest_missing_pct"] > 1.0:
+        reasons.append(f"Short shot: one area of {stats['largest_missing_mm2']:.0f} mm\u00b2 has no material.")
+    if stats["extra_pct"] > 3.0:
+        reasons.append(f"Flash: {stats['extra_pct']:.1f} % material outside the drawing.")
+    if stats["out_of_view_pct"] > 1.0:
+        reasons.append(f"{stats['out_of_view_pct']:.0f} % of the part is outside the picture.")
+    verdict = "NG" if reasons else "OK"
+    if not reasons:
+        reasons.append(f"Everything within \u00b1{tol:g} mm.")
+    if out:
+        worst = max(out, key=lambda s: s["p90_dev"])
+        warnings_edges = [f"{len(out)} of {len(seg_out)} edges lie more than {tol:g} mm from the drawing for most of "
+                          f"their length (worst {worst['id']}, {worst['signed_max']:+.1f} mm); the verdict uses the "
+                          "silhouette check."]
+    else:
+        warnings_edges = []
+    warnings = warnings_edges + ["Sizes are in mm at the part's distance from the camera (from the registered 3D pose).",
+                "Mounting holes that face away from the camera look closed; they are reported as not seen, not as "
+                "missing."]
+    timings["total_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+    rv, tv = pose.rvec, pose.tvec
+    return {
+        "version": 1, "kind": "cad3d", "verdict": verdict, "reasons": reasons, "tolerance": tol, "unit": "mm",
+        "scale": {"px_per_mm": round(ppm, 5), "source": "3D pose", "note": "Scale from the registered 3D pose.",
+                  "drawing_units": "mm"},
+        "transform": {"pose": pose.to_dict(), "iou": round(float(reg.iou), 4),
+                      "edge_fit_px": None if not math.isfinite(reg.edge_fit_px) else round(reg.edge_fit_px, 2),
+                      "mirrored": False, "angle_deg": round(math.degrees(float(np.linalg.norm(rv))), 2),
+                      "scale_px_per_unit": round(ppm, 5), "distance_mm": round(zc, 1),
+                      "candidates": [{"part_number": c.part_number, "hand": c.hand, "iou": round(float(i), 4)}
+                                     for i, c, _r in tried], "tvec": [round(v, 2) for v in tv]},
+        "hand": {"expected": model.hand, "found": hand_found, "part_number": best_model.part_number,
+                 "wrong_hand": wrong_hand, "checked_twin": twin is not None},
+        "silhouette": {k: (round(float(v), 3) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None)
+                       for k, v in stats.items() if not k.endswith("_contours")},
+        "part": {"source": part.source, "outline_px": np.round(part.outer[np.linspace(0, len(part.outer) - 1,
+                 min(800, len(part.outer))).astype(int)], 1).tolist(), "holes_px": [], "area": None,
+                 "info": part.info, "markings_ignored": len(part.markings)},
+        "outline": {"max_dev": round(float(np.abs(devs).max()), 3), "mean_dev": round(float(np.abs(devs).mean()), 3),
+                    "within_share": round(float((np.abs(devs) <= tol).mean()), 4), "segments_out": len(out),
+                    "segments": len(seg_out), "id": "L001", "segments_list": seg_out},
+        "features": features, "material": material,
+        "summary": {"edges": len(seg_out), "edges_out": len(out), "features": len(features),
+                    "found": sum(1 for f in features if f["status"] in ("found", "located")),
+                    "missing": 0, "moved": 0, "wrong_size": 0, "extra": 0,
+                    "not_seen": sum(1 for f in features if f["status"] == "not seen"),
+                    "max_dev": round(float(np.abs(devs).max()), 3), "mean_dev": round(float(np.abs(devs).mean()), 3)},
+        "warnings": warnings, "timings_ms": timings, "image_size": [int(w), int(h)],
+    }
+
+
+def is_cad_error(exc: BaseException) -> bool:
+    return isinstance(exc, CadModelError)
