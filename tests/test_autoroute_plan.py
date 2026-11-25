@@ -18,7 +18,12 @@ from clcvision.ptz.model import default_model
 from clcvision.ptz.sim import PtzSimDriver
 from clcvision.runtime.aim import aim_angles
 from clcvision.testing.cad import LH, RH, image, poses
-from tests.fixtures.autoroute.scene import HOME, cad_library, fascia_scene, overview_truth_px
+from tests.fixtures.autoroute.scene import (
+    HOME,
+    cad_library,
+    fascia_scene,
+    overview_truth_px,
+)
 
 
 def _rig(variant="good", hand="RH", time_scale=8.0):

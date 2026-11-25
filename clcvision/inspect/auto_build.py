@@ -26,7 +26,15 @@ import cv2
 import numpy as np
 
 from ..engine import TeachError, execute, teach_tool, tool_types
-from ..model.program import AimSpec, CameraRole, Limits, Program, Reason, ROISpec, ToolSpec
+from ..model.program import (
+    AimSpec,
+    CameraRole,
+    Limits,
+    Program,
+    Reason,
+    ROISpec,
+    ToolSpec,
+)
 from ..model.status import ToolStatus, TotalStatus
 from ..scan.build import merge_resources
 from .autoprogram import code_pattern
@@ -212,8 +220,8 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     site_px = [(st["x"], st["y"]) for st in sites]
     mask = part_mask
     if mask is None:
-        from .auto_cad import shade
         from ..cad.render import CameraPose
+        from .auto_cad import shade
         model = None
         try:
             from ..cad.model import CadLibrary
@@ -255,7 +263,6 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     home = plan.get("home") or {}
     over_m = ptz_model.scaled_to(w, h) if ptz_model is not None and (ptz_model.width, ptz_model.height) != (w, h)         else ptz_model
     placements: dict[str, Any] = {}
-    focus_mode = plan.get("focus", "auto")
     for shot in plan["shots"]:
         sid = shot["id"]
         img = shots.get(sid)

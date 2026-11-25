@@ -279,8 +279,13 @@ def auto_identify(body: IdentifyBody, request: Request) -> dict[str, Any]:
 
 # ------------------------------------------------------------------------------------------------ plan
 def _plan(request: Request, body: PlanBody) -> dict[str, Any]:
-    from ...inspect.autoroute import AutoRouteError, overview_checks, plan_route, plan_sites
     from ...inspect.auto_build import surface_types
+    from ...inspect.autoroute import (
+        AutoRouteError,
+        overview_checks,
+        plan_route,
+        plan_sites,
+    )
     meta = _meta(request, body.capture_id)
     st = _store(request)
     ident = st.load_json(body.capture_id, IDENT)

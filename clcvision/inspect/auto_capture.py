@@ -8,6 +8,7 @@ camera has no autofocus), grab, hand the close-up over (on_shot), and check for 
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import Callable
 from typing import Any
@@ -52,7 +53,7 @@ def capture_shots(ptz: Any, plan: dict[str, Any], *, check: Callable[[], None] |
             pose = ptz.pose()
             info = {"id": shot["id"], "order": shot.get("order", i + 1), "pose": pose, "settled": bool(mv.settled),
                     "settle_ms": round(float(mv.settle_ms), 1), "move_ms": round(t_move, 1),
-                    "focus": fval, "sharpness": None if sharp != sharp else round(float(sharp), 2),
+                    "focus": fval, "sharpness": None if math.isnan(sharp) else round(float(sharp), 2),
                     "focus_curve": curve, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                     "frame_meta": dict(getattr(frame, "meta", {}) or {})}
             if on_shot is not None:

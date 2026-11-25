@@ -86,7 +86,7 @@ def _blob_box(image: np.ndarray, pad: float = 0.08) -> tuple[int, int, int, int]
     fg = (dist > max(12.0, 2.0 * spread)).astype(np.uint8)
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
-    n, lab_cc, stats, _ = cv2.connectedComponentsWithStats(fg)
+    n, _labels, stats, _ = cv2.connectedComponentsWithStats(fg)
     if n <= 1:
         return None
     i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
