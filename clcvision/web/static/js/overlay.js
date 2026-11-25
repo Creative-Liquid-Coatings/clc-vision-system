@@ -51,19 +51,53 @@ function drawOne(g, o, scale, placed) {
   }
 }
 
+// Operation-screen pass (2026-11-25, lane RUN): every tool window carries its number "T001" (program order, 3 digits) in the
+// tool's judgement colour: green OK, red NG, yellow not evaluated (error / not run), grey report only. The colour
+// comes from the theme (CSS classes tno ok|ng|ne|ro), the number from the tool's place in the result (program order).
+export const toolNo = (index) => "T" + String(index + 1).padStart(3, "0");
+const TNO_CLASS = { OK: "ok", NG: "ng", ERROR: "ne", NOT_EXECUTED: "ne", REPORT_ONLY: "ro" };
+
+// Top-left corner of everything a tool drew (image px), or null.
+function toolBox(overlays) {
+  let x = Infinity, y = Infinity;
+  for (const o of overlays || []) {
+    const pts = o.points || [];
+    if (o.kind === "circle") {
+      const cp = circleParams(pts);
+      if (cp) { x = Math.min(x, cp[0] - cp[2]); y = Math.min(y, cp[1] - cp[2]); }
+      continue;
+    }
+    for (const q of pts) if (q.length >= 2) { x = Math.min(x, q[0]); y = Math.min(y, q[1]); }
+  }
+  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+}
+
+function drawNumber(g, t, index, scale, placed) {
+  const cls = TNO_CLASS[t.status_name];
+  const box = cls ? toolBox(t.overlays) : null;
+  if (!box) return;
+  const label = toolNo(index);
+  const x = box[0] + 3 * scale;
+  const y = placeLabel(placed, label, x, box[1] + 20 * scale, scale * 1.5);   // inside the window's top-left corner
+  if (y === null) return;
+  g.appendChild(svgEl("text", { class: "tno " + cls, x, y, "font-size": 19 * scale, "stroke-width": 3.5 * scale }, label));
+}
+
 // tools: tool views ({tool_id, camera_role, overlays}); only overlays of tools on this camera role are drawn.
-export function drawOverlays(svg, tools, role, width, height) {
+// opts.numbers: also write the tool number (T001...) on each tool window (the Run screen).
+export function drawOverlays(svg, tools, role, width, height, opts = {}) {
   svg.replaceChildren();
   svg.setAttribute("viewBox", "0 0 " + width + " " + height);
   const scale = Math.max(width, height) / 900;
   const root = svgEl("g", { transform: "translate(0.5 0.5)" });
   const placed = [];
-  for (const t of tools || []) {
-    if (role && t.camera_role && t.camera_role !== role) continue;
+  (tools || []).forEach((t, index) => {
+    if (role && t.camera_role && t.camera_role !== role) return;
     const g = svgEl("g", { class: "tool", "data-tool": t.tool_id });
+    if (opts.numbers) drawNumber(g, t, index, scale, placed);           // first, so the names move instead
     for (const o of t.overlays || []) drawOne(g, o, scale, placed);
     root.appendChild(g);
-  }
+  });
   svg.appendChild(root);
 }
 
@@ -86,11 +120,11 @@ export function evidenceViewer(image, tools, opts = {}) {
   return box;
 }
 
-// Night 2 (2026-11-23): zoomable image for the Run screen (Keyence style). Mouse wheel zooms around the cursor, drag
+// Night 2 (2026-11-23): zoomable image for the Run screen (controller style). Mouse wheel zooms around the cursor, drag
 // pans, double-click (or "0") fits, "+"/"-" zoom. The image is sized in CSS pixels (not CSS-scaled), so the SVG overlay
 // strokes stay crisp at any zoom. A new image is decoded off-screen and then swapped in: no blank frame between
 // back-to-back results, and the zoom is kept while the image size stays the same (inspect one area part after part).
-export function zoomViewer({ onZoom = null, onSize = null } = {}) {
+export function zoomViewer({ onZoom = null, onSize = null, numbers = false } = {}) {
   let img = el("img", { alt: "", draggable: "false" });
   const svg = svgEl("svg", { class: "ovl", "aria-hidden": "true" });
   const canvas = el("div", { class: "zv-canvas", hidden: true }, img, svg);
@@ -192,7 +226,7 @@ export function zoomViewer({ onZoom = null, onSize = null } = {}) {
         return false;
       }
       swap(pre);
-      drawOverlays(svg, tools, role, nat.w, nat.h);
+      drawOverlays(svg, tools, role, nat.w, nat.h, { numbers });
       svg.hidden = false;
       return true;
     },
