@@ -1,4 +1,4 @@
-// Set up a new part with a FIXED camera, Keyence-style step flow (night 2, lane SETUP, 2026-11-23):
+// Set up a new part with a FIXED camera, controller-style step flow (night 2, lane SETUP, 2026-11-23):
 // 1 Camera -> 2 Master images -> 3 Part position -> 4 Checks -> 5 Test -> 6 Save & run.
 // The arch liner recipe (POST /api/quick-setup) proposes and teaches the whole program from the master pictures; the
 // readability check says in plain words whether the camera position can read the code and the date sticker.

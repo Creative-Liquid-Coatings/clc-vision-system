@@ -516,6 +516,11 @@ class FakeFleet:
             return Frame(render(4600 + self._frame, "side" if role == "side" else "main", None), self._frame, time.time_ns(), serial, status,
                          hashlib.sha256(serial.encode()).hexdigest()[:16])
 
+    def preview(self, serial: str) -> Frame:
+        """Live-view frame. Like the real fleet's fallback for drivers without a stream: a snapshot. (QA pass
+        2026-11-25: the fake had no preview, so the Set-up-a-new-part camera step showed "Internal error" every 2 s.)"""
+        return self.snapshot(serial)
+
     def apply_profile(self, station: str, role: str, profile: CameraProfile) -> AppliedSettings:
         with self._lock:
             b = self._bindings.get(role)

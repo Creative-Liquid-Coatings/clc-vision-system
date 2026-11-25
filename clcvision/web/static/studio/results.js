@@ -1,5 +1,5 @@
 // Live result panel: total, cycle time, NG reasons with corrective actions and per-tool value-vs-limit bars
-// (Keyence style). Margins come from the server (routes/studio.py judge_checks); the engine status stays
+// (controller style). Margins come from the server (routes/studio.py judge_checks); the engine status stays
 // authoritative and the bars explain it.
 import { el, badge, fmtNum, statusClass } from "/static/js/common.js";
 import { S, emit, toolById, select } from "./store.js";

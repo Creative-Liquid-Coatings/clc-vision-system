@@ -76,7 +76,7 @@ dialog .dlg-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 
 .viewer-row .viewer { flex: 1 1 0; cursor: pointer; }
 .viewer-row .viewer.sel { outline: 3px solid var(--accent); }
 
-/* tool rows (Keyence-style value vs limits) */
+/* tool rows (controller-style value vs limits) */
 .tools { display: flex; flex-direction: column; }
 .trow { display: grid; grid-template-columns: 104px minmax(0, 1.2fr) minmax(130px, 1fr); gap: 4px 10px; align-items: center; padding: 7px 4px; border-bottom: 1px solid var(--line-2); }
 .trow:last-child { border-bottom: 0; }
@@ -276,7 +276,7 @@ dialog.confirm .dlg-foot .btn { min-width: 96px; justify-content: center; min-he
 .rev-note.clamp.open { display: block; -webkit-line-clamp: unset; }
 
 
-/* ==== Night 2 (2026-11-23): Creative Liquid Coatings Vision System - Keyence-like shell and Run screen ==== */
+/* ==== Night 2 (2026-11-23): Creative Liquid Coatings Vision System - controller-like shell and Run screen ==== */
 :root { --chip-test: #f59e0b; --chip-prod: #16a34a; --lamp-ok: #22c55e; --lamp-busy: #3b82f6; --lamp-warn: #f59e0b; --lamp-ng: #ef4444; --lamp-fault: #c084fc; --lamp-idle: #6b7680; }
 .topbar svg, .nav svg, .statusbar svg { fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
 

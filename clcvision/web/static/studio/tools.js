@@ -283,7 +283,7 @@ function renameTool(oldId, raw) {
   return true;
 }
 
-// Keep the ROI where it is on screen when the frame changes (both poses known), like Keyence position adjustment.
+// Keep the ROI where it is on screen when the frame changes (both poses known), like a vision controller's position adjustment.
 function changeFixture(t, fixture) {
   const before = frameFor(t);
   const after = frameFor({ ...t, fixture });

@@ -492,7 +492,7 @@ def margin(value: float, lo: float | None, hi: float | None) -> tuple[float | No
 
 def judge_checks(spec: ToolSpec | None, result: Any) -> list[dict[str, Any]]:
     """Per judged value: limits, margin and display state (ok/near/ng/nv). Display only - the engine's tool status
-    stays authoritative; this explains it (Keyence value-vs-limit bars)."""
+    stays authoritative; this explains it (controller-style value-vs-limit bars)."""
     if spec is None:
         return []
     try:

@@ -39,7 +39,7 @@
 @media (max-width: 1100px) { .live-grid { grid-template-columns: 1fr; } }
 
 
-/* Add a camera (keyence lane CAMS): Find cameras for every kind, cards, manual add, Fix IP, diagnostics.
+/* Add a camera (lane CAMS, 2026-11-25): Find cameras for every kind, cards, manual add, Fix IP, diagnostics.
    Shared CSS variables only. */
 .add-steps { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 2px; }
 .add-steps span { padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-size: 13px;

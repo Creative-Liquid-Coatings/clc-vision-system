@@ -104,7 +104,7 @@ label.f { display: flex; flex-direction: column; gap: 3px; font-size: 13px; colo
 .banner.ok { background: var(--ok-bg); border-color: var(--ok-line); }
 .empty { padding: 28px; text-align: center; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); background: var(--panel-2); }
 
-/* Value-vs-limit bar (Keyence style): band = tolerance, mark = measured value */
+/* Value-vs-limit bar (controller style): band = tolerance, mark = measured value */
 .vbar { position: relative; height: 10px; background: var(--idle-bg); border-radius: 5px; overflow: hidden; min-width: 120px; }
 .vbar .band { position: absolute; top: 0; bottom: 0; background: var(--ok-line); }
 .vbar .mark { position: absolute; top: -2px; bottom: -2px; width: 3px; background: var(--ok); border-radius: 1px; }
