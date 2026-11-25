@@ -157,9 +157,9 @@ class MoveBody(BaseModel):
 def ptz_move(serial: str, body: MoveBody, request: Request) -> dict[str, Any]:
     require_at_least(request, "technician")
     svc = _svc(request)
+    ctl = svc.control(serial)                 # "not-ptz" before any station refusal
     svc.guard(serial)
     try:
-        ctl = svc.control(serial)
         kw: dict[str, Any] = {}
         rel = any(v is not None for v in (body.dpan, body.dtilt, body.dzoom, body.dfocus))
         pose = ctl.pose() if rel else {}
@@ -190,9 +190,10 @@ class WaitBody(BaseModel):
 def ptz_home(serial: str, request: Request, body: WaitBody | None = None) -> dict[str, Any]:
     require_at_least(request, "technician")
     svc = _svc(request)
+    ctl = svc.control(serial)
     svc.guard(serial)
     try:
-        return svc.control(serial).home(wait=bool(body and body.wait)).to_dict()
+        return ctl.home(wait=bool(body and body.wait)).to_dict()
     except ServiceError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -215,9 +216,9 @@ def ptz_aim(serial: str, body: AimBody, request: Request) -> dict[str, Any]:
     of the live view given as fractions (fx, fy) of its width and height."""
     require_at_least(request, "technician")
     svc = _svc(request)
+    ctl = svc.control(serial)
     svc.guard(serial)
     try:
-        ctl = svc.control(serial)
         m = svc.model(serial, ctl)
         pose = ctl.pose()
         if body.capture_id:

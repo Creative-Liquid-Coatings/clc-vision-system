@@ -35,7 +35,7 @@ import numpy as np
 
 from ..acquisition.base import Frame, FrameStatus
 from ..model.camera import CameraProfile
-from ..runtime.aim import STILL_FRAMES, STILL_LEVEL, change, sharpness, thumbnail
+from ..runtime.aim import STILL_FRAMES, STILL_LEVEL, sharpness
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +43,21 @@ AXES = {"pan": "Pan", "tilt": "Tilt", "zoom": "Zoom", "focus": "Focus"}
 TOLERANCE = {"pan": 1.0, "tilt": 1.0, "zoom": 200.0, "focus": 30.0}   # read-back slack (units)
 GRAB_TIMEOUT_MS = 2000
 FOCUS_STABLE = 0.06          # two frames whose sharpness agrees this closely: focus has stopped moving
+NOISE_MARGIN = 1.7           # "still" = change below STILL_LEVEL or below this many times the quietest pair seen
+
+
+def thumbnail(img: np.ndarray) -> np.ndarray:
+    """Small, area-averaged, blurred grey picture: motion shows, sensor noise mostly does not."""
+    import cv2  # noqa: PLC0415
+    g = img if img.ndim == 2 else cv2.cvtColor(img[..., :3], cv2.COLOR_BGR2GRAY)
+    if g.dtype != np.uint8:
+        g = (g.astype(np.float32) / max(float(g.max()), 1.0) * 255.0).astype(np.uint8)
+    t = cv2.resize(g, (160, 90), interpolation=cv2.INTER_AREA).astype(np.float32)
+    return cv2.GaussianBlur(t, (0, 0), 1.0)
+
+
+def change(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.mean(np.abs(a - b)))
 
 
 class PtzError(RuntimeError):
@@ -203,6 +218,7 @@ class FeaturePtz:
         deadline = t0 + max(0.1, float(timeout_s))
         prev: np.ndarray | None = None
         still = frames = resent = 0
+        floor = float("inf")          # the quietest frame pair so far ~ the sensor noise once the camera stops
         last: Frame | None = None
         pose: dict[str, Any] = {}
         while True:
@@ -212,7 +228,9 @@ class FeaturePtz:
                 last = frame
                 th = thumbnail(frame.image)
                 if prev is not None:
-                    still = still + 1 if change(th, prev) < STILL_LEVEL else 0
+                    c = change(th, prev)
+                    floor = min(floor, c)
+                    still = still + 1 if (c < STILL_LEVEL or (frames > 3 and c < NOISE_MARGIN * floor)) else 0
                 prev = th
             else:
                 prev, still = None, 0
