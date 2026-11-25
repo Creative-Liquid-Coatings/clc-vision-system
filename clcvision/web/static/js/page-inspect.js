@@ -529,7 +529,7 @@ function drawingTab() {
   const dw = S.drawings.find((d) => d.id === S.drawSel);
   const viewer = S.cap && S.drawSel ? "/drawings?capture=" + encodeURIComponent(S.cap.id) + "&drawing=" + encodeURIComponent(S.drawSel) + (areaParam() ? "&area=" + encodeURIComponent(areaParam()) : "") : null;
   const out = [el("div", { class: "ins-sec" }, el("h3", {}, "Engineering drawing"), el("div", { class: "ins-row" }, sel),
-    dw && dw.format === "cad3d" ? el("div", { class: "ins-note" }, "3D CAD drawing: the compare lines the part up in 3D and checks the hand (about 15-20 s).") : null,
+    dw && dw.format === "cad3d" ? el("div", { class: "ins-note" }, "3D CAD drawing: the compare lines the part up in 3D and checks the hand. Run Identify first: the compare then starts from the part's pose Identify found (a few seconds instead of 15-20 s).") : null,
     el("div", { class: "ins-row" },
       button("Compare", (e) => act(e.currentTarget, async () => {
         if (!S.cap) throw new Error("Pick a picture first.");
@@ -553,6 +553,7 @@ function drawingTab() {
     out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Result: " + (rep.drawing_title || rep.drawing)),
       el("div", { class: ok ? "ins-summary" : "ins-warn" }, (rep.verdict || "") + (rep.reasons && rep.reasons.length ? ": " + rep.reasons.join(" ") : "")),
       hand ? el("div", { class: "ins-note" }, hand) : null,
+      rep.kind === "cad3d" && rep.transform ? el("div", { class: "ins-timing" }, (rep.transform.start ? "Lined up from " + rep.transform.start : "Lined up by a full 3D search (no Identify pose for this picture)") + " - " + Math.round((rep.timings_ms || {}).total_ms || 0) + " ms") : null,
       rep.summary ? el("div", { class: "ins-note" }, Object.entries(rep.summary).filter(([, v]) => typeof v !== "object").map(([k, v]) => k.replace(/_/g, " ") + " " + v).join(" - ")) : null,
       el("img", { src: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-overlay.png?t=" + (S.compareStamp || 0), class: "ins-cmp-img", alt: "The drawing over the picture" })));
   }

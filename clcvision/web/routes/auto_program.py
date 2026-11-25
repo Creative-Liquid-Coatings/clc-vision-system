@@ -269,6 +269,8 @@ def auto_identify(body: IdentifyBody, request: Request) -> dict[str, Any]:
                     "focal_known": focal is not None, "picked": bool(body.part_number), "user": user["name"],
                     "polygon": body.polygon})
         st.save_json(cid, IDENT, res)
+        from ...inspect import cadpose          # SPEED3: a 3D compare of this capture starts from these poses
+        cadpose.save(st, cid, cadpose.from_auto_identify(res), res["image_size"])
         jc.log(f"{res['part_number']} {res['hand']} side {res['side']} in {res['timings_ms']['total']:.0f} ms")
         return res
 

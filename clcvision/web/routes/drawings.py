@@ -245,16 +245,20 @@ def start_compare(body: CompareBody, request: Request) -> dict[str, Any]:
 
         try:
             if is_cad:
+                from ...inspect import cadpose
                 from ...inspect.drawing.cad3d import compare_cad
                 model = drawings.cad_model(did)
+                size = (int(img.shape[1]), int(img.shape[0]))
                 twin_id = drawings.twin(did) if body.check_hand else None
                 twin = drawings.cad_model(twin_id) if twin_id else None
                 upm = (body.use_partmap or "auto").strip().lower()
                 rep = compare_cad(img, model, region=body.polygon, partmap=pm, tolerance_mm=tol, twin=twin,
                                   progress=prog, capture_kind=cmeta.get("kind"),
                                   use_partmap=True if upm in ("yes", "true", "on") else
-                                  False if upm in ("no", "false", "off") else "auto")
+                                  False if upm in ("no", "false", "off") else "auto",
+                                  start_poses=cadpose.load(captures, cid, size))
                 rep["hand"]["twin_drawing"] = twin_id
+                cadpose.save(captures, cid, cadpose.from_compare(rep), size)   # SPEED3: the next compare refines it
             else:
                 rep = compare(img, drawings.model(did), region=body.polygon, px_per_mm=ppm, partmap=pm,
                               tolerance_mm=tol, mirror=mirror, progress=prog, scale_source=source)

@@ -191,6 +191,107 @@ def _guided(canvas: np.ndarray, pts: np.ndarray, guide: np.ndarray, pad: int) ->
     return filled
 
 
+_F32: dict[tuple[str, str, int], np.ndarray] = {}
+
+
+def _vertices32(model: CadModel) -> np.ndarray:
+    key = (model.mesh_sha256, model.part_number, len(model.vertices))
+    hit = _F32.get(key)
+    if hit is None:
+        if len(_F32) > 16:
+            _F32.clear()
+        hit = np.ascontiguousarray(model.vertices, np.float32)
+        hit.setflags(write=False)
+        _F32[key] = hit
+    return hit
+
+
+def silhouette_edges_fast(model: CadModel, pose: CameraPose) -> tuple[np.ndarray, np.ndarray] | None:
+    """silhouette_edges in single precision (fast path only: a face seen exactly edge-on may count the other way)."""
+    v = _vertices32(model)
+    r = pose.rotation().astype(np.float32)
+    xc = v @ r.T + np.asarray(pose.tvec, np.float32)
+    if float(xc[:, 2].min()) <= 1.0:
+        return None
+    f = model.faces
+    X, Y, Z = xc[:, 0], xc[:, 1], xc[:, 2]
+    f0, f1, f2 = f[:, 0], f[:, 1], f[:, 2]
+    ax, ay, az = X[f0], Y[f0], Z[f0]
+    ux, uy, uz = X[f1] - ax, Y[f1] - ay, Z[f1] - az
+    vx, vy, vz = X[f2] - ax, Y[f2] - ay, Z[f2] - az
+    facing = ((uy * vz - uz * vy) * ax + (uz * vx - ux * vz) * ay + (ux * vy - uy * vx) * az) < 0.0
+    adj = model.edge_faces
+    boundary = adj[:, 1] < 0
+    second = np.where(boundary, adj[:, 0], adj[:, 1])
+    keep = boundary | (facing[adj[:, 0]] != facing[second])
+    uv = np.empty((len(xc), 2), np.float64)
+    uv[:, 0] = pose.f * X / Z
+    uv[:, 1] = pose.f * Y / Z
+    return uv, model.edges[keep]
+
+
+@dataclass
+class FastSilhouette:
+    mask: np.ndarray            # uint8 0/255 filled outer silhouette at the reduced size
+    vid: np.ndarray             # int32, index of an outline-edge vertex drawn at that pixel, -1 elsewhere
+    uv: np.ndarray              # (N, 2) all vertices projected at the reduced size (pixel-centred)
+    verts: np.ndarray           # indices of the outline-capable edges' vertices
+
+
+def silhouette_fast(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float = 1.0) -> FastSilhouette:
+    """Filled outer silhouette for the fast path of Inspect identify / compare (lane SPEED3, 2026-11-25).
+
+    Not used by any judging tool (locate.cad / inspect.silhouette teach and run with silhouette_mask). The finished
+    solid meshes are far denser than a camera picture: on the fascia 90 % of the outline-capable edges are shorter than
+    0.7 px at half size, and drawing each as its own cv2 polyline costs ~1 us of call overhead per edge. Here an edge
+    shorter than 1 px in both directions is drawn as the two pixels its end points round to (the same rounding as the
+    fixed-point polyline: floor(v + 0.5)); the two pixels are 8-neighbours, so the 4-connected flood fill from the frame
+    cannot leak through them. Longer edges are drawn by cv2 as before. The mask can differ from silhouette_mask by
+    single boundary pixels. 'vid' remembers which outline vertex was drawn where: the fit's boundary points are read
+    from it instead of a nearest-neighbour search over all vertices.
+    """
+    w, h = round(size[0] * scale), round(size[1] * scale)
+    pad = 2
+    found = silhouette_edges_fast(model, pose)
+    if found is None:
+        z = np.zeros((h, w), np.uint8)
+        return FastSilhouette(z, np.full((h, w), -1, np.int32), np.zeros((0, 2)), np.zeros(0, np.int64))
+    uv, edges = found
+    uv = uv * scale + np.array([size[0] * scale / 2.0, size[1] * scale / 2.0])
+    canvas = np.zeros((h + 2 * pad, w + 2 * pad), np.uint8)
+    vid = np.full(canvas.shape, -1, np.int32)
+    e0, e1 = edges[:, 0], edges[:, 1]
+    a = uv[e0] + pad
+    b = uv[e1] + pad
+    d = np.abs(b - a)
+    short = (d[:, 0] < 1.0) & (d[:, 1] < 1.0)
+    ends = np.concatenate([np.floor(a + 0.5), np.floor(b + 0.5)])
+    ids = np.concatenate([e0, e1])
+    ok = np.isfinite(ends).all(axis=1) & (ends[:, 0] >= 0) & (ends[:, 1] >= 0) & (ends[:, 0] < canvas.shape[1]) \
+        & (ends[:, 1] < canvas.shape[0])
+    pi = ends[ok].astype(np.intp)
+    vid[pi[:, 1], pi[:, 0]] = ids[ok]
+    s2 = np.concatenate([short, short])[ok]
+    canvas[pi[s2, 1], pi[s2, 0]] = 255
+    longer = ~short
+    if longer.any():
+        seg = np.stack([a[longer], b[longer]], axis=1)
+        inside = np.all((seg >= -1e4) & (seg <= 1e4), axis=(1, 2))
+        seg = seg[inside]
+        if len(seg):
+            cv2.polylines(canvas, np.round(seg * 16.0).astype(np.int32).reshape(-1, 2, 1, 2), False, 255, 1,
+                          cv2.LINE_8, 4)
+    filled = _flood_filled(canvas)
+    mask = np.full((h, w), 255, np.uint8) if filled is None else filled[pad:-pad, pad:-pad]
+    return FastSilhouette(np.ascontiguousarray(mask), np.ascontiguousarray(vid[pad:-pad, pad:-pad]), uv,
+                          np.unique(edges))
+
+
+def silhouette_mask_fast(model: CadModel, pose: CameraPose, size: tuple[int, int], scale: float = 1.0) -> np.ndarray:
+    """The mask of silhouette_fast (fast path only)."""
+    return silhouette_fast(model, pose, size, scale).mask
+
+
 def outline_polygon(mask: np.ndarray, epsilon: float = 1.0) -> np.ndarray:
     """Outer outline (N, 2) float px of the largest blob in a silhouette mask (empty array if none)."""
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)

@@ -230,12 +230,30 @@ class CadLibrary:
         return model
 
 
+_MIRROR: dict[tuple[Any, ...], int | None] = {}
+_MIRROR_LOCK = threading.Lock()
+
+
 def mirror_axis(a: CadModel, b: CadModel, tolerance_mm: float = 0.5) -> int | None:
     """Model axis k such that b == a with coordinate k negated (an LH/RH pair drawn as mirror images), else None.
 
     Used to place the other hand in the same presentation as the taught one: its silhouette is then the mirror
     image of the taught silhouette, which is exactly how a left-hand part looks next to a right-hand part.
+    The answer depends only on the two meshes: it is kept per mesh pair (lane SPEED3; ~0.2 s per call before).
     """
+    key = (a.mesh_sha256, len(a.vertices), b.mesh_sha256, len(b.vertices), float(tolerance_mm))
+    with _MIRROR_LOCK:
+        if key in _MIRROR:
+            return _MIRROR[key]
+    axis = _mirror_axis(a, b, tolerance_mm)
+    with _MIRROR_LOCK:
+        if len(_MIRROR) > 256:
+            _MIRROR.clear()
+        _MIRROR[key] = axis
+    return axis
+
+
+def _mirror_axis(a: CadModel, b: CadModel, tolerance_mm: float) -> int | None:
     from scipy.spatial import cKDTree
     sample = a.vertices[:: max(1, len(a.vertices) // 3000)]
     tree = cKDTree(b.vertices)

@@ -212,6 +212,8 @@ def identify_capture(body: IdentifyBody, request: Request) -> dict[str, Any]:
 
         res = identify(pm, library, cad=cad_library(ctx), image=image, focal=_focal(ctx, meta, image),
                        progress=progress)
+        from ...inspect import cadpose          # SPEED3: the Drawing tab's 3D compare starts from these poses
+        cadpose.save(store, cid, cadpose.from_inspect_identify(res), (int(image.shape[1]), int(image.shape[0])))
         fresh = store.load_json(cid, PARTMAP)
         if not isinstance(fresh, dict):
             return res
