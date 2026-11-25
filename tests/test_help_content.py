@@ -30,11 +30,17 @@ def test_content_has_no_problems(bundle):
 
 
 def test_every_registered_tool_type_has_a_topic_with_every_parameter(bundle):
-    types = registered_types()
+    # Only the station's own tools: other tests register throw-away fakes (e.g. 'Scripted') in the same global registry.
+    types = [t for t in registered_types()
+             if getattr(tool_base._REGISTRY[t], "__module__", "").startswith("clcvision.")]
     assert len(types) >= 20, "tool registry looks empty"
     missing: list[str] = []
     for t in types:
-        spec = tool_base._REGISTRY[t].describe()
+        factory = tool_base._REGISTRY[t]
+        if not hasattr(factory, "describe"):
+            missing.append(f"tool.{t}: {factory!r} has no describe() - the help test cannot see its parameters")
+            continue
+        spec = factory.describe()
         topic = bundle.topic(f"tool.{t}")
         if topic is None:
             missing.append(f"tool.{t}: no help topic (add clcvision/help/content/tools/{t}.md)")
