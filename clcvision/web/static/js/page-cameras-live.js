@@ -4,13 +4,19 @@
 // focus meter with peak hold (measured on the server on full-resolution pixels of the focus box), exposure histogram
 // with clipped highs / lows, framing grid and a "part fills x %" guide. Settings are written immediately and read back;
 // the video mode is remembered per camera; "Save to program" copies the settings into a draft revision.
-import { el, api, fmtNum, toast } from "/static/js/common.js";
+import { el, api, fmtNum, toast, progRev } from "/static/js/common.js";
 import { can, needRole, kv, button, act, dialog, helpTip } from "/static/js/ui.js";
 
 const ORDER = ["ExposureTime", "Gain", "Brightness", "Contrast", "Gamma", "Saturation", "Sharpness",
   "WhiteBalanceTemperature", "BacklightCompensation", "Hue", "Focus", "Zoom", "Pan", "Tilt", "Iris", "Roll"];
 const PTZ = ["Pan", "Tilt", "Zoom", "Roll", "Iris"];
-const LABEL = { ExposureTime: "Exposure", WhiteBalanceTemperature: "White balance", BacklightCompensation: "Backlight comp." };
+// Plain names for the settings a camera reports (UVC and GenICam feature names). QA pass (2026-11-25): GigE / USB3
+// Vision cameras showed raw feature names (AcquisitionFrameRate, GevSCPSPacketSize ...); the name stays in the tooltip.
+const LABEL = { ExposureTime: "Exposure", WhiteBalanceTemperature: "White balance", BacklightCompensation: "Backlight comp.",
+  PixelFormat: "Pixel format", AcquisitionFrameRate: "Frame rate", TriggerMode: "Trigger", TriggerSource: "Trigger input",
+  TriggerActivation: "Trigger edge", TriggerDelay: "Trigger delay", GevSCPSPacketSize: "Packet size", GevSCPD: "Packet delay",
+  DeviceLinkThroughputLimit: "USB bandwidth limit", BlackLevel: "Black level", BalanceWhiteAuto: "Auto white balance",
+  BinningHorizontal: "Binning (horizontal)", BinningVertical: "Binning (vertical)", ExposureAuto: "Auto exposure", GainAuto: "Auto gain" };
 const AUTO = { ExposureTime: "ExposureAuto", WhiteBalanceTemperature: "BalanceWhiteAuto", Focus: "FocusAuto", Gain: "GainAuto" };
 const BOX0 = { x: 0.35, y: 0.35, w: 0.3, h: 0.3 };
 const VIEW_FPS = 10;                       // live view cap: enough to aim and focus, light on CPU and network
@@ -412,7 +418,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     const n = Number(progIn.value);
     if (!progIn.value || !Number.isInteger(n)) { toast("Enter the program number first", "warn"); return; }
     const r = await act(b, () => api("POST", "/api/cameras/" + enc + "/save-to-program", { program_number: n, role: roleIn.value.trim() || "main" }));
-    if (r) toast("Saved to P" + r.program.number + " r" + r.program.revision + " (" + r.program.state + "): " + Object.keys(r.features).length + " settings", "ok");
+    if (r) toast("Saved to " + progRev(r.program.number, r.program.revision) + " (" + r.program.state + "): " + Object.keys(r.features).length + " settings", "ok");
   }, { disabled: !can("engineer"), why: needRole("engineer") });
 
   // per-kind diagnostics (GigE subnet / firewall / packets, USB mode and bandwidth, IP latency / frame age /

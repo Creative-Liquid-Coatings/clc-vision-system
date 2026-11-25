@@ -1,5 +1,5 @@
 // Challenge (red-rabbit) parts: status, catalogue for the active program, live or image-based runs, records.
-import { el, api, badge, fmtTime, fmtSig, statusClass, toast } from "/static/js/common.js";
+import { el, api, badge, fmtTime, fmtSig, statusClass, toast, progRev } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, button, act, onLive, fmtAge, helpTipRight } from "/static/js/ui.js";
 
 // The runtime reports expected_checks as {check_id: "NG"} and the last run as p.last {ts, outcome};
@@ -51,7 +51,7 @@ function statusCard(s, prog) {
     s.required ? el("div", { class: "banner ng", role: "alert" }, el("div", {}, el("div", { class: "b-title" }, "Challenge required: production is blocked"), whyList(s.why),
       s.reaction_plan ? el("div", {}, el("b", {}, "Reaction plan: "), s.reaction_plan) : null)) : null,
     el("div", { class: "grid-2 collapse-md" },
-      kv([["Program", prog ? "P" + prog.number + " r" + prog.revision : "none active"],
+      kv([["Program", prog ? progRev(prog.number, prog.revision) : "none active"],
         ["Last full pass", s.last_pass_at ? fmtTime(s.last_pass_at) + " by " + (s.last_pass_by || "?") : "never"],
         ["Next due", s.due_at ? fmtTime(s.due_at) + " (" + fmtAge(s.due_at) + ")" : "-"], ["Interval", s.interval_h ? s.interval_h + " h" : "-"]]),
       el("div", {}, el("div", { class: "small muted" }, "Parts passed in this window"),
@@ -75,7 +75,7 @@ async function run(part, imageId, btn) {
 function catalogueCard(items, prog) {
   if (!prog) return card("Catalogue", empty("No program is active.", "Open Programs and activate one; its challenge-part catalogue appears here.", el("a", { class: "btn", href: "/programs" }, "Programs")));
   const tech = can("technician");
-  return card(cardHead("Catalogue - P" + prog.number + " r" + prog.revision, el("span", { class: "small muted" }, "Load the part, then Run")), table([
+  return card(cardHead("Catalogue - " + progRev(prog.number, prog.revision), el("span", { class: "small muted" }, "Load the part, then Run")), table([
     { label: "Part", cls: "wrap", render: (p) => el("div", {}, el("strong", {}, p.id), el("div", { class: "small" }, p.description)) },
     { label: "Storage", cls: "wrap", render: (p) => p.storage },
     { label: "Expected", cls: "wrap", render: (p) => el("div", {}, badge(expectedName(p)),
@@ -90,7 +90,7 @@ function catalogueCard(items, prog) {
 function recordsCard(recs) {
   return card("Records", table([
     { label: "Time", cls: "nowrap", render: (r) => fmtTime(r.at) }, { label: "Part", render: (r) => el("strong", {}, r.part_id) },
-    { label: "User", render: (r) => r.user }, { label: "Program", cls: "nowrap", render: (r) => "P" + r.program_number + " r" + r.program_revision + " " + (r.signature_hex || "") },
+    { label: "User", render: (r) => r.user }, { label: "Program", cls: "nowrap", render: (r) => progRev(r.program_number, r.program_revision) + " " + (r.signature_hex || "") },
     { label: "Expected", render: (r) => r.expected }, { label: "Actual", render: (r) => r.actual },
     { label: "Result", render: (r) => el("span", {}, badge(r.passed ? "CHALLENGE_PASS" : "CHALLENGE_FAIL"), r.practice ? el("span", { class: "small muted" }, " practice") : null) },
     { label: "Mismatches", cls: "wrap", render: (r) => (r.mismatches || []).map((m) => m.check + ": expected " + m.expected + ", got " + m.actual).join("; ") },

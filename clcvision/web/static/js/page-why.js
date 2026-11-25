@@ -1,6 +1,6 @@
 // Why it failed: one plain-English headline, then every failing check with value, limit, good-part range,
 // a zoomed crop of its region and (colour checks) expected vs measured swatches. Data: /api/insights/failure.
-import { el, api, badge, fmtNum, fmtTime } from "/static/js/common.js";
+import { el, api, badge, fmtNum, fmtTime, progRev } from "/static/js/common.js";
 import { empty, errorBox, mount, card, table } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
@@ -59,7 +59,7 @@ function render(r) {
     el("div", { class: "card" }, el("div", { class: "row wrap" },
       el("span", { class: "tile " + tile, style: { fontSize: "26px", padding: "8px 18px" } }, r.total_name.replaceAll("_", " ")),
       el("div", { class: "grow" }, el("div", { class: "why-headline" }, r.headline),
-        el("div", { class: "small muted" }, r.summary + " Inspection " + r.id + ", P" + r.program_number + " r" + r.program_revision
+        el("div", { class: "small muted" }, r.summary + " Inspection " + r.id + ", " + progRev(r.program_number, r.program_revision)
           + (r.program_name ? " " + r.program_name : "") + ", " + fmtTime(r.started_at) + (r.is_test ? " (test)" : "")),
         ident ? el("div", { class: "small" }, "Program identification: " + (ident.action || "") + " - confidence " + fmtNum(ident.confidence)) : null),
       el("div", { class: "row wrap" }, el("a", { class: "btn", href: r.links.result }, "Evidence record"),

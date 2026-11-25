@@ -144,6 +144,50 @@ svg.chart text { font-family: var(--font); }
 .zv svg.ovl text.tno.ok { fill: var(--ok); } .zv svg.ovl text.tno.ng { fill: var(--ng); }
 .zv svg.ovl text.tno.ne { fill: var(--warn); } .zv svg.ovl text.tno.ro { fill: var(--idle); }
 
+/* ---- QA pass (2026-11-25): a compact right column in every station state ----
+   The judgement and the Result tab stay in view at 1366x768 even with a trial and not-ready reasons: a trial is one chip
+   line, the reasons are one strip whose details open on click (a <details>), challenge notes are one line. */
+.run-banners { gap: 6px; }
+.run-strip { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 36px; padding: 3px 6px 3px 4px; border: 1px solid var(--line);
+  border-left-width: 4px; border-radius: var(--radius); background: var(--panel-2); color: var(--text); font-size: 13px; }
+.run-strip.info { border-color: var(--info-line); background: var(--info-bg); }
+.run-strip.warn { border-color: var(--warn-line); background: var(--warn-bg); }
+.run-strip.fault { border-color: var(--fault-line); background: var(--fault-bg); }
+.run-strip .rs-chip { flex: 0 0 auto; font: 800 11px/1 var(--font); letter-spacing: 1px; padding: 5px 7px; border-radius: 4px; border: 1px solid currentColor; }
+.run-strip.info .rs-chip { color: var(--info); } .run-strip.warn .rs-chip { color: var(--warn); } .run-strip.fault .rs-chip { color: var(--fault); }
+.run-strip .rs-txt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.run-strip .rs-more { flex: 0 0 auto; font-weight: 700; color: var(--muted); }
+.run-strip .btn.sm { flex: 0 0 auto; min-height: 28px; padding: 2px 10px; white-space: nowrap; }
+.run-strip details.help { flex: 0 0 auto; }
+details.run-strip { display: block; padding: 0; }
+details.run-strip > summary { display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 34px; padding: 3px 8px 3px 4px; cursor: pointer; list-style: none; }
+details.run-strip > summary::-webkit-details-marker { display: none; }
+details.run-strip > summary:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.run-strip .rs-open { flex: 0 0 auto; font-size: 12px; font-weight: 700; color: var(--accent); white-space: nowrap; }
+.run-strip .rs-open::after { content: "Details \25BE"; }
+details.run-strip[open] .rs-open::after { content: "Hide \25B4"; }
+details.run-strip[open] > summary .rs-txt { white-space: normal; }
+.run-strip .rs-body { padding: 2px 10px 8px 12px; border-top: 1px solid var(--line-2); }
+.run-strip .rs-body .b-title { font-weight: 700; margin: 4px 0 2px; }
+.run-strip .rs-body ul { margin: 2px 0 6px; padding-left: 18px; }
+.run-strip .rs-body li .act { color: var(--muted); }
+
+/* the side judgement tile and the action note are compact: the big judgement box is on the status line over the image */
+.run-tile { font-size: clamp(30px, 2.5vw, 56px); padding: 8px 10px; }
+.run-tile .sub { font-size: 14px; margin-top: 4px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-tile .sub2 { font-size: 12px; margin-top: 2px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.firstfail { padding: 6px 10px; }
+.firstfail .ff-act { font-size: 14px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+@media (max-height: 860px) and (min-width: 1101px) {
+  .run-side { gap: 8px; }
+  .run-bar { gap: 6px; }
+  .run-bar .btn.trigger { min-height: 52px; font-size: 22px; padding: 6px 14px; }
+  .run-tile { font-size: 30px; padding: 6px 8px; letter-spacing: 4px; }
+  .run-tile.small-text { font-size: 22px; letter-spacing: 2px; }
+  .run-tile .sub { font-size: 13px; margin-top: 2px; }
+  .firstfail .ff-code { display: none; }
+}
+
 @media (max-width: 1100px) {
   .page-run { grid-template-columns: 1fr; }
 }

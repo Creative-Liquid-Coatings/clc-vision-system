@@ -163,7 +163,7 @@ async function afterAdd(r, host, what) {
     found = found || { cards: [], summary: {}, drivers: [], producers: [] };
     found.cards = [cardData, ...found.cards.filter((x) => x.id !== cardData.id)];
   }
-  toast(what + (r && r.reachable ? " added: picture received" : " added, but no picture yet" + (r && r.error ? ": " + r.error : "")), r && r.reachable ? "ok" : "warn");
+  toast(what + (r && r.reachable ? " added: picture received" : " added, but no picture yet" + (r && r.error ? ": " + plainError(r.error) : "")), r && r.reachable ? "ok" : "warn");
   render(host); onChange();
 }
 
@@ -233,7 +233,7 @@ function addGige(host) {
 }
 
 function addFolder(host) {
-  const path = txt("D:\\vision\\cam1  or  \\\\server\\share\\cam1"), pattern = txt("*.png;*.jpg;*.bmp"), name = txt("e.g. Keyence saved images");
+  const path = txt("D:\\vision\\cam1  or  \\\\server\\share\\cam1"), pattern = txt("*.png;*.jpg;*.bmp"), name = txt("e.g. Line 3 vision PC pictures");
   const wait = el("input", { type: "number", min: "200", max: "60000", step: "100", value: "5000" });
   const body = el("div", { class: "stack" },
     el("p", {}, "Any camera or vision system that saves or FTPs its pictures into a folder: on each trigger the newest picture written after it becomes the frame (it waits until the file is complete). Test mode only."),
@@ -248,6 +248,17 @@ function addFolder(host) {
 }
 
 // ---------------------------------------------------------------------- render
+// QA pass (2026-11-25): a USB camera's address is a long Windows device path (\\?\usb#vid_32e4&pid_9230&mi_00#...).
+// The card shows "USB 32E4:9230" (vendor:product id, as the plug banner does); the full path stays in the tooltip.
+// A driver's error can start with its Python class name ("ConnectionError: the RTSP stream did not open ..."): the user
+// reads only the plain sentence.
+export const plainError = (s) => String(s || "").replace(/^[A-Z][A-Za-z]*(Error|Exception|Timeout): /, "");
+
+export function shortAddress(addr) {
+  const m = /^\\\\\?\\usb#vid_([0-9a-f]{4})&pid_([0-9a-f]{4})/i.exec(String(addr || ""));
+  return m ? "USB " + m[1].toUpperCase() + ":" + m[2].toUpperCase() : (addr || "-");
+}
+
 function cardView(c, host) {
   const tech = can("technician");
   const A = new Set(c.actions || []);
@@ -269,8 +280,8 @@ function cardView(c, host) {
           c.unproven ? el("span", { class: "badge s-warn", title: "Not yet proven on a real In-Sight" }, "not yet proven") : null,
           c.identity === "weak" ? el("span", { class: "badge s-warn", title: "Weak identity: Test mode only" }, "Test only") : null))),
     el("div", { class: "cam-card-body" },
-      c.status_text && c.status_text !== STATUS_TEXT[c.status] ? el("div", { class: "small" }, c.status_text) : null,
-      kv([["Serial", el("span", { class: "mono" }, c.serial || "-")], ["Address", el("span", { class: "mono wrap-any" }, c.address || "-")],
+      c.status_text && c.status_text !== STATUS_TEXT[c.status] ? el("div", { class: "small" }, plainError(c.status_text)) : null,
+      kv([["Serial", el("span", { class: "mono" }, c.serial || "-")], ["Address", el("span", { class: "mono wrap-any", title: c.address || "" }, shortAddress(c.address))],
         ["Driver", c.driver_label || c.driver || "-"]].concat(c.also_seen_by && c.also_seen_by.length ? [["Also seen by", c.also_seen_by.join(", ")]] : [])),
       (c.capabilities || []).length ? el("div", { class: "chips" }, c.capabilities.map((x) => chip(x))) : null,
       (c.notes || []).length ? el("ul", { class: "cam-notes" }, c.notes.map((n) => el("li", {}, n))) : null),

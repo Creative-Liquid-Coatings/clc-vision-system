@@ -157,7 +157,7 @@ def test_run_page_has_status_line_tabs_hold_and_history_filter(ctx) -> None:
 def test_tool_numbers_on_the_image_and_in_the_result_list() -> None:
     ov = src("js/overlay.js")
     assert 'export const toolNo = (index) => "T" + String(index + 1).padStart(3, "0");' in ov
-    assert "if (opts.numbers) drawNumber(g, t, index, scale, placed);" in ov
+    assert "if (opts.numbers) drawNumber(g, t, index, scale, placed, width, height);" in ov
     assert "drawOverlays(svg, tools, role, nat.w, nat.h, { numbers });" in ov
     run = src("js/page-run.js")
     assert "numbers: true," in run

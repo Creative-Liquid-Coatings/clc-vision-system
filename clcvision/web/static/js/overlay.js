@@ -57,28 +57,46 @@ function drawOne(g, o, scale, placed) {
 export const toolNo = (index) => "T" + String(index + 1).padStart(3, "0");
 const TNO_CLASS = { OK: "ok", NG: "ng", ERROR: "ne", NOT_EXECUTED: "ne", REPORT_ONLY: "ro" };
 
-// Top-left corner of everything a tool drew (image px), or null.
-function toolBox(overlays) {
-  let x = Infinity, y = Infinity;
-  for (const o of overlays || []) {
-    const pts = o.points || [];
-    if (o.kind === "circle") {
-      const cp = circleParams(pts);
-      if (cp) { x = Math.min(x, cp[0] - cp[2]); y = Math.min(y, cp[1] - cp[2]); }
-      continue;
-    }
-    for (const q of pts) if (q.length >= 2) { x = Math.min(x, q[0]); y = Math.min(y, q[1]); }
+// Bounding box [x0, y0, x1, y1] of one overlay (image px), or null.
+function overlayBox(o) {
+  const pts = o.points || [];
+  if (o.kind === "circle") {
+    const cp = circleParams(pts);
+    return cp ? [cp[0] - cp[2], cp[1] - cp[2], cp[0] + cp[2], cp[1] + cp[2]] : null;
   }
-  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const q of pts) if (q.length >= 2) { x0 = Math.min(x0, q[0]); y0 = Math.min(y0, q[1]); x1 = Math.max(x1, q[0]); y1 = Math.max(y1, q[1]); }
+  return Number.isFinite(x0) && Number.isFinite(y0) ? [x0, y0, x1, y1] : null;
 }
 
-function drawNumber(g, t, index, scale, placed) {
+// Box [x0, y0, x1, y1] of everything a tool drew (image px), or null. QA pass (2026-11-25): a tool that looks at the
+// whole picture (its window is the image, e.g. a code read or a brightness check) wrote its number on the image corner,
+// far from what it found. When such a tool also drew a smaller mark (the code it read), the whole-image window is left
+// out, so the number sits on that mark; a tool with only the whole-image window keeps the corner (that is its window).
+function toolBox(overlays, width, height) {
+  const boxes = (overlays || []).map(overlayBox).filter(Boolean);
+  if (!boxes.length) return null;
+  const whole = (b) => width > 0 && height > 0 && b[2] - b[0] >= 0.9 * width && b[3] - b[1] >= 0.9 * height;
+  const marks = boxes.filter((b) => !whole(b));
+  const use = marks.length ? marks : boxes;
+  return [Math.min(...use.map((b) => b[0])), Math.min(...use.map((b) => b[1])), Math.max(...use.map((b) => b[2])), Math.max(...use.map((b) => b[3]))];
+}
+
+// The number goes inside the window's top-left corner; a small window (a found code, a dot) gets it just above, so the
+// number does not cover what the tool found.
+function numberPos(box, scale) {
+  const x = box[0] + 3 * scale;
+  if (box[3] - box[1] >= 48 * scale || box[1] < 24 * scale) return [x, box[1] + 20 * scale];
+  return [box[0], box[1] - 5 * scale];
+}
+
+function drawNumber(g, t, index, scale, placed, width, height) {
   const cls = TNO_CLASS[t.status_name];
-  const box = cls ? toolBox(t.overlays) : null;
+  const box = cls ? toolBox(t.overlays, width, height) : null;
   if (!box) return;
   const label = toolNo(index);
-  const x = box[0] + 3 * scale;
-  const y = placeLabel(placed, label, x, box[1] + 20 * scale, scale * 1.5);   // inside the window's top-left corner
+  const [x, y0] = numberPos(box, scale);
+  const y = placeLabel(placed, label, x, y0, scale * 1.5);
   if (y === null) return;
   g.appendChild(svgEl("text", { class: "tno " + cls, x, y, "font-size": 19 * scale, "stroke-width": 3.5 * scale }, label));
 }
@@ -94,7 +112,7 @@ export function drawOverlays(svg, tools, role, width, height, opts = {}) {
   (tools || []).forEach((t, index) => {
     if (role && t.camera_role && t.camera_role !== role) return;
     const g = svgEl("g", { class: "tool", "data-tool": t.tool_id });
-    if (opts.numbers) drawNumber(g, t, index, scale, placed);           // first, so the names move instead
+    if (opts.numbers) drawNumber(g, t, index, scale, placed, width, height);   // first, so the names move instead
     for (const o of t.overlays || []) drawOne(g, o, scale, placed);
     root.appendChild(g);
   });

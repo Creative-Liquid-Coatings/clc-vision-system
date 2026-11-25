@@ -1,6 +1,6 @@
 // Insights per program: OK vs NG distributions per check (min / median / p5 / p95 + histogram), current and
 // suggested limits with margins, red flags, cycle-time phases, and the auto-select-program-on-trigger setting.
-import { el, api, badge, fmtNum, toast } from "/static/js/common.js";
+import { el, api, badge, fmtNum, toast, progNo, progRev } from "/static/js/common.js";
 import { empty, errorBox, mount, card, cardHead, table, kv, button, helpTipRight } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
@@ -107,7 +107,7 @@ async function picker() {
     program = act && list.some((p) => p.number === act.number) ? act.number : list[0].number;
   }
   const sel = el("select", { "aria-label": "Program", title: "Program to analyse", onchange: (e) => { program = Number(e.target.value); history.replaceState(null, "", "/insights?program=" + program); load(); } },
-    list.map((p) => el("option", { value: p.number, selected: p.number === program }, "P" + p.number + " " + (p.name || ""))));
+    list.map((p) => el("option", { value: p.number, selected: p.number === program }, progNo(p.number) + " " + (p.name || ""))));
   mount("page-actions", sel, el("a", { class: "btn", href: "/why" }, "Latest NG"));
   return list.length;
 }
@@ -123,7 +123,7 @@ async function load() {
       api("GET", "/api/ai/program-report?number=" + program, undefined, { quiet: true })]);
     const c = b.counts;
     mount(root, el("div", { class: "stack" },
-      card(cardHead("P" + b.program.number + " r" + b.program.revision + " " + (b.program.name || ""), badge(b.program.state.toUpperCase())),
+      card(cardHead(progRev(b.program.number, b.program.revision) + " " + (b.program.name || ""), badge(b.program.state.toUpperCase())),
         kv([["Results considered", c.results], ["OK", c.ok], ["NG", c.ng], ["Other (not judged)", c.other], ["Revisions in the record", c.revisions.join(", ")],
           ["Identification", rep.identification.text]])),
       card("Checks", checksTable(b)),

@@ -1,7 +1,7 @@
 // Run-screen station controls (lead, night of 2026-11-23): automatic trigger on part placement and part
 // identification among a test set of programs (white / black arch liner). Mounted by page-run.js into #rb-extras;
 // page-run.js forwards every station status (it carries auto_trigger and test_set) to update().
-import { el, api, toast } from "/static/js/common.js";
+import { el, api, toast, progNo, progRev } from "/static/js/common.js";
 import { confirmBox } from "/static/js/ui.js";
 
 const RANK = { operator: 0, technician: 1, engineer: 2, quality: 3, admin: 4 };
@@ -119,7 +119,7 @@ export function mountRunExtras(slot, { onChange } = {}) {
   function identBlock(s, mode) {
     if (!s) return null;
     const on = !!s.enabled && (s.programs || []).length >= 2;
-    const names = (s.programs || []).map((p) => "P" + p.number).join(" + ");
+    const names = (s.programs || []).map((p) => progNo(p.number)).join(" + ");
     const b = el("button", { type: "button", class: "rx-ident" + (on ? " on" : ""),
       title: "Tell the parts apart: each part is judged by the program that recognises it (Test mode)" },
       on ? "Identify: " + names : "Identify part: off");
@@ -139,7 +139,7 @@ export function mountRunExtras(slot, { onChange } = {}) {
       const cb = el("input", { type: "checkbox", value: String(p.number) });
       cb.checked = chosen.has(p.number);
       cb.dataset.revision = String(chosen.get(p.number) || p.revision);
-      return el("label", {}, cb, "P" + p.number + " r" + (chosen.get(p.number) || p.revision) + "  " + (p.name || ""));
+      return el("label", {}, cb, progRev(p.number, chosen.get(p.number) || p.revision) + "  " + (p.name || ""));
     });
     const save = el("button", { type: "button", class: "btn primary" }, "Save");
     const cancel = el("button", { type: "button", class: "btn" }, "Cancel");
