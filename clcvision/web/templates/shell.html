@@ -102,7 +102,8 @@
       ("plc", "/plc", "PLC / IO", "M7 7h10v10H7zM10 3.5V7M14 3.5V7M10 17v3.5M14 17v3.5M3.5 10H7M3.5 14H7M17 10h3.5M17 14h3.5"),
       ("diagnostics", "/diagnostics", "Diagnostics", "M3 12h4l2.5-6.5 5 13 2.5-6.5h4"),
       ("library", "/library", "Library", "M3 5h18v14H3zM6.5 16l3.5-4 3 3 2-2.2 2.5 3.2M8.5 9.5h.01"),
-      ("audit", "/audit", "Audit", "M9 3.5h6v3H9zM15 5h3.5v16h-13V5H9M8.5 11h7M8.5 15h7")] %}
+      ("drawings", "/drawings", "Drawings", "M5 3.5h10l4 4V20.5H5zM15 3.5v4h4M8.5 16.5l3-6 3 6M9.6 14.5h3.8"),
+      ("audit", "/audit", "Audit", "M9 3.5h6v3H9zM15 5h3.5v16h-13V5H9M8.5 11h7M8.5 15h7")] if key != "drawings" or rank >= 2 %}
   <a href="{{ href }}" title="{{ 'Image history' if key == 'results' else label }}"{% if key in run_pages %} data-run="1"{% endif %}{% if page == key %} class="active" aria-current="page"{% endif %}><svg class="ni" viewBox="0 0 24 24" aria-hidden="true"><path d="{{ icon }}"/></svg>{{ label }}</a>
   {% endfor %}
   {%- if rank == 0 %}
