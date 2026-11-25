@@ -32,7 +32,7 @@ SHARED_VARS = ["--bg", "--panel", "--panel-2", "--line", "--line-2", "--text", "
                "--ok", "--ok-bg", "--ng", "--ng-bg", "--warn", "--warn-bg", "--fault", "--fault-bg", "--info", "--info-bg",
                "--idle", "--idle-bg", "--radius", "--shadow", "--font", "--mono", "--nav-w", "--top-h"]
 CHANGED_JS = ["js/page-run.js", "js/overlay.js", "js/shell.js", "js/ui.js", "js/common.js"]
-PAGES = {"/run": "Run", "/programs": "Programs", "/setup": "Set up a new part", "/cameras": "Cameras", "/results": "Results",
+PAGES = {"/run": "Run", "/programs": "Programs", "/setup": "Set up a new part", "/cameras": "Cameras", "/results": "Image history",
          "/insights": "Insights", "/challenge": "Challenge parts", "/plc": "PLC / IO", "/diagnostics": "Diagnostics",
          "/library": "Image library", "/audit": "Audit trail"}
 
@@ -91,9 +91,10 @@ def test_logo_assets_are_served(client: TestClient, asset: str) -> None:
 def test_dark_theme_is_the_default_with_the_brief_colours_and_every_shared_variable() -> None:
     css = src("css/base.css")
     root = between(css, ":root {", "\n}")
-    for name, value in (("--bg", "#14171b"), ("--panel", "#1d2126"), ("--panel-2", "#232830"), ("--line", "#343b44"),
-                        ("--text", "#e7eaee"), ("--muted", "#9aa5b1"), ("--accent", "#2d8cf0"), ("--ok", "#22c55e"),
-                        ("--ng", "#ef4444"), ("--warn", "#f59e0b")):
+    # Keyence pass (2026-11-25): the vision-controller palette - charcoal, white text, strong green / red, yellow warning
+    for name, value in (("--bg", "#181b1f"), ("--panel", "#23272d"), ("--panel-2", "#2b3037"), ("--line", "#444b55"),
+                        ("--text", "#f4f6f8"), ("--muted", "#a9b3bd"), ("--accent", "#3b8fe8"), ("--ok", "#1fd65f"),
+                        ("--ng", "#ff3b30"), ("--warn", "#ffcc00")):
         assert name + ": " + value + ";" in root, name
     for name in SHARED_VARS:                                               # the contract the other lanes build on
         assert re.search(re.escape(name) + r":\s", root), name
