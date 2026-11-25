@@ -274,6 +274,7 @@ class AimShooter:
         self._clock = clock
         self._homing: dict[str, tuple[int, CameraRole, int]] = {}  # role -> (max_settle_ms, CameraRole, overshoot)
         self._sharp_ref: dict[tuple[str, str, int], float] = {}     # (role, target tool, zoom) -> recent best sharpness
+        self._best_focus: dict[tuple[str, str, int], int] = {}     # ... -> focus of the last good shot (quick focus)
         self.last: dict[str, AimShot] = {}                          # role -> its last shot (diagnostics)
 
     # ------------------------------------------------------------------ public
@@ -410,6 +411,8 @@ class AimShooter:
                     if best_s < FOCUS_RETRY_RATIO * ref:
                         ref = best_s                  # no sharper image there: this target is softer, adopt it
                 self._sharp_ref[key] = max(best_s, (ref or 0.0) * FOCUS_REF_DECAY)
+                if shot.focus is not None:
+                    self._best_focus[key] = int(shot.focus)
             if aim.average > 1:
                 best = self._average(aim, cam, steps, shot) or best
             return best, shot
@@ -556,18 +559,24 @@ class AimShooter:
                 return best
 
     def _quick(self, aim: AimSpec, cam: CameraRole, shot: AimShot, ref: float) -> tuple[Frame | None, float]:
-        """Quick focus: the learned focus first (the camera landed above the bracket, so this move comes down onto
-        it, like every bracket step). Sharp enough (QUICK_FOCUS_RATIO of this target's recent best): that frame is
+        """Quick focus: the focus that won this target's last shot (else the learned focus) first - the camera landed
+        above the bracket, so this move comes down onto it, like every bracket step. Sharp enough (QUICK_FOCUS_RATIO of this target's recent best): that frame is
         the shot. Otherwise the focus goes back above the bracket and the full bracket runs (None)."""
         role = aim.camera_role
         assert aim.focus is not None
-        self._apply(role, cam, {"Focus": aim.focus})
+        # the focus that won this target's last shot (inside the bracket), else the learned one: a learned focus a
+        # little off would fail the quick try on every part (A/B on the simulator, lane RUNTIME2)
+        focus = self._best_focus.get((cam.role, aim.target_tool, aim.zoom), aim.focus)
+        steps = focus_steps(aim)
+        if not (min(steps) <= focus <= max(steps)):
+            focus = aim.focus
+        self._apply(role, cam, {"Focus": focus})
         frame, s = self._focused(role)
         if frame is not None:
-            shot.bracket.append((aim.focus, round(s, 1)))
+            shot.bracket.append((focus, round(s, 1)))
             if s >= QUICK_FOCUS_RATIO * ref:
                 shot.quick = True
-                shot.focus, shot.sharpness = aim.focus, round(s, 1)
+                shot.focus, shot.sharpness = focus, round(s, 1)
                 return frame, s
         steps = focus_steps(aim)
         self._apply(role, cam, {"Focus": steps[0] + aim.focus_overshoot})

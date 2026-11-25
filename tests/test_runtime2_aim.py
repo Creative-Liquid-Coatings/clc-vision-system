@@ -227,7 +227,10 @@ def test_quick_focus_falls_back_to_the_bracket_when_the_learned_focus_is_blurred
     cam, home = _roles()
     shooter.shoot(cam, home, LABEL_AT, (OV_H, OV_W), quick=True)
     off = CameraRole(role="code", aim=aim_spec(focus=BEST_FOCUS + 100))     # the learned focus is off now
-    shooter._sharp_ref[("code", "find", 12000)] = shooter._sharp_ref[("code", "find", 12000)]
+    # the focus that won the last shot is remembered: the quick try uses it, not the (off) learned one
+    frame, shot = shooter.shoot(off, home, LABEL_AT, (OV_H, OV_W), quick=True)
+    assert frame is not None and shot.quick and abs(shot.focus - BEST_FOCUS) <= 25
+    shooter._best_focus.clear()                                             # e.g. right after a restart
     frame, shot = shooter.shoot(off, home, LABEL_AT, (OV_H, OV_W), quick=True)
     assert frame is not None and not shot.quick
     assert len(shot.bracket) == 1 + len(aimmod.focus_steps(off.aim))        # the quick try, then the bracket
