@@ -434,7 +434,8 @@ export async function openPtzLink(serial, name, onSaved) {
   const settle = el("input", { type: "number", min: "0", max: "5", step: "0.05", value: cur && cur.settle_s != null ? String(cur.settle_s) : "0.9", "aria-label": "Wait after a move (s)" });
   const reason = el("input", { type: "text", value: "", placeholder: "e.g. pictures from the relay while the other program streams", "aria-label": "Reason" });
   const result = el("div", { class: "ptz-link-result", role: "status", "aria-live": "polite" });
-  const syncPort = () => { portRow.hidden = !moveSel.value.startsWith("visca|"); };
+  // .f labels set display, which beats the hidden attribute: hide the VISCA row with a style
+  const syncPort = () => { const v = moveSel.value.startsWith("visca|"); portRow.hidden = !v; portRow.style.display = v ? "" : "none"; };
   moveSel.addEventListener("change", syncPort); syncPort();
   const body = () => {
     const [via, ctl] = moveSel.value.split("|");

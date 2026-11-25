@@ -43,6 +43,7 @@ MODEL_VERSION = 1
 STEP_FRACTION = 0.12        # calibration steps move the picture by about this fraction of its width
 MIN_RESPONSE = 0.05
 DARK_LEVEL = 25.0           # mean grey level below which a skipped zoom level is reported as "too dark"
+RATIO_SLACK = 1.6           # a measured zoom step may differ from the prior lens curve's step by at most this factor
 
 
 def _now() -> str:
@@ -397,16 +398,16 @@ def time_move(ptz: FeaturePtz, *, timeout_s: float = MOVE_PROBE_S, **target_kw: 
     prev: np.ndarray | None = None
     still = reads = frames = 0
     while time.time() - t_cmd < timeout_s:
-        fr = ptz.grab()
-        frames += 1
-        taken = ptz.frame_taken(fr) - t_cmd
-        th = thumbnail(fr.image)
-        if pose_at is None and reads < 30:
+        if pose_at is None and reads < 30:          # the read-back first: it must not wait behind a frame
             reads += 1
             p = ptz.pose()
             axes = [a for a in ("pan", "tilt") if a in target]
             if axes and all(p.get(a) is not None and abs(float(p[a]) - float(target[a])) <= ECHO_TOL for a in axes):
                 pose_at = time.time() - t_cmd
+        fr = ptz.grab()
+        frames += 1
+        taken = ptz.frame_taken(fr) - t_cmd
+        th = thumbnail(fr.image)
         if start_at is None:
             if change(th, ref) > thr:
                 start_at = max(0.0, taken)
@@ -433,7 +434,18 @@ def probe_motion(ptz: FeaturePtz, pan: float, tilt: float, step_pan: float, step
     """Measure the command-to-motion delay, the settle time and the read-back kind with a few small moves around
     (pan, tilt); leaves the camera at (pan, tilt) and the result applied to ptz."""
     moves = [{"pan": pan + step_pan}, {"pan": pan}, {"tilt": tilt + step_tilt}, {"tilt": tilt}]
-    out = [time_move(ptz, **m) for m in moves]
+    # a split link holds back frames taken before its settle time: off while timing, or the probe measures the link
+    split_settle = getattr(ptz.backend, "settle_s", None)
+    saved_delay = ptz.delay_s
+    if split_settle is not None:
+        ptz.backend.settle_s = 0.0
+    ptz.delay_s = 0.0
+    try:
+        out = [time_move(ptz, **m) for m in moves]
+    finally:
+        if split_settle is not None:
+            ptz.backend.settle_s = split_settle
+        ptz.delay_s = saved_delay
     delays = [m["delay_s"] for m in out if m["delay_s"] is not None]
     stills = [m["still_s"] for m in out if m["still_s"] is not None]
     kinds = [m["readback"] for m in out if m["readback"]]
@@ -448,6 +460,8 @@ def probe_motion(ptz: FeaturePtz, pan: float, tilt: float, step_pan: float, step
         res["settle_max_s"] = round(max(stills), 3)
     res["measured"] = _now()
     ptz.set_motion(res)
+    if split_settle is not None and res.get("delay_s") is not None:
+        ptz.backend.settle_s = float(res["delay_s"])
     say(f"motion: read-back {res.get('readback') or 'unknown'}, picture moves {res.get('delay_median_s', '-')} s after "
         f"a command (wait {res.get('delay_s', '-')} s), still after {res.get('settle_s', '-')} s")
     return res
@@ -580,6 +594,16 @@ def calibrate(ptz: FeaturePtz, prior: PtzModel, *, levels: int = 5, base: tuple[
             aspects.append(f_tilt / max(f_pan, 1e-9))
         k_now = float(np.median(aspects)) if aspects else 1.0
         f_z = f_pan if pan_ok else f_tilt / k_now
+        # the lens curve can be off, but not by a factor: a step ratio far from the prior's is a bad match
+        expect = (model.f(z) / max(model.f(points[-1].zoom), 1e-9)) if points and z is not None else None
+        ratio = (f_z / points[-1].f_px) if points else None
+        if expect and ratio and not (expect / RATIO_SLACK <= ratio <= expect * RATIO_SLACK):
+            say(f"zoom {z}: measured scale {f_z:.0f} px is {ratio:.2f}x the previous level (lens curve: "
+                f"{expect:.2f}x) - a bad match, left out")
+            lvl["skipped"] = f"scale step {ratio:.2f}x against {expect:.2f}x expected (bad match)"
+            skipped.append({"zoom": z, "why": lvl["skipped"], "responses": [round(rb, 3), round(rd, 3)]})
+            levels_out.append(lvl)
+            continue
         if points and z is not None and z > points[-1].zoom and f_z < points[-1].f_px * 1.02:
             say(f"zoom {z}: measured scale {f_z:.0f} px is not above the previous level's - left out")
             lvl["skipped"] = "scale not above the previous zoom (bad match)"
