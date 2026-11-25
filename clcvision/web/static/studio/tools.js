@@ -2,16 +2,18 @@
 // the engine's tool_types(): parameters, judged values with limits, NG reasons, control-plan characteristic.
 // Form fields commit on "change" (not per keystroke) so each edit is one undo step and one debounced run;
 // run results only refresh the live cells, never the inputs the engineer may be typing in.
-import { el, badge, fmtNum, toast } from "/static/js/common.js";
+import { el, badge, fmtNum, toast, statusClass } from "/static/js/common.js";
 import { roiToPx, roiFromPx, rectCorners, circlePoints, roundTo } from "./geometry.js";
 import { S, emit, commit, toolById, selectedTool, select, typeInfo, isLocator, isLocatorType, uniqueToolId, frameFor,
   frameUsable, resultFor, canEdit, unitsFor, permission, TOOL_ID_RE } from "./store.js";
-import { valueBar, statusName } from "./results.js";
+import { valueBar, statusName, barGeometry } from "./results.js";
 import { confirmDialog } from "./dialogs.js";
+import { toolNo, toolIcon, GROUPS, groupOf, plainText } from "./icons.js";
 
 let menu = null;
 function closeMenu() { if (menu) { menu.remove(); menu = null; } }
-document.addEventListener("pointerdown", (e) => { if (menu && !menu.contains(e.target)) closeMenu(); });
+document.addEventListener("pointerdown", (e) => { if (menu && !menu.contains(e.target) && !e.target.closest("[data-palette-open]")) closeMenu(); });
+document.addEventListener("keydown", (e) => { if (menu && e.key === "Escape") { e.preventDefault(); closeMenu(); } });
 
 function upd(id, label, fn) {
   return commit(label, (p) => { const t = p.tools.find((x) => x.id === id); if (t) fn(t, p); });
@@ -47,42 +49,64 @@ function numIn(value, onval, attrs = {}) {
 }
 
 // ------------------------------------------------------------------------------------------ tool list
+// Setting navigator (controller-style pass): one row per tool in program order - T number (= PLC check number), type icon,
+// name, enabled tick, G/R gating flag and the last result chip. Drag a row (or Up / Down) to change the order.
+const CHIP = { OK: "OK", NG: "NG", ERROR: "ERR", NOT_EXECUTED: "--", REPORT_ONLY: "RPT", DISABLED: "OFF" };
+
+export function addButton(cls = "btn sm primary", label = "+ Add tool") {
+  const ed = canEdit();
+  return el("button", { class: cls, type: "button", disabled: !ed || !S.types.length, dataset: { paletteOpen: "1" },
+    title: !ed ? permission("edit").why : S.types.length ? "Add a tool: pick it from the palette by category" : "No engine tool catalogue on this server",
+    onclick: (e) => (menu ? closeMenu() : openPalette(e.currentTarget)) }, label);
+}
+
 export function renderToolList(host) {
   const ed = canEdit();
   const tools = S.program ? S.program.tools : [];
-  const add = el("button", { class: "btn sm primary", type: "button", disabled: !ed || !S.types.length,
-    title: !ed ? permission("edit").why : S.types.length ? "Add an inspection tool" : "No engine tool catalogue on this server",
-    onclick: (e) => openAddMenu(e.currentTarget) }, "+ Add tool");
-  const list = el("div", { class: "tl-list" });
+  const list = el("div", { class: "tl-list", role: "listbox", "aria-label": "Tool list (program order)" });
   if (!tools.length) {
     list.append(el("div", { class: "st-empty", style: { margin: "10px" } }, ed
-      ? "No tools yet. Start with a locator (Add tool, Locate) so the checks follow the part, then add the checks."
+      ? "No tools yet. Start with position adjustment (Add tool, Position adjustment) so the checks follow the part, then add the checks."
       : "This program has no tools."));
   }
   tools.forEach((t, i) => list.append(toolRow(t, i, ed)));
   const old = host.querySelector(".tl-list");
   const scroll = old ? old.scrollTop : 0;
-  host.replaceChildren(el("div", { class: "tl-head" }, el("h3", {}, "Tools ", el("span", { class: "faint" }, "(" + tools.length + ")")), add), list);
+  host.replaceChildren(el("div", { class: "tl-head" }, el("h3", {}, "Tools ", el("span", { class: "faint" }, "(" + tools.length + ")")), addButton()), list);
   list.scrollTop = scroll;
+  const cur = list.querySelector(".tl-row.sel");
+  if (cur && !old) cur.scrollIntoView({ block: "nearest" });
+}
+
+function resultChip(st) {
+  if (!st) return el("span", { class: "badge tl-chip s-idle", title: "Not run yet" }, "--");
+  return el("span", { class: "badge tl-chip " + statusClass(st), title: "Last result: " + st.replaceAll("_", " ") }, CHIP[st] || st.slice(0, 3));
 }
 
 function toolRow(t, i, ed) {
   const res = resultFor(t.id);
   const st = statusName(res, t);
-  const first = res && res.checks && res.checks.length ? res.checks[0] : null;
-  const row = el("div", { class: "tl-row" + (t.id === S.selected ? " sel" : "") + (t.enabled ? "" : " off"), draggable: ed ? "true" : null,
-    dataset: { id: t.id }, onclick: () => select(t.id) },
-    el("span", { class: "tl-grip", title: ed ? "Drag to reorder" : "" }, ed ? "::" : ""),
-    el("input", { type: "checkbox", checked: t.enabled, disabled: !ed, title: t.enabled ? "Enabled (click to disable)" : "Disabled (click to enable)",
-      onclick: (e) => e.stopPropagation(), onchange: (e) => upd(t.id, e.target.checked ? "enable tool" : "disable tool", (x) => { x.enabled = e.target.checked; }) }),
-    el("span", { class: "tl-name", title: t.id + " - " + typeInfo(t.type).label }, (i + 1) + ". " + (t.name || t.id), el("small", {}, typeInfo(t.type).label)),
+  const info = typeInfo(t.type);
+  const sel = t.id === S.selected;
+  const n = S.program.tools.length;
+  const row = el("div", { class: "tl-row" + (sel ? " sel" : "") + (t.enabled ? "" : " off"), draggable: ed ? "true" : null, role: "option",
+    "aria-selected": sel ? "true" : "false", dataset: { id: t.id, no: toolNo(i) }, onclick: () => select(t.id),
+    title: toolNo(i) + " " + (t.name || t.id) + " - " + info.label + (res ? " - " + fmtNum(res.time_ms, 1) + " ms" : "") },
+    el("span", { class: "tl-no mono", title: ed ? "Check number in program order - drag the row (or use the arrows) to reorder" : "Check number in program order" }, toolNo(i)),
+    el("span", { class: "tl-ico" }, toolIcon(t.type, info.category, info.label)),
+    el("span", { class: "tl-name" }, t.name || t.id, el("small", {}, info.label)),
     el("span", { class: "tl-right" },
+      sel && ed ? el("span", { class: "tl-mv" },
+        el("button", { class: "tl-mvb", type: "button", disabled: i === 0, title: "Move up (runs earlier; " + toolNo(i) + " becomes " + toolNo(i - 1) + ")",
+          "aria-label": "Move up", onclick: (e) => { e.stopPropagation(); moveBy(t.id, -1); } }, "\u25b2"),
+        el("button", { class: "tl-mvb", type: "button", disabled: i === n - 1, title: "Move down", "aria-label": "Move down",
+          onclick: (e) => { e.stopPropagation(); moveBy(t.id, 1); } }, "\u25bc")) : null,
+      el("input", { type: "checkbox", checked: t.enabled, disabled: !ed, title: t.enabled ? "Enabled (click to disable)" : "Disabled (click to enable)",
+        onclick: (e) => e.stopPropagation(), onchange: (e) => upd(t.id, e.target.checked ? "enable tool" : "disable tool", (x) => { x.enabled = e.target.checked; }) }),
       el("button", { class: "tl-flag" + (t.gating ? "" : " ro"), type: "button", disabled: !ed,
         title: t.gating ? "Gating: decides OK / NG. Click for report-only." : "Report-only: measured, never fails the part. Click to make it gating.",
         onclick: (e) => { e.stopPropagation(); upd(t.id, "toggle gating", (x) => { x.gating = !x.gating; }); } }, t.gating ? "G" : "R"),
-      first ? valueBar(first) : null,
-      st ? badge(st) : null,
-      el("span", { class: "tl-time" }, res ? fmtNum(res.time_ms, 1) : "")));
+      resultChip(st)));
   if (ed) {
     row.addEventListener("dragstart", (e) => { e.dataTransfer.setData("text/plain", t.id); e.dataTransfer.effectAllowed = "move"; });
     row.addEventListener("dragover", (e) => { e.preventDefault(); row.classList.add("dragover"); });
@@ -111,22 +135,43 @@ export function moveBy(id, d) {
   });
 }
 
-function openAddMenu(anchor) {
-  closeMenu();
-  const groups = {};
-  for (const ty of S.types) (groups[ty.category] = groups[ty.category] || []).push(ty);
-  menu = el("div", { class: "add-menu" });
-  for (const cat of Object.keys(groups)) {            // engine catalogue order (locate before checks)
-    menu.append(el("div", { class: "cat" }, cat));
-    for (const ty of groups[cat]) {
-      menu.append(el("button", { type: "button", title: ty.type, onclick: () => { closeMenu(); addTool(ty); } },
-        ty.label, ty.description ? el("small", {}, ty.description) : null));
-    }
+// Add-tool palette: the engine catalogue grouped like a vision controller's tool menu (Position adjustment, Presence /
+// Area, Measure, Read, Colour, Image quality, Defect / compare), each tool with its icon and one plain line.
+export function paletteGroups(only) {
+  const groups = GROUPS.map((g) => ({ ...g, types: [] }));
+  const other = {};
+  for (const ty of S.types) {
+    const g = groupOf(ty.category);
+    if (g) groups.find((x) => x.key === g.key).types.push(ty);
+    else (other[ty.category] = other[ty.category] || { key: "cat-" + ty.category, label: ty.category, desc: "", types: [] }).types.push(ty);
   }
-  const r = anchor.getBoundingClientRect();
-  menu.style.top = r.bottom + 4 + window.scrollY + "px";
-  menu.style.left = Math.max(8, r.right - 280 + window.scrollX) + "px";
+  return groups.concat(Object.values(other)).filter((g) => g.types.length && (!only || g.key === only));
+}
+
+export function paletteItem(ty, after) {
+  return el("button", { class: "pal-item", type: "button", title: ty.type + (ty.description ? " - " + ty.description : ""), dataset: { type: ty.type },
+    onclick: () => { closeMenu(); addTool(ty); if (after) after(ty); } },
+    el("span", { class: "pal-ico" }, toolIcon(ty.type, ty.category)),
+    el("span", { class: "pal-txt" }, el("b", {}, ty.label), el("small", {}, plainText(ty))));
+}
+
+export function openPalette(anchor, only) {
+  closeMenu();
+  const groups = paletteGroups(only);
+  menu = el("div", { class: "add-palette", role: "dialog", "aria-label": "Add a tool" },
+    el("div", { class: "pal-head" }, el("b", {}, "Add a tool"),
+      el("span", { class: "pf-small" }, S.selected ? "inserted after " + toolNo(S.program.tools.findIndex((x) => x.id === S.selected)) : "added at the end"),
+      el("span", { class: "sp" }), el("button", { class: "btn sm", type: "button", onclick: () => closeMenu(), title: "Close (Esc)" }, "Close")),
+    el("div", { class: "pal-grid" }, groups.map((g) => el("section", { class: "pal-group", dataset: { group: g.key } },
+      el("h4", {}, g.label), g.desc ? el("div", { class: "pal-desc" }, g.desc) : null,
+      g.types.map((ty) => paletteItem(ty))))));
   document.body.appendChild(menu);
+  const r = anchor.getBoundingClientRect();
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  menu.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left)) + "px";
+  menu.style.top = Math.max(8, Math.min(window.innerHeight - h - 8, r.bottom + 4)) + "px";
+  const first = menu.querySelector(".pal-item");
+  if (first) first.focus({ preventScroll: true });
 }
 
 function shapesOf(info) { return Array.isArray(info.roi_shapes) && info.roi_shapes.length ? info.roi_shapes : ["rect", "circle", "polygon"]; }
@@ -308,6 +353,9 @@ export function renderPropsLive(host) {
   if (live) live.replaceChildren(liveSection(t));
   for (const cell of host.querySelectorAll("[data-live-val]")) cell.replaceChildren(liveValue(t, cell.dataset.liveVal));
   for (const cell of host.querySelectorAll("[data-live-bar]")) cell.replaceChildren(liveBar(t, cell.dataset.liveBar));
+  for (const cell of host.querySelectorAll("[data-live-lbar]")) cell.replaceWith(limitBar(t, cell.dataset.liveLbar));
+  const chip = host.querySelector("[data-live-chip]");
+  if (chip) chip.replaceChildren(resultChip(statusName(resultFor(t.id), t)));
   const fr = host.querySelector("[data-live-frame]");
   if (fr) { const fi = frameInfo(t); fr.textContent = fi.text; fr.className = "full pf-frame " + (fi.warn ? "banner warn" : "faint"); }
 }
@@ -336,11 +384,78 @@ function propsContent() {
       title: teachOk ? "Auto-teach parameters and limits from the OK / NG regression images" : !S.boot.engine.teach ? "No engine on this server"
         : !teachable ? "This tool type cannot be auto-taught; set its limits by hand." : permission("teach").why,
       onclick: () => emit("teach", t.id) }, "Teach..."));
-  return [head,
-    el("div", { class: "pf-small" }, info.label + " (" + t.type + ")" + (info.unknown ? " - not in the engine catalogue" : "") +
-      ", step " + (idx + 1) + " of " + S.program.tools.length),
-    setupSection(t, dis), roiSection(t, dis), paramsSection(t, info, dis), limitsSection(t, info, dis), reasonsSection(t, dis),
-    el("div", { id: "pf-live" }, liveSection(t))];
+  const tab = TABS.some(([k]) => k === S.propTab) ? S.propTab : "region";
+  const body = { region: () => [setupSection(t, dis), roiSection(t, dis)],
+    detection: () => [paramsSection(t, info, dis)],
+    judgement: () => [judgeFlags(t, dis), limitBars(t, info), limitsSection(t, info, dis), el("div", { id: "pf-live" }, liveSection(t))],
+    output: () => [outputSection(t, idx, dis), reasonsSection(t, dis)] }[tab]();
+  return [el("div", { class: "pf-ident" }, el("span", { class: "pf-no mono" }, toolNo(idx)), toolIcon(t.type, info.category, info.label),
+    el("span", { class: "pf-type" }, info.label, el("small", {}, " " + t.type + (info.unknown ? " - not in the engine catalogue" : ""))),
+    el("span", { dataset: { liveChip: "1" } }, resultChip(statusName(resultFor(t.id), t)))),
+  head,
+  el("div", { class: "pf-tabs", role: "tablist", "aria-label": "Tool settings" }, TABS.map(([k, label, hint]) =>
+    el("button", { class: "pf-tab" + (k === tab ? " active" : ""), type: "button", role: "tab", "aria-selected": k === tab ? "true" : "false",
+      dataset: { tab: k }, title: hint, onclick: () => { S.propTab = k; emit("prop-tab", k); } }, label))),
+  el("div", { class: "pf-tabbody", role: "tabpanel", dataset: { tab } }, body)];
+}
+
+// Tool settings tabs (setting navigator): the existing fields, grouped the way a vision controller shows them.
+const TABS = [["region", "Region", "Where the tool looks: camera, position adjustment (fixture) and the window"],
+  ["detection", "Detection", "How the tool detects: its parameters (and Teach)"],
+  ["judgement", "Judgement", "OK / NG: gating, limits against the last value"],
+  ["output", "Output", "What the PLC receives for this tool, NG reasons and the control-plan characteristic"]];
+
+function judgeFlags(t, dis) {
+  return section("Judgement", null, el("div", { class: "pf-grid" },
+    checkbox("Gating (decides OK / NG)", t.gating, dis, "gating", (v) => upd(t.id, "gating", (x) => { x.gating = v; }),
+      "Report-only tools are measured and logged but never fail the part."),
+    checkbox("Enabled", t.enabled, dis, "enabled", (v) => upd(t.id, v ? "enable tool" : "disable tool", (x) => { x.enabled = v; })),
+    el("div", { class: "full pf-small" }, t.gating ? "The part is NG when any judged value is outside its limits."
+      : "Report-only: the values are recorded, the part is never NG because of this tool.")));
+}
+
+// One bar per judged limit: lower .. value .. upper (the band is the OK range, the mark is the last value).
+function limitBar(t, n) {
+  const lim = (t.limits || {})[n] || {};
+  const res = resultFor(t.id);
+  const c = (res && (res.checks || []).find((x) => x.name === n)) || { name: n, lo: lim.lo ?? null, hi: lim.hi ?? null, value: null, unit: lim.unit || "" };
+  const v = res && res.values ? res.values[n] : undefined;
+  const g = barGeometry(c);
+  const f = (x) => (x === null || x === undefined ? "none" : fmtNum(x, 3));
+  const cls = c.state === "ng" ? " ng" : c.state === "near" ? " near" : c.state === "nv" ? " ne" : "";
+  return el("div", { class: "jb" + cls, dataset: { liveLbar: n } },
+    el("div", { class: "jb-top" }, el("span", { class: "jb-nm" }, n),
+      el("span", { class: "jb-val mono" }, typeof v === "number" ? fmtNum(v, 3) : v === undefined || v === null ? "-" : String(v), lim.unit ? " " + lim.unit : ""),
+      c.state ? el("span", { class: "badge " + (c.state === "ng" ? "s-ng" : c.state === "near" ? "s-warn" : c.state === "nv" ? "s-idle" : "s-ok") },
+        c.state === "ng" ? "NG" : c.state === "near" ? "NEAR" : c.state === "nv" ? "--" : "OK") : null),
+    valueBar(c),
+    el("div", { class: "jb-scale" },
+      el("span", { style: { left: (g ? g.band0 : 0) + "%" }, title: "Lower limit" }, "lo " + f(c.lo)),
+      el("span", { style: { left: (g ? g.band1 : 100) + "%" }, title: "Upper limit" }, "hi " + f(c.hi))));
+}
+
+function limitBars(t, info) {
+  const names = Object.keys(t.limits || {});
+  if (!names.length) return section("Limits", null, el("div", { class: "pf-small" }, "No judged values yet: tick a value below to give it limits."));
+  return section("Limits", el("span", { class: "pf-small" }, "band = OK range, mark = last value"), el("div", { class: "jb-list" }, names.map((n) => limitBar(t, n))));
+}
+
+// What the PLC sees for this tool (plc/export.py check_map): check n = program position, first 32 / 16 sent.
+function outputSection(t, idx, dis) {
+  const n = idx + 1;
+  const sent = n <= 32;
+  const rows = [["Check number", toolNo(idx) + " (check " + n + ")"],
+    ["Status", sent ? "Res.CheckStatus[" + (n - 1) + "]" : "not sent (beyond check 32)"],
+    ["NG bit", sent ? "Res.FailMask bit " + (n - 1) : "-"],
+    ["Value", n <= 16 ? "Res.CheckValue[" + (n - 1) + "] (primary value)" : "not sent (only checks 1-16 send a value)"],
+    ["First NG", sent ? "Res.FirstFailCheck = " + n : "-"],
+    ["Reason code", t.gating ? n * 100 + " + reason (e.g. " + (n * 100 + 1) + ")" : "none: report-only tools never fail the part"]];
+  return section("Output (PLC)", null, el("div", { class: "pf-grid" },
+    el("div", { class: "full kv pf-out" }, rows.map(([k, v]) => [el("span", { class: "k" }, k), el("span", { class: "mono" }, v)])),
+    el("div", { class: "full pf-small" }, "Moving the tool in the list changes its check number; renaming it does not."),
+    field("Control-plan characteristic", el("input", { type: "text", value: t.cp_char || "", disabled: dis, dataset: { key: "cp" },
+      placeholder: "e.g. CP-104 / KCC-3", onchange: (e) => upd(t.id, "control plan", (x) => { x.cp_char = e.target.value.trim() || null; }) }),
+    "the control-plan characteristic this check verifies", true)));
 }
 
 function setupSection(t, dis) {
@@ -353,17 +468,11 @@ function setupSection(t, dis) {
   const idIn = el("input", { type: "text", value: t.id, disabled: dis, dataset: { key: "id" },
     onchange: (e) => { if (!renameTool(t.id, e.target.value)) e.target.value = t.id; } });
   const fi = frameInfo(t);
-  return section("Setup", null, el("div", { class: "pf-grid" },
+  return section("Camera and position", null, el("div", { class: "pf-grid" },
     field("Tool id", idIn, "PLC map, fixtures and challenge expectations use it"),
     field("Camera role", roleSel),
     field("Fixture (position follows)", fixSel, null, true),
-    el("div", { class: "full pf-frame " + (fi.warn ? "banner warn" : "faint"), dataset: { liveFrame: "1" } }, fi.text),
-    checkbox("Gating (decides OK / NG)", t.gating, dis, "gating", (v) => upd(t.id, "gating", (x) => { x.gating = v; }),
-      "Report-only tools are measured and logged but never fail the part."),
-    checkbox("Enabled", t.enabled, dis, "enabled", (v) => upd(t.id, v ? "enable tool" : "disable tool", (x) => { x.enabled = v; })),
-    field("Control-plan characteristic", el("input", { type: "text", value: t.cp_char || "", disabled: dis, dataset: { key: "cp" },
-      placeholder: "e.g. CP-104 / KCC-3", onchange: (e) => upd(t.id, "control plan", (x) => { x.cp_char = e.target.value.trim() || null; }) }),
-    "the control-plan characteristic this check verifies", true)));
+    el("div", { class: "full pf-frame " + (fi.warn ? "banner warn" : "faint"), dataset: { liveFrame: "1" } }, fi.text)));
 }
 
 function roiSection(t, dis) {
@@ -396,7 +505,7 @@ function paramsSection(t, info, dis) {
   for (const k of Object.keys(t.params || {})) {
     if (!known.has(k)) rows.push(paramField(t, { name: k, type: "json", description: "Not in the engine catalogue for " + t.type }, dis));
   }
-  return section("Parameters", null, rows.length ? el("div", { class: "pf-grid" }, rows) : el("div", { class: "pf-small" }, "This tool type has no parameters."));
+  return section("Detection parameters", null, rows.length ? el("div", { class: "pf-grid" }, rows) : el("div", { class: "pf-small" }, "This tool type has no parameters."));
 }
 
 function paramField(t, p, dis) {

@@ -33,11 +33,22 @@ function reachable(n) {
 
 function go(n) { if (!reachable(n)) return; S.step = n; S.draw = null; render(); if (n === 5 && !S.tests) runTest(); }
 
+// controller-style pass (2026-11-25): navigator look - each step shows a one-line state under its name (same reachable() logic).
+function stepState(n) {
+  if (n === 1) return S.bindings.length ? S.role + (serialFor(S.role) ? " - " + serialFor(S.role) : "") : "no camera yet";
+  if (n === 2) return S.images.length ? S.images.length + " picture" + (S.images.length === 1 ? "" : "s") : "take pictures";
+  if (n === 3) return S.region ? "part box" + (S.clips.length ? ", " + S.clips.length + " clip" + (S.clips.length === 1 ? "" : "s") : "") : reachable(3) ? "draw the part box" : "needs pictures";
+  if (n === 4) return S.setup ? ((S.setup.program && S.setup.program.tools) || []).filter((t) => t.enabled).length + " checks" : "build first";
+  if (n === 5) return S.tests ? S.tests.filter((r) => r.ok).length + "/" + S.tests.length + " OK" : S.setup ? "not run" : "build first";
+  return S.saved ? "saved" : S.setup ? "not saved" : "build first";
+}
+
 function stepBar() {
   return el("ol", { class: "qs-steps", "aria-label": "Setup steps" }, STEPS.map(([n, name]) => {
     const cls = n === S.step ? "current" : n < S.step && reachable(n) ? "done" : "";
     return el("li", { class: cls }, el("button", { type: "button", disabled: !reachable(n), "aria-current": n === S.step ? "step" : null,
-      onclick: () => go(n) }, el("span", { class: "qs-n" }, n < S.step && reachable(n) ? "\u2713" : String(n)), el("span", {}, name)));
+      onclick: () => go(n) }, el("span", { class: "qs-n" }, n < S.step && reachable(n) ? "\u2713" : String(n)),
+      el("span", { class: "qs-t" }, el("b", {}, name), el("small", {}, stepState(n)))));
   }));
 }
 

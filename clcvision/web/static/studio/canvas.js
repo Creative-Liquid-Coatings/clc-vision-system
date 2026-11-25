@@ -6,6 +6,7 @@
 import { el, svgEl, toast } from "/static/js/common.js";
 import { DEG, roiToPx, roiFromPx, pxOutline, toRectLocal, fromRectLocal, pointInShape, normAngle } from "./geometry.js";
 import { S, on, emit, commit, toolById, selectedTool, select, frameFor, frameUsable, resultFor, canEdit, unitsFor } from "./store.js";
+import { toolNo } from "./icons.js";
 
 const MIN_SIZE = 2;          // smallest ROI edge / radius, image px
 const HANDLE = 5;            // handle radius, screen px
@@ -527,19 +528,23 @@ export class StudioCanvas {
         for (const ov of r.overlays || []) this.drawOverlay(ov, fs);
       }
     }
-    for (const t of S.program.tools) {
+    // Setting navigator: every window carries its tool number (T001 = check 1); while a tool is being set up
+    // (steps 3-5) the other windows are dimmed so the selected tool's window stands out.
+    const dimOthers = !!S.selected && S.step >= 3 && S.step <= 5;
+    for (const [ti, t] of S.program.tools.entries()) {
       if (t.camera_role !== S.role) continue;
       const fr = frameFor(t);
       const g = this.live && this.live.id === t.id ? this.live.g : roiToPx(t.roi, fr.pose);
       if (!hasArea(g)) continue;
       const sel = t.id === S.selected;
-      const cls = ["roi", statusCls(t, resultFor(t.id)), sel ? "sel" : "", frameUsable(fr) ? "" : "stale"].join(" ");
+      const cls = ["roi", statusCls(t, resultFor(t.id)), sel ? "sel" : "", frameUsable(fr) ? "" : "stale", dimOthers && !sel ? "dim" : ""].join(" ");
       const outline = pxOutline(g);
       this.layerRoi.appendChild(svgEl("polygon", { class: cls, points: ptsAttr(outline) }));
       const top = outline.reduce((a, q) => (q[1] < a[1] || (q[1] === a[1] && q[0] < a[0]) ? q : a), outline[0]);
       const res = resultFor(t.id);
       this.layerRoi.appendChild(svgEl("text", { x: top[0], y: top[1] - 4 / this.zoom, "font-size": fs, "stroke-width": 3 / this.zoom,
-        class: res ? statusCls(t, res) : "" }, (t.name || t.id) + (frameUsable(fr) ? "" : " (fixture pose unknown)")));
+        class: (res ? statusCls(t, res) : "") + (dimOthers && !sel ? " dim" : "") }, toolNo(ti) + (dimOthers && !sel ? "" : " " + (t.name || t.id)) +
+        (frameUsable(fr) ? "" : " (fixture pose unknown)")));
     }
     const t = selectedTool();
     if (t && t.camera_role === S.role && canEdit() && this.mode === "select") this.drawHandles(t);

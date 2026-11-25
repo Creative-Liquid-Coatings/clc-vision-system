@@ -1,15 +1,34 @@
 /* Quick setup step flow (night 2, lane SETUP): layout only, colours from the shared theme variables. */
-.qs-steps { display: flex; gap: 6px; list-style: none; padding: 0; margin: 0 0 12px; flex-wrap: wrap; }
+/* controller-style pass (lane SETUP, 2026-11-25): the step bar looks like the Program Studio setting navigator - chevron steps with
+   a number, the step name and a one-line state; done steps green, the current step accent. Same 6-step logic. */
+.qs-steps { display: flex; gap: 4px; list-style: none; padding: 0; margin: 0 0 10px; flex-wrap: wrap; }
 .qs-steps li { flex: 1 1 140px; min-width: 120px; }
-.qs-steps button { width: 100%; min-height: 48px; display: flex; align-items: center; gap: 10px; padding: 8px 12px; font: inherit;
-  text-align: left; cursor: pointer; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); color: var(--muted); }
+.qs-steps button { width: 100%; min-height: 48px; display: flex; align-items: center; gap: 8px; padding: 6px 14px 6px 18px; font: inherit;
+  text-align: left; cursor: pointer; border: 1px solid var(--line-2); border-radius: var(--radius); background: var(--panel); color: var(--muted);
+  clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 50%, calc(100% - 12px) 100%, 0 100%, 12px 50%); }
+.qs-steps li:first-child button { padding-left: 10px; clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 50%, calc(100% - 12px) 100%, 0 100%); }
+.qs-steps button:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .qs-steps button:disabled { cursor: not-allowed; opacity: .55; }
-.qs-steps .qs-n { display: inline-flex; flex: 0 0 auto; width: 28px; height: 28px; border-radius: 50%; align-items: center; justify-content: center;
-  font-weight: 700; border: 2px solid var(--line-2); color: var(--muted); }
+.qs-steps .qs-n { display: inline-flex; flex: 0 0 auto; width: 26px; height: 26px; border-radius: 50%; align-items: center; justify-content: center;
+  font: 700 13px/1 var(--mono); border: 2px solid var(--line); color: var(--muted); }
+.qs-steps .qs-t { display: flex; flex-direction: column; min-width: 0; line-height: 1.15; }
+.qs-steps .qs-t b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.qs-steps .qs-t small { font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .qs-steps .done button { color: var(--text); }
 .qs-steps .done .qs-n { border-color: var(--ok); color: var(--ok); }
-.qs-steps .current button { border-color: var(--accent); color: var(--text); box-shadow: inset 0 -3px 0 var(--accent); }
+.qs-steps .current button { border-color: var(--accent); color: var(--text); background: var(--sel); }
 .qs-steps .current .qs-n { border-color: var(--accent); background: var(--accent); color: var(--panel); }
+.page-setup > .card > .card-head h2, .page-setup .qs-stephead { text-transform: none; }
+.qs-setup-chip { font: 700 11px/1 var(--mono); letter-spacing: .8px; padding: 5px 7px; border-radius: 4px; color: var(--accent);
+  border: 1px solid var(--accent); background: var(--panel-2); vertical-align: middle; margin-right: 8px; }
+
+/* Program list (programs.html links this sheet): controller-style No.000 numbers and one state cell. */
+.prog-list table.t td { vertical-align: middle; }
+.prog-no { font-size: 15px; letter-spacing: .3px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.prog-name a { color: var(--text); font-weight: 600; text-decoration: none; }
+.prog-name a:hover { color: var(--link); text-decoration: underline; }
+.prog-state { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.prog-when { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .qs-body { display: grid; grid-template-columns: minmax(0, 3fr) minmax(320px, 2fr); gap: 14px; align-items: start; }
 @media (max-width: 1150px) { .qs-body { grid-template-columns: 1fr; } }
 .qs-body > * { min-width: 0; }

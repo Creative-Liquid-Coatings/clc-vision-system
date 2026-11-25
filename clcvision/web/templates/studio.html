@@ -2,10 +2,11 @@
 {% block title %}Program Studio - {{ studio_title }}{% endblock %}
 {% block head %}<link rel="stylesheet" href="/static/studio/studio.css"><link rel="stylesheet" href="/static/studio/scan.css">{% endblock %}
 {% block content %}
-<div class="studio" id="studio" data-mode="{{ boot.mode }}">
+<div class="studio" id="studio" data-mode="{{ boot.mode }}" data-step="4">
   <header class="st-revbar" id="st-revbar">
     <div class="st-ident">
-      <span class="st-num mono" id="rv-number">P---</span>
+      <span class="st-setup-chip" title="Setting screen: changes here never touch the running station until a revision is approved and activated">SETUP</span>
+      <span class="st-num mono" id="rv-number">No.---</span>
       <span class="st-name" id="rv-name">Loading...</span>
       <label class="st-revsel">rev <select id="rv-rev" title="Open another revision"></select></label>
       <span id="rv-state"></span>
@@ -14,10 +15,7 @@
       <span id="rv-problems"></span>
     </div>
     <div class="st-actions">
-      <button class="btn" id="btn-autodetect" type="button" title="Auto-detect: scan the image for features and propose checks">Auto-detect</button>
-      <button class="btn" id="btn-settings" type="button">Settings</button>
-      <button class="btn" id="btn-undo" type="button" title="Undo (Ctrl+Z)">Undo</button>
-      <button class="btn" id="btn-redo" type="button" title="Redo (Ctrl+Y)">Redo</button>
+      <button class="btn" id="btn-settings" type="button" title="Program settings: number, name, cameras, cycle time">Settings</button>
       <button class="btn primary" id="btn-save" type="button" title="Save draft (Ctrl+S)">Save draft</button>
       <button class="btn" id="btn-verify" type="button">Verify</button>
       <button class="btn" id="btn-approve" type="button">Approve</button>
@@ -25,23 +23,35 @@
       <button class="btn" id="btn-diff" type="button">Diff</button>
     </div>
   </header>
+  <div class="st-navrow">
+    <nav class="st-steps" id="st-steps" aria-label="Setting navigator: steps (Alt+1 to Alt+6)"></nav>
+    <div class="st-edit">
+      <button class="btn" id="btn-autodetect" type="button" title="Auto-detect: scan the image for features and propose checks">Auto-detect</button>
+      <button class="btn" id="btn-undo" type="button" title="Undo (Ctrl+Z)">Undo</button>
+      <button class="btn" id="btn-redo" type="button" title="Redo (Ctrl+Y)">Redo</button>
+    </div>
+  </div>
   <div class="st-banners" id="st-banners"></div>
   <div class="st-panes">
     <aside class="st-left st-pane">
       <div class="st-tabs" role="tablist">
-        <button class="st-tab active" type="button" data-tab="library">Images</button>
-        <button class="st-tab" type="button" data-tab="regression">Regression <span class="faint" id="reg-count"></span></button>
+        <button class="st-tab active" type="button" role="tab" data-tab="tools">Tools</button>
+        <button class="st-tab" type="button" role="tab" data-tab="library">Images</button>
+        <button class="st-tab" type="button" role="tab" data-tab="regression">Sets <span class="faint" id="reg-count"></span></button>
       </div>
-      <div class="st-tabpane" id="tab-library"></div>
+      <div class="st-tools" id="st-tools"></div>
+      <div class="st-tabpane" id="tab-library" hidden></div>
       <div class="st-tabpane" id="tab-regression" hidden></div>
     </aside>
     <section class="st-centre">
       <div class="st-canvasbar st-pane" id="st-canvasbar"></div>
-      <div class="st-viewport" id="st-viewport" tabindex="0" aria-label="Image and regions of interest"></div>
+      <div class="st-viewport" id="st-viewport" tabindex="0" aria-label="Image and tool windows"></div>
       <div class="st-results st-pane" id="st-results"></div>
+      <div class="st-results st-pane" id="st-judge" hidden></div>
+      <div class="st-results st-pane" id="st-testrun" hidden></div>
     </section>
     <aside class="st-right">
-      <div class="st-tools st-pane" id="st-tools"></div>
+      <div class="st-steppanel st-pane" id="st-steppanel"></div>
       <div class="st-props st-pane" id="st-props"></div>
     </aside>
   </div>

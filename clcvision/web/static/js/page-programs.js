@@ -1,4 +1,6 @@
 // Programs: latest revision per number, revisions on demand, approve (quality) and activate (engineer).
+// controller-style pass (lane SETUP, 2026-11-25): a controller-style program list - No.000 numbers, name, state chip (with the
+// ACTIVE / TRIAL marker), revision, last change, checks, signature, one main action + More (night-2 behaviour kept).
 import { el, api, fmtTime, fmtSig } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, table, button, act, helpTipRight, menuButton } from "/static/js/ui.js";
 
@@ -55,16 +57,26 @@ function activeCell(p) {
 const PSTATE = { active: "s-ok", approved: "s-ok", verified: "s-info", draft: "s-warn", retired: "s-idle" };
 const stateBadge = (s) => el("span", { class: "badge " + (PSTATE[s] || "s-idle") }, String(s || "?").toUpperCase());
 
+const progNo = (n) => "No." + String(n).padStart(3, "0");
+
+// Last change: the approval when there is one, else the save time if the server sends it, else who drafted it.
+function lastChange(p) {
+  const when = p.saved_at || p.modified_at || null;
+  if (p.approved_by) return el("span", { class: "prog-when" }, fmtTime(p.approved_at), el("div", { class: "small muted" }, "approved by " + p.approved_by));
+  if (when) return el("span", { class: "prog-when" }, fmtTime(when), el("div", { class: "small muted" }, "by " + (p.author || "-")));
+  return el("span", { class: "prog-when muted" }, p.state + " by " + (p.author || "-"));
+}
+
 const columns = (withRevs) => [
-  { label: "Active", render: activeCell },
-  { label: "No.", cls: "num", render: (p) => el("strong", {}, p.number) },
-  { label: "Name", cls: "wrap", render: (p) => el("div", {}, p.name, p.revision_note ? revNote(p.revision_note) : null) },
-  { label: "Rev", cls: "num", render: (p) => "r" + p.revision },
-  { label: "State", render: (p) => stateBadge(p.state) },
-  { label: "Signature", render: (p) => el("span", { class: "mono", title: "SHA-256 " + p.sha256 }, fmtSig(p.signature)) },
-  { label: "Author", render: (p) => p.author || "-" },
-  { label: "Approved by", cls: "wrap", render: (p) => p.approved_by ? el("span", {}, p.approved_by, el("div", { class: "small muted" }, fmtTime(p.approved_at))) : "-" },
+  { label: "No.", cls: "num", render: (p) => el("strong", { class: "prog-no mono", title: "Program number " + p.number }, progNo(p.number)) },
+  { label: "Name", cls: "wrap", render: (p) => el("div", { class: "prog-name" }, el("a", { href: "/programs/" + p.number + "/studio" + (withRevs ? "" : "?rev=" + p.revision),
+    title: "Open in Studio" }, p.name), (p.part_numbers || []).length ? el("div", { class: "small muted" }, p.part_numbers.join(", ")) : null,
+    p.revision_note ? revNote(p.revision_note) : null) },
+  { label: "State", render: (p) => el("div", { class: "prog-state" }, stateBadge(p.state), activeCell(p) || null) },
+  { label: "Rev", cls: "num", render: (p) => el("span", { class: "mono" }, "r" + p.revision) },
+  { label: "Last change", cls: "wrap", render: lastChange },
   { label: "Checks", cls: "num", render: (p) => p.tools },
+  { label: "Signature", render: (p) => el("span", { class: "mono", title: "SHA-256 " + p.sha256 }, fmtSig(p.signature)) },
   { label: "", render: (p) => actions(p, withRevs) },
 ];
 
@@ -116,9 +128,9 @@ function render() {
     mount(root, header(), empty("No programs yet", "Create the first one with New part program, or import one from the old system."));
     return;
   }
-  const blocks = [card(null, table(columns(true), items))];
+  const blocks = [card(null, el("div", { class: "prog-list" }, table(columns(true), items)))];
   for (const [number, revs] of expanded) {
-    blocks.push(card("Program " + number + " - all revisions", table(columns(false), revs)));
+    blocks.push(card(progNo(number) + " - all revisions", el("div", { class: "prog-list" }, table(columns(false), revs))));
   }
   const active = items.find((p) => p.active || p.active_revision !== null && p.active_revision !== undefined);
   mount(root, header(), active ? null : el("div", { class: "banner info compact" }, "No program is active for production yet. To try a draft on the real camera now, use Trial on station."),
