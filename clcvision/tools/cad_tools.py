@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from ..cad import views as cadviews
-from ..cad.match2d import Features, SearchWindow, locate
+from ..cad.match2d import Features, PosePrior, SearchWindow, locate
 from ..model.geometry import Pose2D
 from ..model.program import Limits
 from ..model.status import ToolStatus
@@ -30,6 +30,7 @@ from .common import (
     ToolFailure,
     ValueSpec,
     clip_polygon,
+    parse_params,
     polygon_area,
     region_from_polygon,
     register_tool,
@@ -108,6 +109,18 @@ class CadLocate(BaseTool):
         ValueSpec("hand", "", "Hand of the drawing found (LH / RH)", numeric=False),
         ValueSpec("visible_pct", "%", "Share of the drawing outline inside the image"),
         ValueSpec("search", "", "Search that found it: hint (near the taught pose) or full", numeric=False),
+        # lane STABLE: how unique the pose is - the best other pose of the same drawing and its score gap
+        ValueSpec("pose_margin", "", "Score of the pose found minus the best other pose of the same drawing (small or "
+                  "negative = two poses fit about equally; 1 = only one pose fits)",
+                  action="The drawing fits the part in two places about equally: check the part's seating, the "
+                         "background behind the part and the drawing (part number / side)."),
+        ValueSpec("alt_x_px", "px", "Image x of the best other pose (when there is one)"),
+        ValueSpec("alt_y_px", "px", "Image y of the best other pose"),
+        ValueSpec("alt_angle_deg", "deg", "Rotation of the best other pose"),
+        ValueSpec("alt_scale", "", "Size of the best other pose"),
+        ValueSpec("poses", "", "Distinct poses the fine search ended in"),
+        ValueSpec("pose_from", "", "best (highest score) or taught pose (kept: within the margin of the best)",
+                  numeric=False),
     )
     REASONS = {
         R_NOT_FOUND: ("Part not found", "Check that the part is in view and inside the search area."),
@@ -135,7 +148,10 @@ class CadLocate(BaseTool):
             s = float(hint["scale"])
             window = SearchWindow((hint["x"] - m, hint["y"] - m, hint["x"] + m, hint["y"] + m),
                                   float(hint["angle_deg"]), params["hint_angle_deg"], s * 0.96, s * 1.04)
-            found = locate(feat, models, window, final_level=params["final_level"])
+            # lane STABLE: the taught pose is one more start and is kept while it fits within the margin of the
+            # best pose (no jumping between two near-equal fits)
+            prior = PosePrior(float(hint["x"]), float(hint["y"]), float(hint["angle_deg"]), s)
+            found = locate(feat, models, window, final_level=params["final_level"], prior=prior)
             mode = "hint"
             if params["search"] == "auto" and (not found or found[0].support < lo):
                 found = []
@@ -165,6 +181,14 @@ class CadLocate(BaseTool):
         out.set("hand", model.hand)
         out.set("visible_pct", 100.0 * best.visible)
         out.set("search", mode)
+        out.set("pose_margin", 1.0 if best.pose_margin is None else best.pose_margin)
+        if best.alt is not None:
+            out.set("alt_x_px", best.alt.x)
+            out.set("alt_y_px", best.alt.y)
+            out.set("alt_angle_deg", math.degrees(best.alt.theta))
+            out.set("alt_scale", best.alt.scale)
+        out.set("poses", best.poses)
+        out.set("pose_from", best.pose_from or "best")
         pose = Pose2D(best.x, best.y, best.theta, float(entry["px_per_mm"]) * best.scale)
         out.pose = pose
         view = cadviews.view_for(entry, model.part_number) or {}
@@ -223,6 +247,9 @@ class SilhouetteInspect(BaseTool):
         ParamSpec("work_px", "int", 240, "Analysis size of the part's longer side (speed vs detail)", "px",
                   minimum=160, maximum=2000),
         ParamSpec("iterations", "int", 1, "Segmentation iterations (more = steadier, slower)", minimum=1, maximum=8),
+        ParamSpec("local_align", "bool", False, "Refine the drawing's pose against the part's edges at full "
+                  "resolution (small window round the fixture's pose) before measuring. Off by default: on program "
+                  "No.102 it did not make the measurement steadier (lane STABLE, 2026-11-25)"),
     )
     VALUES = (
         ValueSpec("out_of_view_pct", "%", "Share of the drawing outside the image (partial view)",
@@ -234,10 +261,18 @@ class SilhouetteInspect(BaseTool):
         ValueSpec("largest_missing_pct", "%", "Largest single missing region", teach="hi", floor=0.3, rel=0.5,
                   action="Short shot: a corner or edge is not filled - check the moulding."),
         ValueSpec("largest_missing_mm2", "mm2", "Area of the largest missing region"),
+        # lane STABLE: a flash blob is one region; total extra_pct also sums the thin band where the drawing and the
+        # part differ a little all round (No.102: 6-7 % on the good part, so a 3 % blob stayed under the limit)
+        ValueSpec("largest_extra_pct", "%", "Largest single extra region (flash blob)", teach="hi", floor=0.3, rel=0.5,
+                  action="Flash or foreign material at one place on the edge - check the moulding."),
         ValueSpec("largest_missing_x_px", "px", "Image x of the largest missing region"),
         ValueSpec("largest_missing_y_px", "px", "Image y of the largest missing region"),
         ValueSpec("iou", "", "Overlap of the part's silhouette with the drawing (1 = identical)"),
         ValueSpec("ignored_pct", "%", "Share of the drawing not judged (regions taught as unreliable on OK parts)"),
+        ValueSpec("align_dx_px", "px", "Local alignment: drawing moved in x from the fixture's pose"),
+        ValueSpec("align_dy_px", "px", "Local alignment: drawing moved in y"),
+        ValueSpec("align_deg", "deg", "Local alignment: drawing turned"),
+        ValueSpec("align_scale", "", "Local alignment: drawing size change (1 = none)"),
     )
     REASONS = {R_NO_FIXTURE: ("No CAD locator", "Set the fixture (or cad_tool) to a taught locate.cad tool.")}
     DEFAULT_LIMITS = {"out_of_view_pct": Limits(hi=1.0), "missing_pct": Limits(hi=2.0), "extra_pct": Limits(hi=3.0),
@@ -257,13 +292,20 @@ class SilhouetteInspect(BaseTool):
         if view is None:
             raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, f"{fid} has no view of {part}")
         pose = ctx.pose if self.spec.fixture == fid else (upstream.pose or ctx.pose)
+        if params["local_align"]:
+            fixed = pose
+            pose = polish_pose(img, entry, part, pose)
+            out.set("align_dx_px", pose.x - fixed.x)
+            out.set("align_dy_px", pose.y - fixed.y)
+            out.set("align_deg", math.degrees(pose.theta - fixed.theta))
+            out.set("align_scale", pose.scale / fixed.scale)
         poly = cadviews.outline_in_image(view, entry, pose)
-        out.draw("polygon", poly, f"drawing {part}", style="info")
         ignore = [pose.apply(np.asarray(q, np.float64)) for q in
                   ((ctx.resources.get("silhouette_ignore") or {}).get(self.spec.id) or {}).get(part, [])]
         stats = silhouette_compare(img, poly, pose.scale, params, ignore)
-        for key in ("out_of_view_pct", "missing_pct", "extra_pct", "largest_missing_pct", "largest_missing_mm2",
-                    "largest_missing_x_px", "largest_missing_y_px", "iou"):
+        out.draw("polygon", poly, f"drawing {part}", style="info")
+        for key in ("out_of_view_pct", "missing_pct", "extra_pct", "largest_missing_pct", "largest_extra_pct",
+                    "largest_missing_mm2", "largest_missing_x_px", "largest_missing_y_px", "iou"):
             out.set(key, stats[key])
         out.set("ignored_pct", stats["ignored_pct"])
         for contour in stats["missing_contours"]:
@@ -281,10 +323,33 @@ class SilhouetteInspect(BaseTool):
             out.draw("point", [[float(cx), float(cy)]], f"extra {stats['extra_pct']:.1f} %")
 
 
-def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, params: dict[str, Any],
-                       ignore: list[np.ndarray] | None = None) -> dict[str, Any]:
-    """Missing / extra material of the part against the drawing polygon (full-res image px). See SilhouetteInspect.
-    'ignore' polygons (image px) are regions taught as unreliable on OK parts (dark flange on dark background...)."""
+def silhouette_values_at(resources: dict[str, Any], spec: Any, img: np.ndarray, part: str, x_px: float, y_px: float,
+                         angle_deg: float, scale: float, fixture: str = "locator") -> dict[str, float]:
+    """inspect.silhouette's measured values for one drawing pose given like locate.cad's values (not the fixture's):
+    the builder's teaching rounds measure the outline at the locator's second pose too when two poses fit about
+    equally (lane STABLE), so the learned limits hold whichever pose a later run lands in."""
+    params = parse_params(getattr(spec, "params", None) or {}, SilhouetteInspect.PARAMS)
+    fid = params.get("cad_tool") or getattr(spec, "fixture", None) or fixture
+    entry = cadviews.view_entry(resources, fid)
+    pose = Pose2D(float(x_px), float(y_px), math.radians(float(angle_deg)), float(entry["px_per_mm"]) * float(scale))
+    view = cadviews.view_for(entry, part)
+    if view is None:
+        raise ValueError(f"{fid} has no view of {part}")
+    frame = FrameImage(img) if not isinstance(img, FrameImage) else img
+    if params.get("local_align"):
+        pose = polish_pose(frame, entry, part, pose)
+    poly = cadviews.outline_in_image(view, entry, pose)
+    ignore = [pose.apply(np.asarray(q, np.float64)) for q in
+              ((resources.get("silhouette_ignore") or {}).get(getattr(spec, "id", "")) or {}).get(part, [])]
+    stats = silhouette_compare(frame, poly, pose.scale, params, ignore)
+    return {k: float(stats[k]) for k in ("out_of_view_pct", "missing_pct", "extra_pct", "largest_missing_pct",
+                                         "largest_extra_pct",
+                                         "largest_missing_mm2", "iou", "ignored_pct") if k in stats}
+
+
+def _measure(img: FrameImage, poly: np.ndarray, px_per_mm: float, params: dict[str, Any],
+             ignore: list[np.ndarray] | None = None) -> dict[str, Any]:
+    """One segmentation + measurement at the given drawing polygon."""
     t0 = time.perf_counter()
     h, w = img.height, img.width
     full_area = polygon_area(poly)
@@ -391,6 +456,7 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
            "missing_pct": 100.0 * float(missing.sum()) / max(1.0, exp_vis),
            "extra_pct": 100.0 * float(extra.sum()) / max(1.0, exp_vis),
            "largest_missing_pct": 100.0 * (largest[0] if largest else 0) / max(1.0, exp_vis),
+           "largest_extra_pct": 100.0 * max((r[0] for r in extra_regions), default=0) / max(1.0, exp_vis),
            "largest_missing_mm2": (largest[0] / (kx * ky) / px_per_mm ** 2) if largest else 0.0,
            "largest_missing_x_px": float((largest[1][0] + 0.5) / kx + x0 - 0.5) if largest else float("nan"),
            "largest_missing_y_px": float((largest[1][1] + 0.5) / ky + y0 - 0.5) if largest else float("nan"),
@@ -399,3 +465,40 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
            "missing_contours": contours_of(miss_regions), "extra_contours": contours_of(extra_regions),
            "ms": (time.perf_counter() - t0) * 1000.0}
     return res
+
+
+# Local alignment of inspect.silhouette (lane STABLE, 2026-11-25): the drawing's pose is refined at full resolution
+# against the part's edges - the locator's own fit (match2d._refine on level 0) - in a small window round the fixture's
+# pose, and the part is measured at the refined pose. Fixture poses a little apart (the locator ends on level 1, with
+# the 0.3-0.6 deg / few px jitter of a flat optimum) then give the same drawing pose and the same measurement.
+# Tried first and dropped (measured on No.102, five fixture poses of the same picture): lining the drawing up with
+# the segmented silhouette (area overlap or a truncated chamfer on its boundary) - the projected drawing does not have
+# exactly the part's silhouette, the optimum was flat and ran to the window's edge, and the spread of extra_pct grew
+# (1.1-3.3 points against 0.8-1.2 unaligned).
+ALIGN_DEG = 1.0
+ALIGN_SCALE = 0.01
+ALIGN_SHIFT = 0.03       # x the outline's radius in the picture
+
+
+def polish_pose(img: FrameImage, entry: dict[str, Any], part: str, pose: Pose2D) -> Pose2D:
+    """The fixture's pose refined against the part's edges at full resolution in a small window (see ALIGN_*)."""
+    models = cadviews.outline_models(entry, [part])
+    if not models:
+        return pose
+    model = models[0]
+    ppm = float(entry["px_per_mm"])
+    s = pose.scale / ppm
+    m = max(3.0, ALIGN_SHIFT * model.radius * s)
+    window = SearchWindow((pose.x - m, pose.y - m, pose.x + m, pose.y + m), math.degrees(pose.theta), ALIGN_DEG,
+                          s * (1.0 - ALIGN_SCALE), s * (1.0 + ALIGN_SCALE))
+    feat = Features(img.image)
+    from ..cad.match2d import Candidate, _refine
+    r = _refine(feat, model, Candidate(0, pose.theta, s, pose.x, pose.y), [0], window)
+    return Pose2D(r.x, r.y, r.theta, ppm * r.scale)
+
+
+def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, params: dict[str, Any],
+                       ignore: list[np.ndarray] | None = None) -> dict[str, Any]:
+    """Missing / extra material of the part against the drawing polygon (full-res image px). See SilhouetteInspect.
+    'ignore' polygons (image px) are regions taught as unreliable on OK parts (dark flange on dark background...)."""
+    return _measure(img, poly, px_per_mm, params, ignore)

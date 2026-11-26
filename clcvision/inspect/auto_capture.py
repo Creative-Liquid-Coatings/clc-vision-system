@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 import numpy as np
@@ -70,6 +70,38 @@ def capture_shots(ptz: Any, plan: dict[str, Any], *, check: Callable[[], None] |
     return {"shots": out, "elapsed_s": round(time.perf_counter() - t_all, 2), "start": start}
 
 
+class Round(Mapping):
+    """One round of capture_rounds: a read-only mapping (round, overview, overview_info, shots) that is NOT a dict,
+    so a JSON writer with a str() fallback (inspect/captures.py _write_json) stores its one-line summary instead of
+    every picture as nested lists.
+
+    Lane STABLE (2026-11-25): the builder's report kept capture_rounds' result, pictures included; with 5 rounds on a
+    1080p camera that was 19 pictures = a 2.4 GB auto-build.json written with indent (5 min 33 s of the 5 min 39 s
+    'Teaching the checks on the close-ups' on the live station) and read again by Save (24 s). The pictures already
+    reach the builder through on_shot / on_overview and are saved as captures."""
+
+    def __init__(self, data: dict[str, Any]) -> None:
+        self._d = dict(data)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._d[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._d)
+
+    def __len__(self) -> int:
+        return len(self._d)
+
+    def __str__(self) -> str:
+        ov = self._d.get("overview")
+        shots = self._d.get("shots") or []
+        size = f"{ov.shape[1]}x{ov.shape[0]} overview + " if isinstance(ov, np.ndarray) else ""
+        return (f"round {self._d.get('round')}: {size}{len(shots)} close-ups "
+                f"({', '.join(str(s.get('id')) for s in shots)}) - pictures saved as captures")
+
+    __repr__ = __str__
+
+
 def capture_rounds(ptz: Any, plan: dict[str, Any], *, home: dict[str, Any] | None, rounds: int = 5,
                    check: Callable[[], None] | None = None,
                    on_shot: Callable[[int, dict[str, Any], np.ndarray, dict[str, Any]], None] | None = None,
@@ -82,8 +114,9 @@ def capture_rounds(ptz: Any, plan: dict[str, Any], *, home: dict[str, Any] | Non
     aim and focus repeatability of the camera is in the values the limits are set from. The start pose is restored
     at the end, also after a cancel or an error.
 
-    Returns {"rounds": [{"round", "overview" (image or None for round 1), "overview_info", "shots": [...]}],
-    "shots": round 1's shots, "elapsed_s", "start"}."""
+    Returns {"rounds": [Round(round, overview (image or None for round 1), overview_info, shots [...])],
+    "shots": round 1's shots, "elapsed_s", "start"}. A Round reads like a dict but is written to JSON as a one-line
+    summary (no pictures)."""
     rounds = max(1, int(rounds))
     start = ptz.pose()
     fr = (ptz.ranges().get("focus") or {})
@@ -127,7 +160,7 @@ def capture_rounds(ptz: Any, plan: dict[str, Any], *, home: dict[str, Any] | Non
 
             cap = capture_shots(ptz, plan, check=check, on_shot=shot_cb, progress=prog, focus=focus, restore=False,
                                 timeout_s=timeout_s)
-            out.append({"round": r + 1, "overview": ov, "overview_info": ov_info, "shots": cap["shots"]})
+            out.append(Round({"round": r + 1, "overview": ov, "overview_info": ov_info, "shots": cap["shots"]}))
     finally:
         try:
             ptz.move(pan=start.get("pan"), tilt=start.get("tilt"), zoom=start.get("zoom"),

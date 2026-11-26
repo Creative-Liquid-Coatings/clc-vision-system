@@ -35,6 +35,21 @@ except ImportError:                    # pragma: no cover - scipy is a station d
     _WORKERS = {}
 
 COARSE_RADIUS_PX = 30.0
+# Lane STABLE (2026-11-25): multi-start fine search and a taught-pose prior. Program No.102 (dark part on a dark
+# cabinet) has two optima of the outline fit about 5 deg / 4 % apart; the coarse grid (7 angles x 3 scales on a 1/16
+# picture) gave them near-equal coarse scores (0.5777 vs 0.5776), so ~3 grey levels of noise decided which basin the
+# single hill-climb started in. Now every candidate configuration near the top is refined, the refined poses are
+# grouped, and the best group wins by the verified rank - in a fixed order, so the same picture always gives the same
+# pose and noise cannot switch basins unless the two fits really score the same.
+MULTI_STARTS = 4            # extra coarse configurations refined per leading drawing (besides the position peaks)
+LEAD_SHARE = 0.6            # a drawing gets the extra starts when its coarse score is >= this share of the best
+SAME_POSE_DEG = 1.0         # two refined poses closer than this (and SAME_POSE_SCALE, SAME_POSE_PX) are one pose
+SAME_POSE_SCALE = 0.01
+SAME_POSE_PX = 0.04         # x radius of the outline (at least 3 px)
+PRIOR_DEG = 2.0             # a pose this close to the taught pose (and PRIOR_SCALE / PRIOR_PX) "is" the taught pose
+PRIOR_SCALE = 0.02
+PRIOR_PX = 0.05
+PRIOR_MARGIN = 0.02         # the taught pose is kept while its fit (alignment) is at most this much below the best
 
 
 @dataclass(frozen=True)
@@ -228,6 +243,12 @@ class Candidate:
     support: float = 0.0
     contrast: float = 0.0
     visible: float = 1.0
+    extra: bool = False          # an extra start (multi-start), not a position peak of the coarse search
+    pose_margin: float | None = None      # alignment of this pose minus the best other distinct pose (None: no other)
+    alt: Candidate | None = None          # the best other distinct pose of the same drawing
+    pose_from: str = ""                   # "best" or "taught pose" (kept by the prior)
+    poses: int = 1                        # distinct poses found for this drawing
+    groups: list[Candidate] | None = None  # every distinct pose found (multi-start), best first
 
     @property
     def rank(self) -> float:
@@ -236,8 +257,10 @@ class Candidate:
 
 
 def _coarse(feat: Features, models: Sequence[OutlineModel], level: int, box: tuple[float, float, float, float],
-            thetas: np.ndarray, scales: np.ndarray, keep: int) -> list[Candidate]:
-    """Exhaustive (angle, scale, position) search by FFT correlation on one pyramid level."""
+            thetas: np.ndarray, scales: np.ndarray, keep: int, starts: int = 0) -> list[Candidate]:
+    """Exhaustive (angle, scale, position) search by FFT correlation on one pyramid level. Returns per drawing the
+    best position peaks (up to keep, at least 0.35 x radius apart) and then up to 'starts' further configurations
+    in coarse-score order (extra=True: other angle / scale near the top, for the multi-start fine search)."""
     z = feat.complex_blurred(level)
     f = 0.5 ** level
     h, w = z.shape
@@ -297,6 +320,9 @@ def _coarse(feat: Features, models: Sequence[OutlineModel], level: int, box: tup
             if len(kept) >= keep:
                 break
         out += [Candidate(mi, b[1], b[2], b[3], b[4], coarse=b[0]) for b in kept]
+        if starts > 0:
+            more = [b for b in best if not any(b is k for k in kept)][:starts]
+            out += [Candidate(mi, b[1], b[2], b[3], b[4], coarse=b[0], extra=True) for b in more]
     return out
 
 
@@ -395,9 +421,34 @@ class SearchWindow:
     scale_hi: float = 1.08
 
 
+def _same_pose(a: Candidate, b: Candidate, radius: float, deg: float, rel_scale: float, rel_px: float) -> bool:
+    d = abs((a.theta - b.theta + math.pi) % (2 * math.pi) - math.pi)
+    return (math.degrees(d) <= deg and abs(a.scale - b.scale) <= rel_scale * max(a.scale, b.scale)
+            and math.hypot(a.x - b.x, a.y - b.y) <= max(3.0, rel_px * radius))
+
+
+@dataclass(frozen=True)
+class PosePrior:
+    """The taught pose (locate.cad's hint): refined as one more start, and kept when it scores within PRIOR_MARGIN
+    of the best pose (a fixture's hysteresis: two near-equal fits never make the pose jump)."""
+    x: float
+    y: float
+    angle_deg: float
+    scale: float
+
+
 def locate(feat: Features, models: Sequence[OutlineModel], window: SearchWindow, *, final_level: int = 1,
-           keep: int = 3) -> list[Candidate]:
-    """Best candidate per model (sorted best first). Candidate.rank orders them; support/contrast verify them."""
+           keep: int = 3, starts: int = MULTI_STARTS, prior: PosePrior | None = None) -> list[Candidate]:
+    """Best candidate per model (sorted best first). Candidate.rank orders them; support/contrast verify them.
+
+    Lane STABLE: drawings whose coarse score is in the lead (>= LEAD_SHARE of the best) are refined from several
+    starts - the coarse position peaks, the next 'starts' configurations by coarse score and the taught pose
+    (prior) - in a fixed order. The refined poses are grouped (SAME_POSE_*), each group keeps its best alignment,
+    and the group with the best alignment (the fit the fine search maximises) wins; the taught pose's group wins
+    instead while its alignment is within PRIOR_MARGIN of the best. Candidate.pose_margin = its alignment minus the
+    best other group's, Candidate.alt that group (None when every start ended in the same pose). Drawings compete
+    by rank as before (hand decision). starts=0 and no prior = the single-start search of
+    before (same candidates, same order)."""
     if not models:
         return []
     radius = max(m.radius for m in models)
@@ -414,12 +465,94 @@ def locate(feat: Features, models: Sequence[OutlineModel], window: SearchWindow,
     s_step = 1.6 / max(r_c, 8.0)
     n_s = max(1, math.ceil(math.log(window.scale_hi / window.scale_lo) / s_step) + 1)
     scales = np.exp(np.linspace(math.log(window.scale_lo), math.log(window.scale_hi), n_s))
-    cands = _coarse(feat, models, coarse_level, window.box, thetas, scales, keep)
+    cands = _coarse(feat, models, coarse_level, window.box, thetas, scales, keep, starts=starts)
     levels = list(range(coarse_level - 1, final_level - 1, -1)) or [final_level]
+    if not cands:
+        return []
+    top = max(c.coarse for c in cands)
+    lead = {c.model for c in cands if not c.extra and c.coarse >= LEAD_SHARE * top}
+    seeds = [c for c in cands if not c.extra or c.model in lead]
+    if prior is not None:
+        lo, hi = _bounds(window)
+        p = np.clip([math.radians(prior.angle_deg), prior.scale, prior.x, prior.y], lo, hi)
+        seeds += [Candidate(mi, float(p[0]), float(p[1]), float(p[2]), float(p[3]), extra=True,
+                            pose_from="taught pose") for mi in sorted(lead)]
     best: dict[int, Candidate] = {}
-    for cand in cands:
-        refined = _verify(feat, models[cand.model], _refine(feat, models[cand.model], cand, levels, window),
-                          final_level)
-        if cand.model not in best or refined.rank > best[cand.model].rank:
-            best[cand.model] = refined
+    for mi in sorted({c.model for c in seeds}):
+        model = models[mi]
+        mine = [c for c in seeds if c.model == mi]
+        multi = len(mine) > 1 and (mi in lead) and (starts > 0 or prior is not None)
+        if not multi:
+            # single start per position peak, best rank wins (the search of before)
+            for cand in mine:
+                refined = _verify(feat, model, _refine(feat, model, cand, levels, window), final_level)
+                if mi not in best or refined.rank > best[mi].rank:
+                    best[mi] = refined
+            continue
+        # multi-start: coarse levels for every start, group, final level once per group
+        rad = model.radius
+        groups: list[Candidate] = []
+        tags: list[str] = []
+        peaks: list[Candidate] = []
+        for cand in mine:
+            r = _refine(feat, model, cand, levels[:-1], window) if len(levels) > 1 else cand
+            if not cand.extra:
+                peaks.append(r)
+            r.extra, r.pose_from = cand.extra, cand.pose_from
+            g = next((k for k, q in enumerate(groups) if _same_pose(q, r, rad, SAME_POSE_DEG, SAME_POSE_SCALE,
+                                                                     SAME_POSE_PX)), None)
+            if g is None:
+                groups.append(r)
+                tags.append(cand.pose_from)
+            else:
+                if cand.pose_from:
+                    tags[g] = cand.pose_from
+                if r.alignment > groups[g].alignment:
+                    groups[g] = r
+        done: list[Candidate] = []
+        for g, tag in zip(groups, tags):
+            f = _verify(feat, model, _refine(feat, model, g, levels[-1:], window), final_level)
+            f.pose_from = tag
+            # two starts can meet only on the final level: merge those too (keep the better alignment)
+            k = next((j for j, q in enumerate(done) if _same_pose(q, f, rad, SAME_POSE_DEG, SAME_POSE_SCALE,
+                                                                    SAME_POSE_PX)), None)
+            if k is None:
+                done.append(f)
+            else:
+                if f.pose_from:
+                    done[k].pose_from = f.pose_from
+                if f.alignment > done[k].alignment:
+                    f.pose_from = f.pose_from or done[k].pose_from
+                    done[k] = f
+        # the poses of one drawing compete by the fit the fine search maximises (alignment, continuous): on No.102
+        # it separates the right pose by ~0.14 on every picture, where rank (thresholded support + contrast) was
+        # flat across three poses (+-0.01) and would still let noise pick
+        order = sorted(range(len(done)), key=lambda j: (-done[j].alignment, j))
+        chosen = done[order[0]]
+        how = "best"
+        if prior is not None:
+            pc = Candidate(mi, math.radians(prior.angle_deg), prior.scale, prior.x, prior.y)
+            near = [j for j in order if _same_pose(done[j], pc, rad, PRIOR_DEG, PRIOR_SCALE, PRIOR_PX)]
+            if near and done[near[0]].alignment >= chosen.alignment - PRIOR_MARGIN:
+                chosen, how = done[near[0]], "taught pose"
+        others = [done[j] for j in order if done[j] is not chosen]
+        # the single-start search of before (position peaks, full refine, best rank) - splitting _refine's levels
+        # gives the same pose bit for bit. When it ended in the chosen pose, its result is returned: a part with one
+        # clear pose locates exactly as before, the multi-start changes the answer only where it found another pose.
+        legacy = None
+        for p in peaks:
+            q = _verify(feat, model, _refine(feat, model, p, levels[-1:], window), final_level)
+            if legacy is None or q.rank > legacy.rank:
+                legacy = q
+        if legacy is not None and _same_pose(legacy, chosen, rad, SAME_POSE_DEG, SAME_POSE_SCALE, SAME_POSE_PX):
+            k = done.index(chosen)
+            done[k] = chosen = legacy
+            order = sorted(range(len(done)), key=lambda j: (-done[j].alignment, j))
+        chosen.alt = others[0] if others else None
+        chosen.pose_margin = (chosen.alignment - others[0].alignment) if others else None
+        chosen.pose_from = how
+        chosen.poses = len(done)
+        chosen.extra = False
+        chosen.groups = [done[j] for j in order]          # every distinct pose, best rank first (diagnostics)
+        best[mi] = chosen
     return sorted(best.values(), key=lambda c: -c.rank)

@@ -116,7 +116,7 @@ KINDS: dict[str, Kind] = {
         suggestion="Check the window and the light so the same items are found every time - or leave this check out."),
 }
 
-OUTLINE_VALUES = ("missing_pct", "extra_pct", "largest_missing_pct", "out_of_view_pct")
+OUTLINE_VALUES = ("missing_pct", "extra_pct", "largest_missing_pct", "largest_extra_pct", "out_of_view_pct")
 
 
 def kind_of(tool_type: str, value: str) -> str | None:
@@ -543,4 +543,64 @@ def suspects(samples: list[tuple[Any, dict[str, dict[str, Any]]]], program: Prog
                 if abs(v - med) / scale > z or like_fault:
                     out.setdefault(rid, []).append(f"{spec.name or spec.id}: {name.replace('_', ' ')} {_fmt(v, k)} "
                                                    f"(typical {_fmt(med, k)})")
+    return out
+
+# --- lane STABLE (2026-11-25): teaching that notices an ambiguous position ------------------------------------------
+# No.102: the CAD locator had two poses about 5 deg / 4 % apart that fitted the part's outline; all five teaching rounds
+# landed in one, the outline check learned limits there and a later run in the other pose failed on a good part. The
+# rounds now tell when the position is not unique: a round whose locator found a second pose within AMBIGUOUS_MARGIN
+# (locate.cad's pose_margin, alignment units) or rounds whose poses spread more than POSE_SPREAD_DEG / POSE_SPREAD_SCALE.
+AMBIGUOUS_MARGIN = 0.03
+POSE_SPREAD_DEG = 1.5
+POSE_SPREAD_SCALE = 0.015
+POSITION_SUGGESTION = ("Give the part a plain background that contrasts with it (a matt light board behind it) or a "
+                       "stop it lies against, so its outline is clear - and check the part number and side. Until "
+                       "then leave the outline check out.")
+
+
+def pose_ambiguity(samples: list[dict[str, dict[str, Any]]], locator: str = "locator") -> dict[str, Any]:
+    """Is the locator's pose unique on the teaching rounds? samples = tool_samples of each round.
+
+    Returns {"ambiguous", "close_rounds" (pose_margin < AMBIGUOUS_MARGIN), "min_margin", "angle_spread_deg",
+    "scale_spread_pct", "alt": {round: pose of the second fit}, "reason", "suggestion"} - reason/suggestion only when
+    ambiguous. Programs without a CAD locator (no pose_margin values) are never ambiguous."""
+    vals = [(i, (s.get(locator) or {}).get("values") or {}) for i, s in enumerate(samples, start=1)]
+    margins = [(i, float(v["pose_margin"])) for i, v in vals if _num(v.get("pose_margin")) is not None]
+    angles = [float(v["angle_deg"]) for _i, v in vals if _num(v.get("angle_deg")) is not None]
+    scales = [float(v["scale"]) for _i, v in vals if _num(v.get("scale")) is not None]
+    out: dict[str, Any] = {"ambiguous": False, "close_rounds": [], "min_margin": None, "angle_spread_deg": 0.0,
+                           "scale_spread_pct": 0.0, "alt": {}}
+    if not margins:
+        return out
+    out["min_margin"] = round(min(m for _i, m in margins), 4)
+    out["close_rounds"] = [i for i, m in margins if m < AMBIGUOUS_MARGIN]
+    if len(angles) > 1:
+        d = [((a - angles[0] + 180.0) % 360.0) - 180.0 for a in angles]
+        out["angle_spread_deg"] = round(max(d) - min(d), 3)
+    if len(scales) > 1:
+        out["scale_spread_pct"] = round(100.0 * (max(scales) - min(scales)) / (sum(scales) / len(scales)), 3)
+    for i, v in vals:
+        if i in out["close_rounds"] and all(_num(v.get(k)) is not None for k in
+                                            ("alt_x_px", "alt_y_px", "alt_angle_deg", "alt_scale")):
+            out["alt"][i] = {"x_px": float(v["alt_x_px"]), "y_px": float(v["alt_y_px"]),
+                             "angle_deg": float(v["alt_angle_deg"]), "scale": float(v["alt_scale"]),
+                             "part_number": v.get("part_number")}
+    spread = out["angle_spread_deg"] > POSE_SPREAD_DEG or out["scale_spread_pct"] > 100.0 * POSE_SPREAD_SCALE
+    out["ambiguous"] = bool(out["close_rounds"]) or spread
+    if out["ambiguous"]:
+        parts = []
+        if out["close_rounds"]:
+            j = out["close_rounds"][0]
+            alt = out["alt"].get(j)
+            here = next(v for i, v in vals if i == j)
+            where = (f"; the other place is {abs(alt['angle_deg'] - float(here.get('angle_deg', 0.0))):.1f}\u00b0 / "
+                     f"{100.0 * abs(alt['scale'] / max(1e-9, float(here.get('scale', 1.0))) - 1.0):.1f} % away"
+                     if alt else "")
+            parts.append(f"the drawing fits the part in two places about equally (score gap "
+                         f"{dict(margins)[j]:.3f} in round {j}{where})")
+        if spread:
+            parts.append(f"the rounds found the part in different poses (turn spread {out['angle_spread_deg']:.1f}\u00b0, "
+                         f"size spread {out['scale_spread_pct']:.1f} %)")
+        out["reason"] = "Position not unique here: " + "; ".join(parts) + "."
+        out["suggestion"] = POSITION_SUGGESTION
     return out
