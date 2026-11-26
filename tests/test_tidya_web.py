@@ -86,3 +86,10 @@ def test_run_program_picker_keeps_the_short_lock_word_whole():
     css = (ROOT / "clcvision" / "web" / "static" / "css" / "shell.css").read_text(encoding="utf-8")
     assert ".run-bar .rb-pickwhy.lock, .run-bar .rb-pickwhy.short { flex: none; overflow: visible; }" in css
     assert '" short" : "") : " lock")' in (JS / "page-run.js").read_text(encoding="utf-8")
+
+
+def test_plc_cards_share_the_width_and_setup_live_backs_off():
+    css = (ROOT / "clcvision" / "web" / "static" / "css" / "shell.css").read_text(encoding="utf-8")
+    assert ".page-plc .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }" in css
+    setup = (JS / "page-setup.js").read_text(encoding="utf-8")
+    assert "[2000, 4000, 8000, 15000][Math.min(3, S.live.fails - 1)]" in setup and "res.status === 403" in setup
