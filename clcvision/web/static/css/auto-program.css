@@ -44,12 +44,14 @@
 .ap-bar > span { display: block; height: 100%; width: 0; background: var(--accent, #3b82f6); transition: width .3s; }
 .ap-review { width: 100%; border-collapse: collapse; font-size: .82rem; table-layout: fixed; }
 .ap-review col.c-img { width: 84px; } .ap-review col.c-st { width: 34px; }
-/* lane CADFIX (LIVE2 P5): at 1366 px the nowrap value ran over the tolerance column - wrap it inside its own cell */
-.ap-review col.c-val { width: 24%; } .ap-review col.c-tol { width: 34%; }
+/* lane CADFIX (LIVE2 P5): at 1366 px the 400 px panel had no room for value and tolerance side by side (the nowrap
+   value ran over the tolerance) - the tolerance now sits under the value, both wrap inside their cell */
+.ap-review col.c-img { width: 64px; } .ap-review col.c-val { width: 46%; }
 .ap-review td.ap-num { white-space: normal; overflow-wrap: anywhere; }
+.ap-review td.ap-num .ap-tol { margin-top: 2px; }
 .ap-review td { overflow-wrap: anywhere; }
 .ap-review td, .ap-review th { padding: 4px; border-bottom: 1px solid var(--line, #2a2a2a); text-align: left; vertical-align: top; }
-.ap-review img { width: 78px; height: 44px; object-fit: cover; border-radius: 4px; display: block; background: #000; }
+.ap-review img { width: 58px; height: 36px; object-fit: cover; border-radius: 4px; display: block; background: #000; }
 .ap-st { font-weight: 700; }
 .ap-st.OK { color: var(--ok, #22c55e); } .ap-st.NG, .ap-st.ERROR { color: var(--ng, #ef4444); } .ap-st.left { color: var(--muted, #999); }
 .ap-note { font-size: .82rem; color: var(--muted, #aaa); }

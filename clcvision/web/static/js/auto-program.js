@@ -430,15 +430,15 @@ function stepReview() {
   const rows = (b.rows || []).map((r) => el("tr", {},
     el("td", {}, r.capture_id ? el("img", { src: prev(r.capture_id, 240), alt: "Close-up of " + r.name, loading: "lazy" }) : el("span", { class: "muted small" }, "overview")),
     el("td", {}, el("div", {}, r.name), el("div", { class: "muted" }, r.check)),
-    el("td", { class: "ap-num" }, val(r)), el("td", { class: "small" }, lim(r.limits)),
+    el("td", { class: "ap-num" }, el("div", {}, val(r)), r.limits ? el("div", { class: "small muted ap-tol" }, lim(r.limits)) : null),
     el("td", {}, el("span", { class: "ap-st " + (r.status === "left out" ? "left" : r.status) }, r.status || "-"))));
   mount(panel,
     el("div", { class: "ap-card" }, el("h2", {}, "5  Review"),
       el("div", { class: "ap-row" }, el("span", {}, "On the good part:"), el("span", { class: "ap-st " + (v.ok ? "OK" : "NG") }, v.total || "-"),
         el("span", { class: "muted small" }, (b.tools || []).length + " checks, " + ((b.roles || []).length - 1) + " aimed close-ups")),
       b.capture && b.capture.elapsed_s ? el("div", { class: "small muted" }, "Close-ups took " + secs(b.capture.elapsed_s) + " (plan " + secs(b.estimate_s) + ").") : null),
-    el("div", { class: "ap-card" }, el("table", { class: "ap-review" }, el("colgroup", {}, el("col", { class: "c-img" }), el("col", {}), el("col", { class: "c-val" }), el("col", { class: "c-tol" }), el("col", { class: "c-st" })),
-      el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, "Value"), el("th", {}, "Tolerance"), el("th", { "aria-label": "Result" }, ""))), el("tbody", {}, ...rows))),
+    el("div", { class: "ap-card" }, el("table", { class: "ap-review" }, el("colgroup", {}, el("col", { class: "c-img" }), el("col", {}), el("col", { class: "c-val" }), el("col", { class: "c-st" })),
+      el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, "Value / tolerance"), el("th", { "aria-label": "Result" }, ""))), el("tbody", {}, ...rows))),
     (b.dropped || []).length ? el("div", { class: "ap-card" }, el("h2", {}, "Left out"), el("ul", { class: "ap-ev" }, ...b.dropped.map((d) => el("li", {}, (d.name || d.id) + ": " + d.why)))) : null,
     (b.notes || []).length ? el("div", { class: "ap-card" }, el("ul", { class: "ap-ev" }, ...b.notes.map((n) => el("li", {}, n)))) : null,
     el("div", { class: "ap-row" }, button("Next: save the draft", () => go("save"), { kind: "primary" })));
