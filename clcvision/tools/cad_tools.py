@@ -606,6 +606,8 @@ GOOD_KEY = "good_outline"
 GOOD_VERSION = 1
 GOOD_VALUES = ("flash_mm2", "flash_px", "short_mm2", "short_px")
 GOOD_RARE = 0.025    # from 80 good pictures on, material seen on fewer than 2.5 % of them is not "good part"
+GOOD_TRIM_N = 10     # lane FLASH2: from 10 good pictures on, material (or a gap) seen on ONE of them is not good part
+GOOD_KEEP_FRAC = 0.5  # ... unless that picture's own excursion is over half the limit: then it is kept (and named)
 
 
 def good_outline_ref(resources: dict[str, Any], tool_id: str, part: str) -> dict[str, Any] | None:
@@ -822,17 +824,35 @@ def observe_silhouette(resources: dict[str, Any], spec: Any, img: np.ndarray, pa
     return stats
 
 
+def _ref_counts(n: int, trim: bool) -> tuple[int, int]:
+    """(pictures with material needed for the envelope, for the core). Untrimmed: material on at least one good
+    picture / on all of them; from 80 pictures on, GOOD_RARE of them. Trimmed (the stored outline, from GOOD_TRIM_N
+    pictures on): material - or a gap - seen on ONE picture only does not count (lane FLASH2)."""
+    out_n = max(1, int(GOOD_RARE * n))
+    if trim and n >= GOOD_TRIM_N:
+        out_n = max(out_n, 2)
+    return out_n, max(1, n - out_n + 1)
+
+
 def _ref_from_masks(masks: list[np.ndarray], origin: np.ndarray, cell: float, skip: int | None = None,
+                    trim: bool = False, keep_extra: tuple[int, ...] = (), keep_missing: tuple[int, ...] = (),
                     ) -> dict[str, Any]:
+    """Reference polygons from lined-up good silhouettes. keep_extra / keep_missing (indices into masks): pictures
+    whose own extra material stays good part (envelope) / whose own gaps stay allowed (core) although trimmed."""
     use = [m for i, m in enumerate(masks) if i != skip]
     n = len(use)
     occ = np.sum([m.astype(np.uint16) for m in use], axis=0)
-    # envelope: material on at least one good picture (from 80 pictures on: on at least GOOD_RARE of them, so one
-    # odd segmentation does not widen it for good); core: material on all of them (but as many)
-    out_n = max(1, int(GOOD_RARE * n))
-    in_n = max(1, n - out_n + 1)
-    return {"mean": _polys_mm(occ * 2 >= n, origin, cell), "envelope": _polys_mm(occ >= out_n, origin, cell),
-            "core": _polys_mm(occ >= in_n, origin, cell), "n": n}
+    out_n, in_n = _ref_counts(n, trim)
+    env = occ >= out_n
+    core = occ >= in_n
+    for i in keep_extra:
+        if i != skip:
+            env |= masks[i] > 0
+    for i in keep_missing:
+        if i != skip:
+            core &= masks[i] > 0
+    return {"mean": _polys_mm(occ * 2 >= n, origin, cell), "envelope": _polys_mm(env, origin, cell),
+            "core": _polys_mm(core, origin, cell), "n": n}
 
 
 def learn_good_outline(resources: dict[str, Any], spec: Any, items: list[tuple[np.ndarray, Pose2D, str]],
@@ -840,7 +860,9 @@ def learn_good_outline(resources: dict[str, Any], spec: Any, items: list[tuple[n
     """Learn the good-part outline from good pictures: items = (image, fixture pose, part number). Returns
     {"refs": {part: ref}, "loo": [{flash_mm2, flash_px, short_mm2, short_px, ...} per picture], "limits": {...},
     "notes": [...], "spread": {...}}. Leave-one-out: every picture is compared with the outline learned from the
-    others (the same code as the run), so the limits rest on how much a good part really differs from the others."""
+    others (the same code as the run), so the limits rest on how much a good part really differs from the others.
+    The stored outline is trimmed from GOOD_TRIM_N pictures on (one odd picture does not widen it for every part),
+    except where a picture would fail on its own outline: that picture keeps its outline there and is named in notes."""
     by_part: dict[str, list[dict[str, Any]]] = {}
     notes: list[str] = []
     for i, (img, pose, part) in enumerate(items, start=1):
@@ -850,6 +872,7 @@ def learn_good_outline(resources: dict[str, Any], spec: Any, items: list[tuple[n
     refs: dict[str, Any] = {}
     loo: list[dict[str, Any]] = []
     spread: dict[str, Any] = {}
+    learned: dict[str, tuple[list[np.ndarray], np.ndarray, float, dict[str, Any], np.ndarray]] = {}
     for part, sts in by_part.items():
         p0 = sts[0]
         params = p0["_params"]
@@ -881,14 +904,12 @@ def learn_good_outline(resources: dict[str, Any], spec: Any, items: list[tuple[n
                             > 127).astype(np.uint8))
                 shifts.append(float(np.hypot(t[0, 2], t[1, 2])) * cell)
             aligned = new
-        ref = _ref_from_masks(aligned, lo, cell)
         occ = np.sum([m.astype(np.uint16) for m in aligned], axis=0)
-        ref.update({"version": GOOD_VERSION, "cell_mm": round(cell, 4), "band_mm": float(params["good_band_mm"]),
-                    "area_mm2": round(float((occ * 2 >= len(aligned)).sum()) * cell * cell, 1)})
-        refs[part] = ref
         ring = (occ > 0) & (occ < len(aligned))
         spread[part] = {"pictures": len(aligned), "unsure_mm2": round(float(ring.sum()) * cell * cell, 1),
                         "align_mm_max": round(max(shifts), 2) if shifts else 0.0}
+        # leave-one-out against ALL the others (untrimmed): with the trimmed outline stored below, a teaching
+        # picture reads exactly this value at run time (its own material counts once)
         for j, st in enumerate(sts):
             if len(aligned) < 2:
                 break
@@ -898,6 +919,42 @@ def learn_good_outline(resources: dict[str, Any], spec: Any, items: list[tuple[n
                         "flash_px": cmp_["flash"]["px"], "short_mm2": cmp_["short"]["mm2"],
                         "short_px": cmp_["short"]["px"], "flash_where": cmp_["flash"]["where"],
                         "short_where": cmp_["short"]["where"], "resid_px": cmp_["resid_px"]})
+        learned[part] = (aligned, lo, cell, params, occ)
+    # lane FLASH2: the stored outline is TRIMMED - from GOOD_TRIM_N pictures on, material (or a gap) seen on one good
+    # picture only is not good part, so one odd picture cannot open the envelope (or shrink the core) for every
+    # part. A picture whose own excursion is over half the limit (it would fail on its own outline) keeps it, named
+    # in the notes: on No.102 the shadow at the upper-left tip (#1004) recurs on 3 of 39 later good parts.
+    from ..inspect.auto_limits import good_outline_limits
+    lims, _lnotes = good_outline_limits({"refs": {p: {"area_mm2": round(float((v[4] * 2 >= len(v[0])).sum())
+                                                                        * v[2] * v[2], 1)} for p, v in learned.items()},
+                                         "loo": loo})
+    n_all = len(items)
+    for part, (aligned, lo, cell, params, occ) in learned.items():
+        idx = {st["_index"]: j for j, st in enumerate(by_part[part])}
+        keep: dict[str, list[int]] = {"flash": [], "short": []}
+        for r in loo:
+            if r["part"] != part:
+                continue
+            for key, kept in keep.items():
+                lim = lims.get(f"{key}_mm2")
+                if lim is not None and lim.hi is not None and float(r[f"{key}_mm2"]) > GOOD_KEEP_FRAC * lim.hi:
+                    kept.append(idx[r["picture"]])
+                    words = ("extra material (flash?)", "is kept as good part there") if key == "flash" else \
+                        ("missing material (short shot?)", "stays allowed there")
+                    notes.append(f"Good picture {r['picture']} of {n_all} measured {float(r[f'{key}_mm2']):.0f} mm2 "
+                                 f"of {words[0]} {r[f'{key}_where'] or ''} against the others: its outline {words[1]}"
+                                 f", so up to about that much at that place passes. Elsewhere one odd good picture "
+                                 f"does not widen the taught outline.".replace("  ", " "))
+        ref = _ref_from_masks(aligned, lo, cell, trim=True, keep_extra=tuple(keep["flash"]),
+                              keep_missing=tuple(keep["short"]))
+        out_n, in_n = _ref_counts(len(aligned), True)
+        ref.update({"version": GOOD_VERSION, "cell_mm": round(cell, 4), "band_mm": float(params["good_band_mm"]),
+                    "area_mm2": round(float((occ * 2 >= len(aligned)).sum()) * cell * cell, 1),
+                    "envelope_min": out_n, "core_min": in_n,
+                    "kept": {"extra": sorted(by_part[part][j]["_index"] for j in keep["flash"]),
+                             "missing": sorted(by_part[part][j]["_index"] for j in keep["short"])}})
+        refs[part] = ref
+        spread[part].update({"envelope_min": out_n, "core_min": in_n})
     if len(items) < 3:
         notes.append(f"The good outline was learned from {len(items)} picture{'s' if len(items) != 1 else ''}: use 3 "
                      "or more good pictures so the limits rest on a measured spread.")

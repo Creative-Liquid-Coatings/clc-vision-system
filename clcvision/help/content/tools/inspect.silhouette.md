@@ -60,6 +60,9 @@ tip: Extra or missing regions against the good outline smaller than this area (m
 ## Teach outline from good pictures
 Program Studio > **Teach outline** (engineer and above, recorded in the audit log): learns the good outline from the good results of the revision you have open (up to 40, newest first) and saves the draft in place (an approved revision gets a new draft revision). If the program has no outline check yet, one is added behind the CAD locator; its drawing values then only catch big shape errors (worst good + 10 points). Teach again with more good parts when a good part is judged "Extra material" - an odd picture becomes part of the good outline once it is taught.
 
+### One odd good picture
+From 10 good pictures on, material (or a gap) seen on ONE good picture only is not taken as good part, so one odd picture cannot widen the good outline for every part. The exception is a picture that would fail against the outline of the others (more than half the limit): its outline is kept there and the teach notes name it, for example *"Good picture 18 of 40 measured 373 mm2 of extra material (flash?) at the upper edge against the others: its outline is kept as good part there"*. Up to about that much extra material at that place then passes - if that place matters, improve the light or the background there, or teach without that picture. The picture number counts the good results used, newest first.
+
 ## Common problems
 - **Extra material (flash?) on a good part**: a shadow or the background was taken for part on this picture. Teach the outline again with this part among the good pictures, or raise good_band_mm.
 - **Material missing (short shot?) at a dark edge**: the part blends with the background there; improve the contrast or the light.
