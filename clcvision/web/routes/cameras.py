@@ -151,12 +151,18 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
             continue
         b = c.get("binding") if isinstance(c.get("binding"), dict) and c["binding"].get("station") in (None, station) \
             else None
-        present = c.get("reachable") is not False and c.get("present") is not False
+        # QA4: a camera that is open now is connected, whatever an older look said; a camera nobody has looked for
+        # since the station started (present None) but that an old look missed is "not checked": it may be picked
+        # (the switch opens it and says why when it cannot) instead of refusing a working camera as "not connected".
+        unchecked = c.get("present") is None and c.get("reachable") is False and not c.get("open")
+        present = bool(c.get("open")) or (c.get("reachable") is not False and c.get("present") is not False)
         held = c.get("held") if isinstance(c.get("held"), dict) else None
         details = c.get("details") or {}
         relay = isinstance(details.get("url"), str) and bool(usbbusy.relay_host(details["url"]))
         lost = _lost_text(ctx, serial) if b else None
-        if not present:
+        if unchecked and not b:
+            status, text = "unchecked", "not checked since the station started: pick it to try, or Look again"
+        elif not present:
             status, text = "absent", "not connected"
         elif lost:
             status, text = "lost", f"used for {b.get('role')}; {lost}"
@@ -173,7 +179,7 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
                      "status_text": ("relay of a camera on this PC; " + text) if relay else text,
                      "role": b.get("role") if b else None, "size": c.get("last_size") or details.get("max_resolution"),
                      "strength": idn.get("strength")})
-    order = {"bound": 0, "lost": 0, "ready": 0, "held": 1, "absent": 2}
+    order = {"bound": 0, "lost": 0, "ready": 0, "held": 1, "unchecked": 1, "absent": 2}
     rows.sort(key=lambda r: (order.get(r["status"], 3), r["relay"], str(r["name"]).lower()))
     return rows
 

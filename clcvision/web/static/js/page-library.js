@@ -1,5 +1,5 @@
 // Image library: collections, lazy thumbnail grid, upload, OK/NG labels, "Use in Studio".
-import { el, api, badge, toast, fmtTime } from "/static/js/common.js";
+import { el, api, badge, toast, fmtTime, progNo } from "/static/js/common.js";
 import { can, needRole, empty, errorBox, mount, card, button, act, loading, dialog } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
@@ -21,14 +21,14 @@ function thumb(item) {
   const tech = can("technician");
   const lb = (text, label) => button(text, (e, b) => setLabel(item, label, b), { disabled: !tech || item.label === label, why: !tech ? needRole("technician") : "Already " + (label || "unlabelled") });
   const studio = activeProgram !== null && can("engineer")
-    ? el("a", { class: "btn", href: "/programs/" + activeProgram + "/studio?image=" + encodeURIComponent(item.id), title: "Open program " + activeProgram + " in Studio with this image" }, "Use in Studio")
+    ? el("a", { class: "btn", href: "/programs/" + activeProgram + "/studio?image=" + encodeURIComponent(item.id), title: "Open " + progNo(activeProgram) + " in Studio with this image" }, "Use in Studio")
     : null;
   return el("div", { class: "thumb" },
     el("a", { class: "img", href: "/api/library/images/" + encodeURIComponent(item.id) + ".png", target: "_blank", rel: "noopener", title: "Open full image" },
       el("img", { src: "/api/library/images/" + encodeURIComponent(item.id) + "/thumb.jpg", loading: "lazy", decoding: "async", alt: item.filename || item.id })),
     el("div", { class: "tmeta" },
       el("div", { class: "row gap-s" }, labelBadge(item.label), el("span", { class: "fn", title: item.filename }, item.filename || item.id)),
-      el("div", { class: "small muted" }, item.width + " x " + item.height + (item.notes ? " - " + item.notes : "")),
+      el("div", { class: "small muted" }, [Number.isFinite(item.width) && Number.isFinite(item.height) ? item.width + " x " + item.height : "Size not recorded", item.notes || ""].filter(Boolean).join(" - ")),
       el("div", { class: "tact" }, lb("OK", "ok"), lb("NG", "ng"), lb("Clear", ""), studio)));
 }
 

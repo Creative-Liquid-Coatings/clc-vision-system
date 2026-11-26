@@ -33,6 +33,8 @@ export function mountPtzPanel(root, serial, opts = {}) {
   const badge = el("span", { class: "ptz-badge" });
   const status = el("div", { class: "ptz-status small muted", role: "status", "aria-live": "polite" });
   const poseLine = el("div", { class: "ptz-pose mono small" });
+  // QA4 (Casey: "capable of understanding camera extents"): the reach in numbers next to the pose
+  const reachLine = el("div", { class: "ptz-reach small muted" });
   const map = el("canvas", { class: "ptz-map", width: 640, height: 300, tabindex: "0",
     "aria-label": "Extents map: the camera's reachable area with its current field of view. Click to aim there." });
   const mapNote = el("div", { class: "small muted" });
@@ -344,6 +346,7 @@ export function mountPtzPanel(root, serial, opts = {}) {
     badge.className = "ptz-badge " + (m.calibrated ? "ok" : "warn");
     badge.title = m.calibrated ? "Calibrated " + m.calibrated + (m.user ? " by " + m.user : "") : (m.source || "");
     const zr = d.ranges && d.ranges.zoom, fr = d.ranges && d.ranges.focus;
+    reachLine.textContent = reachText(d);
     if (zr) { zoom.min = String(zr.min); zoom.max = String(zr.max); zoom.step = String(zr.step || 1); }
     if (fr) { focus.min = String(fr.min); focus.max = String(fr.max); focus.step = String(fr.step || 1); }
     if (!root.querySelector(".ptz-head")) {
@@ -358,7 +361,7 @@ export function mountPtzPanel(root, serial, opts = {}) {
           el("div", { class: "stack-s ptz-sliders" },
             zr ? el("label", { class: "ptz-row" }, el("span", { class: "small" }, "Zoom"), zoomOut, zoom, zoomIn, zoomText) : null,
             fr ? el("label", { class: "ptz-row" }, el("span", { class: "small" }, "Focus"), af, el("span", { class: "small" }, "auto"), focus) : null,
-            poseLine)),
+            poseLine, reachLine)),
         el("div", { class: "row gap-s wrap" }, calBtn, panoBtn, panoArea, snapBtn),
         jobBox, status].filter(Boolean));   // DOM replaceChildren would print "null"
     }
@@ -498,4 +501,15 @@ export async function openPtzLink(serial, name, onSaved) {
   dlg = dialog("PTZ link - " + (name || serial), content, [testBtn, saveBtn]);
   dlg.classList.add("ptz-link-dlg");
   return dlg;
+}
+
+// QA4: "Reach: pan -170 to 170 deg, tilt -90 to 90 deg, zoom 1x to 13.3x" (degrees through the calibrated scale)
+export function reachText(d) {
+  const r = (d && d.ranges) || {}, m = (d && d.model) || {};
+  const deg = (v, k) => Math.round(v * (k || 1));
+  const parts = [];
+  if (r.pan) parts.push("pan " + deg(r.pan.min, m.pan_deg_per_unit) + " to " + deg(r.pan.max, m.pan_deg_per_unit) + " deg");
+  if (r.tilt) parts.push("tilt " + deg(Math.min(r.tilt.min, r.tilt.max), m.tilt_deg_per_unit) + " to " + deg(Math.max(r.tilt.min, r.tilt.max), m.tilt_deg_per_unit) + " deg");
+  if (r.zoom) parts.push(m.zoom_ratio ? "zoom 1x to " + (Math.round(m.zoom_ratio * 10) / 10) + "x" : "zoom " + r.zoom.min + " to " + r.zoom.max);
+  return parts.length ? "Reach: " + parts.join(", ") : "";
 }
