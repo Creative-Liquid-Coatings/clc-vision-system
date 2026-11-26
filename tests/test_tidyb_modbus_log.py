@@ -39,13 +39,18 @@ class _Grab(logging.Handler):
 
 @pytest.fixture()
 def mirror(tmp_path, monkeypatch):
-    monkeypatch.setattr(mbmod, "_FOREIGN", None)          # a fresh filter for this test
+    # a fresh filter for this test: an earlier test's ModbusMirror left the process-wide one (with its counts and its
+    # hourly note memory) on pymodbus' logger - take it off for the test and put it back afterwards
+    pylog = logging.getLogger("pymodbus.logging")
+    earlier = [f for f in pylog.filters if isinstance(f, mbmod.ForeignClientLog)]
+    for f in earlier:
+        pylog.removeFilter(f)
+    monkeypatch.setattr(mbmod, "_FOREIGN", None)
     rig = Rig(tmp_path, mode="run")
     engine = InterfaceEngine(rig.station, rig.programs)
     engine.step()
     mb = ModbusMirror(engine, port=_free_port())
     grab = _Grab()
-    pylog = logging.getLogger("pymodbus.logging")
     pylog.addHandler(grab)
     mb.start()
     yield mb, grab
@@ -53,6 +58,8 @@ def mirror(tmp_path, monkeypatch):
     pylog.removeHandler(grab)
     if mbmod._FOREIGN is not None:
         pylog.removeFilter(mbmod._FOREIGN)
+    for f in earlier:
+        pylog.addFilter(f)
     rig.close()
 
 

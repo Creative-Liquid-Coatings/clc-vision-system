@@ -127,8 +127,12 @@ def foreign_client_log() -> ForeignClientLog:
     global _FOREIGN
     with _FOREIGN_LOCK:
         if _FOREIGN is None:
+            pylog = logging.getLogger(_PYMODBUS_LOGGER)
+            for f in list(pylog.filters):       # one filter only, also after a reload of this module
+                if type(f).__name__ == "ForeignClientLog":
+                    pylog.removeFilter(f)
             _FOREIGN = ForeignClientLog()
-            logging.getLogger(_PYMODBUS_LOGGER).addFilter(_FOREIGN)
+            pylog.addFilter(_FOREIGN)
         return _FOREIGN
 
 OWNER = "modbus"
