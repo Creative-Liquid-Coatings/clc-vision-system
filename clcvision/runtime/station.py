@@ -1500,7 +1500,8 @@ class StationServiceImpl:
             changed = ", ".join(sorted(got.get("changes") or {}))
             if got.get("settled"):
                 log.info("role %s: picture settled %.0f ms after the settings write (%s; level %s -> %s)", role,
-                         float(got.get("waited_ms") or 0.0), changed, _short(got.get("level_before")), got.get("levels"))
+                         float(got.get("waited_ms") or 0.0), changed, _short(got.get("level_before")),
+                         got.get("levels"))
                 continue
             log.warning("role %s: picture not settled after the settings write: %s", role, got)
             problems.append(reason(2002, NR_SETTINGS, f"The camera of role '{role}' had not applied its new settings "
