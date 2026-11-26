@@ -238,6 +238,27 @@ function wire() {
   $("btn-limits").addEventListener("click", () => {
     if (!S.isNew && S.program && !$("btn-limits").dataset.why) location.href = "/programs/" + S.program.number + "/limits?rev=" + encodeURIComponent(S.program.revision);
   });
+  // lane FLASH: "Teach outline from good pictures" (engineer and above, audited server-side) - the outline check
+  // learns the part's own outline from this revision's good results and judges flash / short shots against it.
+  const tob = el("button", { class: "btn", id: "btn-teach-outline", type: "button",
+    title: "Teach outline from good pictures: learn the part's own outline from this revision's good results (flash / short shot against the good part). Saves the draft." }, "Teach outline");
+  $("btn-limits").after(tob);
+  tob.addEventListener("click", async () => {
+    const rank = ["operator", "technician", "engineer", "quality", "admin"].indexOf(S.boot.user.role);
+    if (S.isNew || !S.program) return toast("Save the new program first: it has no good results yet.", "warn");
+    if (rank < 2) return toast("Teaching the outline needs the engineer role.", "warn");
+    if (isDirty()) return toast("Save the draft first: the outline is taught on the saved revision.", "warn");
+    if (!(await confirmDialog("Teach outline from good pictures", "Learn the part's own outline from the good results of No." +
+      S.program.number + " rev " + S.program.revision + " and save it with the outline check (added if missing)?", "Teach outline"))) return;
+    tob.disabled = true;
+    try {
+      const out = await api("POST", "/api/studio/programs/" + S.program.number + "/teach-outline",
+        { revision: S.program.revision, base_sha256: S.meta && S.meta.sha256 });
+      const o = out.outline || {};
+      toast("Outline taught from " + (o.results || []).length + " good results" + (o.added ? " (outline check added)" : "") + ".", "info");
+      location.href = "/programs/" + S.program.number + "/studio?rev=" + encodeURIComponent(out.program.revision);
+    } catch (e) { /* api() showed the reason */ } finally { tob.disabled = false; }
+  });
   $("rv-rev").addEventListener("change", async (e) => {
     const rev = e.target.value;
     if (!S.program || String(S.program.revision) === rev) return;

@@ -604,3 +604,41 @@ def pose_ambiguity(samples: list[dict[str, dict[str, Any]]], locator: str = "loc
         out["reason"] = "Position not unique here: " + "; ".join(parts) + "."
         out["suggestion"] = POSITION_SUGGESTION
     return out
+
+
+# lane FLASH: limits for the comparison with the taught good-part outline (inspect.silhouette flash_mm2 / short_mm2).
+# They come from leave-one-out runs over the teaching pictures (every good picture against the outline learned from the
+# others - see tools.cad_tools.learn_good_outline), NOT from stored results: a picture that is part of the taught outline
+# always measures 0 against it, so kind_of() leaves these values alone ("Set limits from good results" keeps them).
+# Measured on No.102 (37 good pictures, lane FLASH): leave-one-out values are 0 on almost every picture, with one-off
+# segmentation excursions (a shadow strip taken as part: 316 mm2 once in 37); a 60 x 40 px flash is 300-480 mm2 there.
+# From one_off_n pictures on, the single worst excursion is treated as a one-off - its picture is part of the taught
+# envelope, so the same excursion passes from then on - and the limit rests on the second worst.
+GOOD_OUTLINE_RULE = {"rel": 0.5, "area_frac": 0.002, "floor_mm2": 20.0, "one_off_n": 10}
+
+
+def good_outline_limits(learned: dict[str, Any]) -> tuple[dict[str, Limits], list[str]]:
+    """flash_mm2 / short_mm2 upper limits = worst leave-one-out good value x (1 + rel) + max(area_frac x part area,
+    floor) (worst = second worst from one_off_n pictures on). Returns (limits, notes)."""
+    loo = learned.get("loo") or []
+    refs = learned.get("refs") or {}
+    areas = [float(r.get("area_mm2") or 0.0) for r in refs.values()]
+    area = min(areas) if areas else 0.0
+    rule = GOOD_OUTLINE_RULE
+    margin = max(rule["area_frac"] * area, rule["floor_mm2"])
+    limits: dict[str, Limits] = {}
+    notes: list[str] = []
+    for name in ("flash_mm2", "short_mm2"):
+        xs = [float(r[name]) for r in loo if isinstance(r.get(name), (int, float)) and math.isfinite(float(r[name]))]
+        ranked = sorted(xs, reverse=True)
+        worst = ranked[0] if ranked else 0.0
+        if len(ranked) >= int(rule["one_off_n"]):
+            if ranked[0] > ranked[1] * (1.0 + rule["rel"]) + margin:
+                notes.append(f"{name}: one good picture measured {ranked[0]:.0f} mm2 against the others (a one-off: "
+                             f"it is part of the taught outline now); the limit rests on the second worst.")
+            worst = ranked[1]
+        limits[name] = Limits(hi=round(worst * (1.0 + rule["rel"]) + margin, 1), unit="mm2")
+        if not xs:
+            notes.append(f"{name}: no leave-one-out values (fewer than 2 good pictures) - the limit is the margin only "
+                         f"({margin:.0f} mm2).")
+    return limits, notes
