@@ -30,6 +30,106 @@ from . import map as m
 from .interface import InterfaceEngine
 
 log = logging.getLogger(__name__)
+_PYMODBUS_LOGGER = "pymodbus.logging"
+FOREIGN_LOG_EVERY_S = 3600.0
+# first bytes of a web request as text: a browser, a port checker or an HTTP probe knocked on the PLC port
+_HTTP_STARTS = (b"GET ", b"POST", b"HEAD", b"PUT ", b"OPTI", b"DELE", b"PATC", b"CONN", b"TRAC", b"PRI ")
+
+
+def _recv_bytes(message: str) -> bytes:
+    """The received bytes pymodbus prints after its error (">>>>> recv: 0x47 0x45 0x54 ... extra data: ..."). pymodbus
+    lists up to 20 earlier frames before it (also good ones from a real master): the offending one is the last."""
+    lines = [ln for ln in message.splitlines() if ">>>>> recv:" in ln]
+    out = bytearray()
+    for tok in (lines[-1].split("recv:", 1)[1].split("extra data:", 1)[0].split() if lines else []):
+        try:
+            out.append(int(tok, 16) & 0xFF)
+        except ValueError:
+            break
+    return bytes(out)
+
+
+class ForeignClientLog(logging.Filter):
+    """pymodbus logs every request that is not Modbus TCP (\"Invalid Modbus protocol id: 21536\" plus the bytes) as an
+    ERROR, once per request; Health then turned yellow after a web browser, a port checker or an HTTP probe knocked on
+    the station's PLC port (QA3). Such a client is not a PLC or station fault: the first one is logged as ONE warning
+    in plain words, later ones only counted (another warning at most once an hour, with the count). A real Modbus
+    master never sends a non-zero protocol id, so nothing a PLC does is hidden. pymodbus' own \"Repeating....\" line
+    after such a record is treated the same."""
+
+    def __init__(self) -> None:
+        super().__init__("clcv-modbus-foreign")
+        self._lock = threading.Lock()
+        self.count = 0
+        self.http = 0
+        self.first_at: float | None = None
+        self.last_at: float | None = None
+        self.last_sample = ""
+        self._logged_at: float | None = None
+        self._since_logged = 0
+        self._last_was_foreign = False
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:  # noqa: BLE001 - a broken record is not ours to judge
+            return True
+        foreign = "Invalid Modbus protocol id" in msg or (msg.startswith("Repeating") and self._last_was_foreign)
+        if not foreign:
+            self._last_was_foreign = False
+            return True
+        import time
+        try:            # pymodbus prints the same error once more as "Repeating...." and then nothing: reset its memory
+            from pymodbus.logging import Log  # so every knock reaches this filter and is counted
+            Log.last_log_text, Log.repeat_log = "", False
+        except Exception:  # noqa: BLE001 - only the count gets less exact
+            pass
+        data = _recv_bytes(msg)
+        is_http = data[:4] in _HTTP_STARTS
+        sample = data.split(b"\r\n", 1)[0][:60].decode("ascii", "replace") if is_http else data[:16].hex(" ")
+        now = time.time()
+        with self._lock:
+            self._last_was_foreign = True
+            self.count += 1
+            self.http += int(is_http)
+            self.first_at = self.first_at or now
+            self.last_at = now
+            self.last_sample = sample or self.last_sample
+            due = self._logged_at is None or now - self._logged_at >= FOREIGN_LOG_EVERY_S
+            if not due:
+                self._since_logged += 1
+                return False
+            more, self._since_logged, self._logged_at = self._since_logged, 0, now
+        what = (f"a web request (\"{sample}\")" if is_http else
+                f"data that is not Modbus TCP ({sample or 'no bytes shown'})")
+        text = (f"A program that does not speak Modbus sent {what} to this station's PLC (Modbus) port; it was "
+                "ignored. This is not a PLC or station fault: usually a web browser, a port checker or an address "
+                "typed with the PLC port. Later ones are counted, not logged (at most one note an hour).")
+        if more:
+            text += f" {more} more since the last note."
+        record.msg, record.args = text, ()
+        record.levelno, record.levelname = logging.WARNING, logging.getLevelName(logging.WARNING)
+        record.exc_info = record.exc_text = None
+        return True
+
+    def summary(self) -> dict[str, Any]:
+        with self._lock:
+            return {"count": self.count, "web_requests": self.http, "last_sample": self.last_sample,
+                    "first_at": self.first_at, "last_at": self.last_at}
+
+
+_FOREIGN: ForeignClientLog | None = None
+_FOREIGN_LOCK = threading.Lock()
+
+
+def foreign_client_log() -> ForeignClientLog:
+    """The one filter on pymodbus' logger (installed once per process, idempotent)."""
+    global _FOREIGN
+    with _FOREIGN_LOCK:
+        if _FOREIGN is None:
+            _FOREIGN = ForeignClientLog()
+            logging.getLogger(_PYMODBUS_LOGGER).addFilter(_FOREIGN)
+        return _FOREIGN
 
 OWNER = "modbus"
 IR_BASE = 0
@@ -65,6 +165,7 @@ class ModbusMirror:
         self._server: Any = None
         self._ready = threading.Event()
         self.error: str | None = None
+        foreign_client_log()                 # a web request on this port is one warning, not an ERROR each time
 
     @property
     def running(self) -> bool:
@@ -159,5 +260,6 @@ class ModbusMirror:
 
     def info(self) -> dict[str, Any]:
         return {"running": self.running, "host": self.host, "port": self.port, "error": self.error,
+                "foreign_clients": foreign_client_log().summary(),
                 "map": {"input_registers": "0-199 input assembly (low word first)",
                         "holding_registers": "0-63 output assembly; 1000-1199 input mirror (read-only)"}}

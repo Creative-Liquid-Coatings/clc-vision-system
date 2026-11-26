@@ -381,9 +381,10 @@ class NetCamDriver:
             else:
                 details["error"] = "the address did not return an image"
         except Exception as exc:  # noqa: BLE001
-            details["error"] = f"{type(exc).__name__}: {exc}".replace(item["url"], redact(item["url"]))
-            if "401" in details["error"]:
-                details["error"] += " - check the user name and password"
+            cause, text = probe_error(exc, item["url"], has_login=bool(item.get("user")))
+            details["error"] = text.replace(item["url"], redact(item["url"]))
+            details["cause"] = cause
+            log.debug("IP camera %s: %s (%s: %s)", redact(item["url"]), cause, type(exc).__name__, exc)
         return CameraInfo(identity=self._identity(item), reachable=reachable, status=status, details=details)
 
     def _probe_http(self, item: dict[str, Any], details: dict[str, Any]) -> np.ndarray | None:
@@ -405,6 +406,7 @@ class NetCamDriver:
         if self._rtsp_factory is not None:
             cap = self._rtsp_factory(url, transport)
         else:
+            _tcp_reachable(item["url"], PROBE_TIMEOUT_S)    # a closed port / no answer is named, not "did not open"
             cap = open_ffmpeg(url, transport, open_timeout_ms=int(PROBE_TIMEOUT_S * 1000),
                               read_timeout_ms=int(PROBE_TIMEOUT_S * 1000))
         try:
@@ -443,6 +445,73 @@ class NetCamDriver:
                               shown_url=redact(item["url"]))
         return NetCamHandle(self._identity(item), item["url"], item["name"], item["fps"], user=item.get("user", ""),
                             password=item.get("password", ""))
+
+
+def _host_port(url: str) -> tuple[str, int | None]:
+    try:
+        u = urlparse(url)
+        port = u.port or {"http": 80, "https": 443, "rtsp": 554, "rtsps": 322}.get((u.scheme or "").lower())
+        return (u.hostname or u.netloc or "?"), port
+    except ValueError:
+        return "?", None
+
+
+def _tcp_reachable(url: str, timeout_s: float) -> None:
+    """Raise ConnectionRefusedError / TimeoutError / OSError when nothing accepts a TCP connection at the URL's host
+    and port (used before an RTSP open, whose own error does not say why)."""
+    import socket
+    host, port = _host_port(url)
+    if not port:
+        return
+    with socket.create_connection((host, port), timeout=timeout_s):
+        pass
+
+
+def probe_error(exc: BaseException, url: str, *, has_login: bool = False) -> tuple[str, str]:
+    """(cause, text) for a failed IP camera probe, the text saying what to check for THAT cause (QA3-B #13: a wrong port
+    or login on this PC got the advice for a relay of a local camera). Causes: login, path, http, refused, timeout,
+    name, not-http, closed, rtsp, other. The texts avoid the words the fleet's plain_error() maps to other advice."""
+    import http.client
+    import socket
+    import urllib.error
+    host, port = _host_port(url)
+    where = f"{host}:{port}" if port else host
+    path = urlparse(url).path or "/"
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(exc.code or 0)
+        if code == 401:
+            return "login", (f"The camera at {where} answered HTTP 401 Unauthorized: the user name or password is wrong"
+                             + ("" if has_login else ", or this camera needs one") + ".")
+        if code == 403:
+            return "login", (f"Access denied by the camera at {where} (HTTP 403): check the user name and password, and "
+                             "that this user may see pictures.")
+        if code == 404:
+            return "path", (f"{where} answers, but has no picture at {path} (HTTP 404): check the path after the port "
+                            "(the camera's manual names its snapshot or stream address).")
+        return "http", f"{where} answered HTTP {code} {exc.reason or ''}".rstrip() + f" for {path}: check the address."
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ConnectionRefusedError) or getattr(reason, "winerror", None) == 10061:
+        local = host in ("127.0.0.1", "localhost", "::1")
+        return "refused", (f"Nothing listens on port {port} at {host}: check the port number"
+                           + (", and that the program serving the picture on this PC is running." if local else
+                              ", and that the camera's web / stream service is switched on."))
+    if isinstance(reason, (TimeoutError, socket.timeout)) or getattr(reason, "winerror", None) == 10060 \
+            or "timed out" in str(reason).lower():
+        return "timeout", (f"No answer from {where} within {PROBE_TIMEOUT_S:g} s: check the IP address, the cable, "
+                           "that the camera is powered and on this PC's network.")
+    if isinstance(reason, socket.gaierror):
+        return "name", f"The name {host} could not be found: enter the camera's IP address instead."
+    if isinstance(exc, (http.client.BadStatusLine, http.client.RemoteDisconnected)) or \
+            isinstance(reason, (http.client.BadStatusLine, http.client.RemoteDisconnected)):
+        return "not-http", (f"Something answers at {where}, but it is not a camera's web server (no HTTP answer): "
+                            "check the port.")
+    if isinstance(reason, ConnectionResetError):
+        return "closed", f"{where} accepted the connection and closed it at once: check the port and the protocol."
+    if isinstance(exc, ConnectionError) and "RTSP" in str(exc):
+        return "rtsp", (f"{where} accepts connections, but the RTSP stream did not open: check the path after the "
+                        "port, the user name and the password.")
+    text = str(reason) or type(exc).__name__
+    return "other", f"{type(exc).__name__}: {text}"
 
 
 def _own_service(url: str) -> str | None:

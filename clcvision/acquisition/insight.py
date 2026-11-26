@@ -471,6 +471,9 @@ class InSightDriver:
             raise ValueError("Enter the camera's IP address or host name")
         if self._path is None:
             raise ValueError("no configuration file for In-Sight cameras")
+        own = _own_port(host, port)
+        if own:
+            raise ValueError(f"{host}:{port} is {own}, not a camera: enter the In-Sight's own IP address (port 23)")
         old = next((i for i in self.configured() if i["host"] == host and int(i.get("port", NATIVE_PORT)) == port), {})
         password = old.get("password", "") if password is None else password
         session = NativeSession(host, port, user or "admin", password).connect()
@@ -520,6 +523,12 @@ class InSightDriver:
         details: dict[str, Any] = {"host": item["host"], "port": item.get("port", NATIVE_PORT), "name": item.get("name"),
                                    "trigger": item.get("trigger", "sw8"), "proven": PROVEN,
                                    "has_password": bool(item.get("password"))}
+        own = _own_port(item["host"], int(item.get("port") or NATIVE_PORT))
+        if own:
+            # this station's own web page or PLC (Modbus) port: never connected to (a login line on the Modbus port is
+            # logged by the Modbus server as a foreign client - QA3 / lane TIDYB)
+            details["error"] = f"this address is {own}, not a camera"
+            return CameraInfo(identity=self._identity(item), reachable=False, status="not-detected", details=details)
         try:
             session = NativeSession(item["host"], int(item.get("port") or NATIVE_PORT), item.get("user") or "admin",
                                     item.get("password") or "", timeout_s=2.0).connect()
@@ -564,3 +573,12 @@ class InSightDriver:
             handle.close()
             raise CameraUnavailableError(str(exc)) from exc
         return handle
+
+
+def _own_port(host: str, port: int) -> str | None:
+    """'this station's own web page' / '... PLC (Modbus) port' when host:port is this station on this PC, else None."""
+    try:
+        from ..fleet.usbbusy import own_service
+    except ImportError:  # pragma: no cover - the fleet package is always there in the app
+        return None
+    return own_service(f"tcp://{host}:{int(port)}/")
