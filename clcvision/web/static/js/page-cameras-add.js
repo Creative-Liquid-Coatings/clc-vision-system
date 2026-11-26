@@ -413,6 +413,8 @@ export function render(host) {
       el("div", { class: "find-summary" }, el("strong", {}, (s.cameras || 0) + " camera(s)"), " found in " + ((f.took_ms || 0) / 1000).toFixed(1) + " s",
         s.ready ? "  -  " + s.ready + " ready" : "", s.attention ? "  -  " + s.attention + " need attention" : "", (f.late || []).length ? "  -  still looking: " + f.late.join(", ") : ""),
       driversLine(f),
+      // lane CAMFIX: a look that failed (or missed a camera that is open and streaming) changed nothing; say so
+      (f.looks || []).length ? el("div", { class: "banner warn find-looks", role: "status" }, f.looks.map((l) => el("div", {}, l.text))) : null,
       (f.cards || []).length ? el("div", { class: "find-grid" }, f.cards.map((c) => cardView(c, host)))
         : empty("No camera found.", "Check that the camera has power and its cable is plugged in. USB3 Vision cameras need the maker's driver; IP cameras on another network can be added by address."),
       producersView(f));

@@ -110,6 +110,17 @@ _DIR_AUTOS = ("ExposureAuto", "GainAuto", "BalanceWhiteAuto")
 log = logging.getLogger(__name__)
 
 
+def _accepts(fn: Any, name: str) -> bool:
+    """Whether a callable takes the keyword name (stand-ins for dshow.list_devices in tests and demo servers take only
+    modes / controls)."""
+    import inspect
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def uvc_enabled() -> bool:
     return os.environ.get("CLCV_UVC", "1").strip() != "0"
 
@@ -1299,6 +1310,9 @@ class UVCDriver:
         self._devices: dict[str, dict[str, Any]] = {}
         self._preferred: dict[str, dict[str, Any]] = {}      # serial -> video mode chosen on the Cameras page
         self._quick = TimedCall("uvc-quick")
+        self._mode_cache: dict[str, list[dict[str, Any]]] = {}   # device path (lower) -> modes, read once per plug-in
+        self._dshow_ok = False                                  # the DirectShow list has worked in this process
+        self.last_look: dict[str, Any] = {}                     # how the last look went (fleet / Find cameras)
 
     def set_preferred_mode(self, serial: str, mode: Mapping[str, Any] | None) -> None:
         """Remember the video mode to open this camera with (None: back to the best useful mode)."""
@@ -1362,13 +1376,100 @@ class UVCDriver:
             self._index_of.update({c.identity.serial: int(c.details["index"]) for c in result})
         return result
 
+    def _list_dshow(self) -> list[dict[str, Any]]:
+        """The USB cameras connected now, from DirectShow. Never an empty list by mistake: a look that does not finish
+        raises (the fleet then keeps the cameras as they were - a failed look, not an unplug).
+
+        Lane CAMFIX (live station 2026-11-26 02:18): this list used to give [] when it ran out of its 3 s, and Find
+        cameras then marked every USB camera unplugged, the bound, streaming main camera too (NOT READY 2001). It ran
+        out of time because reading every camera's modes slows from ~150 ms to 3-8 s when other Python threads of the
+        station keep the interpreter busy (dshow.list_devices). Now the names and device paths come first (~10-300 ms
+        even then); modes are read once per plugged-in device and kept (they do not change while it stays plugged in);
+        when the mode reading runs late the look still answers with the names and the modes read before, and the late
+        reading fills the cache for the next look. A look that cannot even list the names raises TimeoutError."""
+        t0 = time.monotonic()
+        names: list[dict[str, Any]] = []
+        fn = dshow.list_devices
+        staged = _accepts(fn, "need_modes") and _accepts(fn, "names_out")
+
+        def need(dev: dict[str, Any]) -> bool:
+            with self._lock:
+                return str(dev.get("path") or "").lower() not in self._mode_cache
+
+        def work() -> list[dict[str, Any]]:
+            devs = (fn(modes=True, controls=False, need_modes=need, names_out=names) if staged
+                    else fn(modes=True, controls=False))
+            self._remember_modes(devs, complete=True)
+            return devs
+
+        how = "full"
+        if self._probe.busy:
+            # an earlier look is still reading modes (busy PC): answer from the quick name list instead of waiting
+            devices, how = self._quick_list(), "names (an earlier look was still reading the camera modes)"
+        else:
+            try:
+                devices = self._probe.run(work, self._budget)
+            except TimeoutError:
+                if not names:
+                    devices, how = self._quick_list(), "names (the full look ran out of time)"
+                else:
+                    devices, how = [dict(d) for d in names], "names (the camera modes were still being read)"
+        devices = self._with_cached_modes(devices)
+        self._dshow_ok = True
+        self.last_look = {"ok": True, "how": how, "count": len(devices), "ms": round((time.monotonic() - t0) * 1e3, 1)}
+        if how != "full":
+            log.info("USB look answered from %s in %.0f ms (%d camera(s))", how, self.last_look["ms"], len(devices))
+        return devices
+
+    def _quick_list(self) -> list[dict[str, Any]]:
+        """Names and device paths only (no filter is bound), under its own time limit; TimeoutError when even that
+        does not answer - the caller's look has then failed."""
+        try:
+            return self._quick.run(lambda: dshow.list_devices(modes=False, controls=False), self._budget)
+        except TimeoutError as exc:
+            self.last_look = {"ok": False, "how": "none", "error": str(exc)}
+            raise TimeoutError(f"the USB camera list did not answer within {self._budget:.1f} s (busy PC); the cameras "
+                               "are kept as they were") from exc
+
+    def _remember_modes(self, devices: list[dict[str, Any]], *, complete: bool) -> None:
+        """Keep the modes read for each device path; a complete list also forgets the paths that are gone (a camera
+        plugged in again is read again)."""
+        with self._lock:
+            for dev in devices:
+                key = str(dev.get("path") or "").lower()
+                if dev.get("modes"):
+                    self._mode_cache[key] = [dict(m) for m in dev["modes"]]
+            if complete:
+                present = {str(d.get("path") or "").lower() for d in devices}
+                for key in [k for k in self._mode_cache if k not in present]:
+                    del self._mode_cache[key]
+
+    def _with_cached_modes(self, devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out = []
+        with self._lock:
+            for dev in devices:
+                dev = dict(dev)
+                if not dev.get("modes"):
+                    cached = self._mode_cache.get(str(dev.get("path") or "").lower())
+                    if cached:
+                        dev["modes"] = [dict(m) for m in cached]
+                out.append(dev)
+        return out
+
     def _discover_dshow(self) -> list[CameraInfo]:
         try:
-            devices = self._probe.run(lambda: dshow.list_devices(modes=True, controls=False), self._budget)
+            devices = self._list_dshow()
         except TimeoutError:
-            return []
-        except Exception:  # noqa: BLE001 - enumeration broken: fall back to probing indices
-            self._dshow = False
+            raise                        # a failed look: the fleet keeps every camera as it was
+        except Exception as exc:  # noqa: BLE001
+            if self._dshow_ok:
+                # DirectShow worked before in this process: a passing COM error is a failed look, not a reason to
+                # switch to index probing for good (that names the cameras differently: every bound USB camera would
+                # look unplugged until the station restarts)
+                self.last_look = {"ok": False, "how": "none", "error": f"{type(exc).__name__}: {exc}"}
+                raise RuntimeError(f"the USB camera list failed ({type(exc).__name__}: {exc}); the cameras are kept "
+                                   "as they were") from exc
+            self._dshow = False          # enumeration never worked here: fall back to probing indices
             return self.discover()
         out: list[CameraInfo] = []
         with self._lock:

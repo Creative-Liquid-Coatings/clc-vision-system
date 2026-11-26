@@ -158,7 +158,7 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
         present = bool(c.get("open")) or (c.get("reachable") is not False and c.get("present") is not False)
         held = c.get("held") if isinstance(c.get("held"), dict) else None
         details = c.get("details") or {}
-        relay = isinstance(details.get("url"), str) and bool(usbbusy.relay_host(details["url"]))
+        local = isinstance(details.get("url"), str) and bool(usbbusy.relay_host(details["url"]))
         lost = _lost_text(ctx, serial) if b else None
         # TIDYA h1 (QA3-B #12): an added network camera stays "present" (its address is configured) even when nothing
         # answers there; the driver's last error says so - the chip / menu show it as not answering, not green "ready"
@@ -177,11 +177,14 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
             status, text = "bound", f"used for {b.get('role')}"
         else:
             status, text = "ready", "ready"
+        # lane CAMFIX (QA4-C m7): an IP camera on this PC is a relay of a camera of this PC only when it answers with
+        # a picture; a local address that does not answer is an ordinary camera that does not answer
+        relay = local and status in ("ready", "bound") and not details.get("error")
         rows.append({"serial": serial, "name": c.get("name") or details.get("name") or idn.get("model") or serial,
                      "model": idn.get("model"), "vendor": idn.get("vendor"), "driver": idn.get("driver_id"),
-                     "kind": "ip" if relay else _KIND.get(str(idn.get("driver_id")), "camera"),
+                     "kind": "ip" if local else _KIND.get(str(idn.get("driver_id")), "camera"),
                      "relay": relay, "present": present, "open": bool(c.get("open")), "status": status,
-                     "status_text": ("relay of a camera on this PC; " + text) if relay and status != "offline" else text,
+                     "status_text": ("relay of a camera on this PC; " + text) if relay else text,
                      "role": b.get("role") if b else None, "size": c.get("last_size") or details.get("max_resolution"),
                      "strength": idn.get("strength")})
     order = {"bound": 0, "lost": 0, "ready": 0, "held": 1, "unchecked": 1, "offline": 2, "absent": 2}
@@ -387,7 +390,11 @@ def drivers(request: Request) -> dict[str, Any]:
 @router.post("/discover")
 def discover(request: Request) -> dict[str, Any]:
     require_at_least(request, "technician")
-    return {"items": jsonable(get_ctx(request).fleet.discover())}
+    fleet = get_ctx(request).fleet
+    items = jsonable(fleet.discover())
+    # lane CAMFIX: a look that failed (or missed a camera that is open and streaming) changes nothing and says so
+    looks = fleet.look_notes() if callable(getattr(fleet, "look_notes", None)) else []
+    return {"items": items, "looks": jsonable(looks)}
 
 
 @router.get("/bindings")
