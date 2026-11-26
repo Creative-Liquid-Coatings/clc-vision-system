@@ -125,6 +125,8 @@ class SimMotion:
     runaway_rate: float = 0.0           # ... or each focus-only write with this probability (seeded)
     runaway_speed: float = 1000.0       # zoom units/s of such a runaway (live: ~1000, the focus dragged ~1700 u/s)
     runaway_latency: float = 0.05       # s from the focus write to the zoom running off (live: climbing at the 1st read)
+    lens_runaway_writes: tuple[int, ...] = ()  # these focus-only writes send the FOCUS up instead (zoom steady, live
+    lens_runaway_speed: float = 1700.0  # 21:12:19: +1700 units/s, as an autofocus search) until the next focus write
 
 
 @dataclass
@@ -517,6 +519,13 @@ class SimCamera:
                 z.speed, z.latency = m.zoom_speed, m.latency
         if m.zoom_tracking:
             self._rebase_focus(t, self._focus_at(t))
+        if only and self.focus_writes in m.lens_runaway_writes:
+            self.runaways += 1                             # the lens runs up and away from what was sent
+            ax = self.focus
+            ax.speed = m.lens_runaway_speed
+            ax.command(float(o.focus_range[1]), t)
+            ax.speed = m.focus_speed
+            return
         self.focus.command(value, t)
 
     def _advance_af(self, t: float) -> None:

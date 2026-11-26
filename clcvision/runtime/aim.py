@@ -78,6 +78,8 @@ ZOOM_LEFT = 150.0            # the zoom read-back this far from its target while
 ZOOM_BACK_MS = 4000.0        # longest wait for a zoom sent back to its target (from the wide end: ~2.5 s)
 ZOOM_FIXES = 2               # at most this many run-offs are put right in one shot; then it fails with a plain reason
 LENS_POLL_S = 0.02           # between two control reads while watching the lens or the zoom
+LENS_AWAY = 150.0            # the focus read-back this much further from the value sent than it already was: runs away
+LENS_AGAIN = 2               # manual focus sent again at most this often for one focus write
 TRACE_MAX = 80               # AimShot.lens_trace entries kept (a read gives Zoom and Focus)
 NOISE_MARGIN = 2.0           # still = frame change below this many times the camera's change at rest ...
 NOISE_LEVEL_MAX = 1.5        # ... but never above this (grey levels): a noisy or flickering picture still settles
@@ -381,6 +383,7 @@ class AimShooter:
         # zoom with the focus and send a zoom that ran off back (lane LENS)
         self._move: dict[str, tuple[dict[str, Any], AimShot, CameraRole]] = {}
         self._zoom_rest: dict[str, float] = {}  # camera role -> where its zoom came to rest for this shot
+        self.lens_again = LENS_AGAIN             # manual focus sent again at most this often per focus write
 
     # ------------------------------------------------------------------ public
     def homing(self) -> list[str]:
@@ -1057,6 +1060,8 @@ class AimShooter:
         same = 0
         resent = False
         t_watch = self._clock()
+        closest = abs(prev - want)       # the lens's closest approach to want since it was (re)sent
+        again = 0                        # manual focus sent again because the lens ran away from it
         while True:
             waited = (self._clock() - t_watch) * 1000.0
             if waited > LENS_WAIT_MS:
@@ -1074,12 +1079,31 @@ class AimShooter:
                 if fixed is None:
                     return (self._clock() - t0) * 1000.0
                 now, same, resent, t_watch = fixed, 0, False, self._clock()
+                closest = abs(now - want)
                 if abs(now - want) <= LENS_TOLERANCE:
                     return (self._clock() - t0) * 1000.0
                 prev = now
                 continue
             if abs(now - want) <= LENS_TOLERANCE and abs(now - prev) <= LENS_STEADY:
                 return (self._clock() - t0) * 1000.0
+            dist = abs(now - want)
+            closest = min(closest, dist)
+            auto = bool(rb.get("FocusAuto"))
+            if cam is not None and again < self.lens_again and (auto or dist - closest > LENS_AWAY):
+                # the lens runs AWAY from the value sent (live 21:12:19: +1700 units/s with the zoom steady at its
+                # target, like an autofocus search) - manual focus at once, not after the 3 s cap (lane LENS)
+                again += 1
+                why = "the autofocus came on" if auto else f"the lens ran away from it (at {now:.0f})"
+                log.info("role %s: %s while focusing to %.0f; manual focus sent again", role, why, want)
+                self._lens_note(role, f"focus {want:.0f}: {why}; manual focus sent again")
+                t_w = self._clock()
+                self._apply(role, cam, {"FocusAuto": "Off", "Focus": round(want)})
+                rest = t_w + LENS_DELAY_S + dist / LENS_SPEED - self._clock()
+                if rest > 0:
+                    self._sleep(rest)
+                closest, same, resent, t_watch = float("inf"), 0, False, self._clock()
+                prev = now
+                continue
             same = same + 1 if abs(now - prev) <= LENS_STEADY else 0
             if same >= 3 and not resent and cam is not None and waited > 300.0:
                 # stopped elsewhere: the camera ignored the command (a value it already had); send it once more
@@ -1105,6 +1129,10 @@ class AimShooter:
             return {}
         out: dict[str, float] = {}
         trace = getattr(self, "_trace", None)
+        if isinstance(ctl.get("Focus"), dict) and ctl["Focus"].get("auto") is True:
+            out["FocusAuto"] = 1.0                       # the camera says its autofocus is on (traced only then)
+            if trace is not None and len(trace[0]) < TRACE_MAX:
+                trace[0].append(("FocusAuto", 1.0, round((self._clock() - trace[1]) * 1000.0)))
         for key in ("Zoom", "Focus"):
             value = (ctl.get(key) or {}).get("value") if isinstance(ctl.get(key), dict) else None
             if value is None or isinstance(value, bool):

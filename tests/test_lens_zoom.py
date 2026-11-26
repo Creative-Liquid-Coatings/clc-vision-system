@@ -11,7 +11,8 @@ camera faults as test-only options (SimMotion.zoom_tracking, runaway_writes / ru
   loses none;
 - without these faults the camera gets exactly the same commands as before.
 
-"before" = the a0a65fa sequencing: the zoom is not looked at while focusing (_zoom_ready / _ran_off switched off).
+"before" = the a0a65fa sequencing: the zoom is not looked at while focusing and a lens running away is not sent manual
+focus again (_zoom_ready / _ran_off / lens_again switched off).
 """
 from __future__ import annotations
 
@@ -75,6 +76,7 @@ def rig(*, before: bool = False, **faults: Any) -> tuple[aimmod.AimShooter, SimF
     if before:
         s._zoom_ready = lambda role, first: None
         s._ran_off = lambda role, zoom: False
+        s.lens_again = 0
     best = round(optics.sharp_focus(ZOOM))
     aim = AimSpec(target_tool="find", zoom=ZOOM, focus=best, focus_span=80, focus_step=80, focus_overshoot=200,
                   settle_ms=300, max_settle_ms=10000, pan_px_per_deg=10.0, tilt_px_per_deg=-10.0)
@@ -165,6 +167,30 @@ def test_a_zoom_that_keeps_running_off_fails_quickly_with_a_plain_reason():
     assert frame2 is None and shot2.error.startswith("close-up not sharp") and shot2.total_ms > shot.total_ms
 
 
+# ------------------------------------------------------------------ a lens that runs away from the focus sent
+def lens_runaway_after_warmup(before: bool) -> tuple[Any, aimmod.AimShot, Any, Any]:
+    """Live 21:12:19: the focus climbed ~1700 units/s with the zoom steady at its target (like an autofocus search).
+    The close-up has a sharp reference; then the lens runs away on its 2nd focus write (sim: until the next write)."""
+    s, fleet, sim, cam, home = rig(before=before)
+    _, warm = shoot(s, cam, home)
+    assert not warm.error
+    sim.motion.lens_runaway_writes = (sim.focus_writes + 2,)
+    frame, shot = shoot(s, cam, home)
+    assert sim.runaways == 1
+    return frame, shot, warm, fleet
+
+
+def test_a_lens_that_runs_away_from_the_focus_sent_gets_manual_focus_again_at_once():
+    frame, shot, warm, fleet = lens_runaway_after_warmup(before=False)
+    assert frame is not None and not shot.error, shot
+    assert "ran away" in shot.lens_note and shot.zoom_fixes == 0, shot.lens_note
+    assert {"FocusAuto": "Off", "Focus": shot.bracket[1][0]} in fleet.applied     # manual focus, sent again
+    assert shot.sharpness >= 0.8 * warm.sharpness
+    old, shot2, _, _ = lens_runaway_after_warmup(before=True)
+    # before: the 3 s cap ran out first (the next write then stopped the run-away in this sim)
+    assert (shot2.lens_ms or 0) > (shot.lens_ms or 0) + 2000, (shot2.lens_ms, shot.lens_ms)
+
+
 # ------------------------------------------------------------------ a camera that drops focus writes while it zooms
 def creeping(s: aimmod.AimShooter, sim: Any) -> None:
     """The still picture comes while the zoom does its last ~100 units (live: 'it reports 9246' for 9530): a slow end
@@ -205,6 +231,8 @@ def test_without_faults_the_camera_gets_the_same_commands_as_before():
 
 
 def test_a_camera_without_zoom_read_back_is_not_waited_for():
+    _, _, sim, _, _ = rig()
+    assert sim.motion.lens_runaway_writes == ()
     s = aimmod.AimShooter(SimpleNamespace(), "station-1")
     assert s._readbacks("main") == {} and s._zoom_ready("main", 9369) is None
     assert not s._ran_off("main", 0.0)
