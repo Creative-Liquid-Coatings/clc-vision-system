@@ -484,9 +484,12 @@ class StationServiceImpl:
             raise ServiceError("trial-needs-test-mode", "A trial runs in Test mode only.",
                                "Switch the station to Test mode on the Run page first.")
         prog = self._programs.get(int(number), int(revision))
+        if prog.state == "retired":                  # lane OPSFIX: a retired program never runs (Bring back first)
+            raise ServiceError("program-retired", f"No.{int(number):03d} is retired.",
+                               "Bring it back on the Programs page (More > Bring back) to try it again.")
         if not any(t.enabled and t.gating for t in prog.tools):
-            raise ServiceError("program-incomplete", f"Program {number} rev {revision} has no enabled gating checks.",
-                               fault(3004).action)
+            raise ServiceError("program-incomplete", f"No.{int(number):03d} rev {revision} has no enabled gating "
+                               "checks.", fault(3004).action)
         entry = {"number": prog.number, "revision": prog.revision, "user": user, "ts": iso(self._clock()),
                  "state": prog.state, "signature_hex": format_signature(prog.plc_signature())}
         with self._store.transaction():
