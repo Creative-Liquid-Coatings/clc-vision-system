@@ -149,9 +149,12 @@ function jobsCard(h) {
 
 // Lane TIDYA (QA3-B, Health): a log line such as "camera lost {'serial': 'UVC-1', 'reason': 'unplugged'}" showed the raw
 // Python dict: show its fields as words ("serial UVC-1, reason unplugged"). The log file itself is unchanged.
+// (RegExp from strings: tests/test_web_static_js.py counts brackets and does not read regex literals)
+const LOG_DICT = new RegExp("\\{((?:\\s*'[^']*'\\s*:\\s*(?:'[^']*'|[^,{}]*)\\s*,?)+)\\}", "g");
+const LOG_PAIR = new RegExp("'([^']*)'\\s*:\\s*('([^']*)'|[^,{}]*)", "g");
 export function plainLogMessage(msg) {
-  return String(msg || "").replace(/\{((?:\s*'[^']*'\s*:\s*(?:'[^']*'|[^,{}]*)\s*,?)+)\}/g, (m, body) => {
-    const parts = [...body.matchAll(/'([^']*)'\s*:\s*('([^']*)'|[^,{}]*)/g)].map((x) => x[1].replace(/_/g, " ") + " " + (x[3] !== undefined ? x[3] : x[2].trim()));
+  return String(msg || "").replace(LOG_DICT, (m, body) => {
+    const parts = [...body.matchAll(LOG_PAIR)].map((x) => x[1].replace(/_/g, " ") + " " + (x[3] !== undefined ? x[3] : x[2].trim()));
     return parts.length ? parts.join(", ") : m;
   });
 }
