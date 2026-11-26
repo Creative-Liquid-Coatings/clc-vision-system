@@ -460,7 +460,8 @@ async function helpPage() {
   };
   const showSearch = (text) => {
     const hits = searchHelp(idx, text, 40);
-    main.replaceChildren(h("h1", {}, "Search: " + text), h("p", { class: "muted" }, hits.length + " results"),
+    main.replaceChildren(h("h1", {}, "Search: " + text),
+      h("p", { class: "muted" }, hits.length ? hits.length + " results" : "No results. Try other words, or open the glossary."),   // QA4 (QA4-C p11)
       h("ul", { class: "help-results" }, ...hits.map((hit) => h("li", {}, h("button", { type: "button", onclick: () => go(hit.topic.id, hit.entry ? hit.entry.anchor : null) },
         h("b", {}, hit.entry ? hit.entry.name : hit.topic.title), h("small", {}, " \u2014 " + (hit.entry ? hit.topic.title : kindLabel(hit.topic.kind))),
         h("span", {}, tipKids(hit.entry ? hit.entry.tip : hit.topic.tip)))))));

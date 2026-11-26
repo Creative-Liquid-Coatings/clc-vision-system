@@ -513,7 +513,12 @@ function stepSave() {
   const name = el("input", { type: "text", maxlength: "80", value: (S.build && S.build.name) || "", "aria-label": "Program name" });
   const num = el("input", { type: "number", min: "1", max: "9999", placeholder: "next free", "aria-label": "Program number" });
   const out = el("div", { id: "save-out" });
-  const save = button("Save draft", (e, b) => doSave(b, name.value, num.value), { kind: "primary", disabled: !can("engineer"), why: needRole("engineer") });
+  // QA4 (QA4-C p6): an emptied name went in as "" and the server saved its own default without a word; put the
+  // default back in the box so the user sees the name it is saved under
+  const save = button("Save draft", (e, b) => {
+    if (!name.value.trim() && S.build && S.build.name) { name.value = S.build.name; toast("No name typed: saved as '" + S.build.name + "'", "info"); }
+    return doSave(b, name.value.trim(), num.value);
+  }, { kind: "primary", disabled: !can("engineer"), why: needRole("engineer") });
   mount(panel, el("div", { class: "ap-card" }, el("h2", {}, "6  Save draft"),
     el("p", { class: "ap-note" }, "Saved as a DRAFT: nothing is approved or activated. Open it in Program Studio, or try it once now in Test mode."),
     el("label", { class: "ap-field" }, "Name", name), el("label", { class: "ap-field" }, "Number", num),

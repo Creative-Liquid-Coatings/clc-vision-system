@@ -200,3 +200,16 @@ def test_result_page_can_keep_its_pictures(tmp_path):
     assert "function keepButton(rid)" in js and '"/api/ops/retention/pin/" + rid' in js and "keepButton(r.id)" in js
     assert 'needRole("technician")' in js
 
+
+def test_polish_batch_headings_tooltips_names_and_search():
+    web = STATIC.parent
+    assert '<h1 class="sr-only">Program Studio - {{ studio_title }}</h1>' in (web / "templates" / "studio.html").read_text(encoding="utf-8")
+    setup = (web / "templates" / "setup.html").read_text(encoding="utf-8")
+    assert 'aria-hidden="true">SETUP</span> Set up a new part</h1>' in setup
+    nav = src("studio/navigator.js")
+    assert "No OK / NG pictures in this program's sets yet" in nav
+    ap = src("js/auto-program.js")
+    assert "No name typed: saved as '" in ap and "doSave(b, name.value.trim(), num.value)" in ap
+    assert '"No results. Try other words, or open the glossary."' in src("js/help.js")
+    assert '"Making the PDF (up to 20 s)..."' in src("js/page-reports.js")
+

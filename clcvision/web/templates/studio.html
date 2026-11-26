@@ -3,6 +3,7 @@
 {% block head %}<link rel="stylesheet" href="/static/studio/studio.css"><link rel="stylesheet" href="/static/studio/scan.css">{% endblock %}
 {% block content %}
 <div class="studio" id="studio" data-mode="{{ boot.mode }}" data-step="4">
+  <h1 class="sr-only">Program Studio - {{ studio_title }}</h1>
   <header class="st-revbar" id="st-revbar">
     <div class="st-ident">
       <span class="st-setup-chip" title="Setting screen: changes here never touch the running station until a revision is approved and activated">SETUP</span>
