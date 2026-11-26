@@ -80,3 +80,9 @@ def test_studio_parameter_labels_and_limits_table_fit():
     assert "export function plainParam" in tools and "p.label || plainParam(p.name)" in tools
     css = (ROOT / "clcvision" / "web" / "static" / "studio" / "studio.css").read_text(encoding="utf-8")
     assert ".pf-limits:not(.pf-reasons) { table-layout: fixed; }" in css
+
+
+def test_run_program_picker_keeps_the_short_lock_word_whole():
+    css = (ROOT / "clcvision" / "web" / "static" / "css" / "shell.css").read_text(encoding="utf-8")
+    assert ".run-bar .rb-pickwhy.lock, .run-bar .rb-pickwhy.short { flex: none; overflow: visible; }" in css
+    assert '" short" : "") : " lock")' in (JS / "page-run.js").read_text(encoding="utf-8")

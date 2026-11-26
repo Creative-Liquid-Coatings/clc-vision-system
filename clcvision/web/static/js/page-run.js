@@ -1006,7 +1006,7 @@ function programPicker(st, busy) {
     sel.addEventListener("change", () => switchProgram(sel));
   }
   pickNode = el("div", { class: "rb-progrow" }, el("label", { class: "rb-plabel", for: "rb-program" }, "Program"), sel,
-    why && !(eng && busy) ? el("span", { class: "rb-pickwhy" + (eng ? "" : " lock"), title: why }, eng ? (st.mode !== "test" && !switching ? "by PLC" : why) : "Engineer") : null);
+    why && !(eng && busy) ? el("span", { class: "rb-pickwhy" + (eng ? (st.mode !== "test" && !switching ? " short" : "") : " lock"), title: why }, eng ? (st.mode !== "test" && !switching ? "by PLC" : why) : "Engineer") : null);
   pickKey = key;
   return pickNode;
 }
