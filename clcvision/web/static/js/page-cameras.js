@@ -271,7 +271,7 @@ function defaultLine(c) {
 
 function camerasCard() {
   const disc = button("Discover", async (e, btn) => {
-    const r = await act(btn, () => api("POST", "/api/cameras/discover"), (x) => x.items.length + " camera(s) found");
+    const r = await act(btn, () => api("POST", "/api/cameras/discover"), (x) => x.items.length + " camera(s) found" + ((x.looks || []).length ? ". " + x.looks.map((l) => l.text).join(" ") : ""));
     if (r) { discovered = r.items; render(); }
   }, { kind: "primary", disabled: !TECH(), why: needRole("technician") });
   const addNet = button("Add network camera", () => addNetworkCamera(() => load()), { disabled: !TECH(), why: needRole("technician") });

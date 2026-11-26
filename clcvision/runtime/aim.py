@@ -427,16 +427,48 @@ class AimShooter:
     def _confirm_home(self, role: str, pending: tuple[int, CameraRole, int], current: dict[str, Any] | None,
                       outcome: dict[str, Any] | None = None) -> str | None:
         limit, home, overshoot = pending
-        frame, waited = self._wait_still(role, 0, limit)
+        features = home_controls(current if current else home.features)
+        target = {k: features[k] for k in HOME_KEYS if k in features}
+        # lane CAMFIX (PIN3 item 10): a head with a command-to-motion delay (calibrated model; the simulator like the
+        # real ValueHD, ~0.1-0.75 s) still shows the aimed view, perfectly still, for that long after the return was
+        # sent: a quick re-trigger took that for "home", wrote the home view again (which restarts the head's delay)
+        # and found the head away from home -> NOT EVALUATED 2004. When the head does not report the home position
+        # yet, the picture only counts as still after it moved or the delay passed.
+        delay = self.motion_delay_ms(role) if target else 0.0
+
+        def at_home() -> bool:
+            read = getattr(self._fleet, "controls", None)
+            binding = getattr(self._fleet, "binding", None)
+            if not callable(read) or not callable(binding):
+                return False
+            try:
+                b = binding(self._station, role)
+                ctl = (read(b.serial) or {}).get("controls") or {} if b is not None else {}
+            except Exception:  # noqa: BLE001 - unknown: wait out the delay
+                return False
+            got = {k: (v.get("value") if isinstance(v, dict) else None) for k, v in ctl.items()}
+            return not off_target(got, target)
+
+        ready = delay if delay > 0 and not at_home() else 0.0
+        frame, waited = self._wait_still(role, 0, limit, ready)
         if frame is None:
             return f"the camera of role '{role}' was still moving {waited:.0f} ms after returning from an aimed shot"
-        features = home_controls(current if current else home.features)   # still now: confirm it is home
-        if outcome is not None:
+        if outcome is not None:                                            # still now: confirm it is home
             outcome["features"] = features
         profile = CameraProfile(role=role, imaging_class=home.imaging_class, features=features, strobe=home.strobe)
         applied = self._fleet.apply_profile(self._station, role, profile)
-        missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
-        if missed and self.settle(role):
+        missed = off_target(applied.read_back or {}, target)
+
+        def settled() -> bool:
+            if delay <= 0:
+                return self.settle(role)
+            try:                                  # the confirming write may have started the head: wait it out
+                return self._wait_still(role, 300, max(8000.0, float(limit)), delay)[0] is not None
+            except Exception:  # noqa: BLE001 - a camera that cannot be grabbed is reported by the grab itself
+                log.exception("waiting for role %s to settle failed", role)
+                return True
+
+        if missed and settled():
             # the camera was on its way there: the program's own view was edited since the last aimed shot, or the
             # camera was moved meanwhile (a power cycle sends the ValueHD to its own home; 2026-11-22)
             applied = self._fleet.apply_profile(self._station, role, profile)

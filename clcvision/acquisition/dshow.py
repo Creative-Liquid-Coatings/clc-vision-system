@@ -19,6 +19,7 @@ import math
 import re
 import threading
 import time
+from collections.abc import Callable
 from ctypes import POINTER, c_long
 from typing import Any
 
@@ -226,12 +227,21 @@ def _control_values(filt: Any) -> dict[str, dict[str, Any]]:
     return _scan(filt)[0]
 
 
-def list_devices(*, modes: bool = True, controls: bool = False) -> list[dict[str, Any]]:
-    """Every DirectShow video input in OpenCV index order: {index, name, path, vid, pid, vendor[, modes][, controls]}."""
+def list_devices(*, modes: bool = True, controls: bool = False, need_modes: Callable[[dict[str, Any]], bool] | None = None,
+                 names_out: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Every DirectShow video input in OpenCV index order: {index, name, path, vid, pid, vendor[, modes][, controls]}.
+
+    The names and device paths of all devices are read first (a few ms) and copied into names_out as soon as they are
+    known; filters are bound only afterwards, and for modes only for the devices need_modes(dev) accepts (None: all).
+    Why (lane CAMFIX, live station 2026-11-26 02:18): binding a filter and reading a camera's 60 modes costs about
+    150 ms in a quiet process, but every one of those few hundred COM calls gives the interpreter lock away, and with
+    one busy Python thread in the process (the station's frame reader, live view, web workers) the same list took
+    2.6-3.0 s, with two 5-8 s. The station's USB look then ran out of time and every USB camera looked unplugged.
+    Modes do not change while a camera stays plugged in, so the USB driver reads them once per device."""
     if not available():
         return []
     com_init()
-    devices: list[dict[str, Any]] = []
+    found: list[tuple[Any, dict[str, Any]]] = []
     for index, moniker in enumerate(_monikers()):
         try:
             name, path = _read_bag(moniker)
@@ -241,17 +251,22 @@ def list_devices(*, modes: bool = True, controls: bool = False) -> list[dict[str
         vid, pid = parse_usb_ids(path)
         dev: dict[str, Any] = {"index": index, "name": name or f"Camera {index}", "path": path or f"dshow-index-{index}",
                                "vid": vid, "pid": pid, "vendor": vendor_name(vid)}
-        if modes or controls:
-            try:
-                filt = _bind_filter(moniker)
-                if modes:
-                    dev["modes"] = _modes(filt)
-                if controls:
-                    dev["controls"] = _control_values(filt)
-            except Exception as exc:  # noqa: BLE001 - name and path are still useful
-                dev["error"] = f"{type(exc).__name__}: {exc}"
-        devices.append(dev)
-    return devices
+        found.append((moniker, dev))
+    if names_out is not None:
+        names_out[:] = [dict(dev) for _, dev in found]
+    for moniker, dev in found:
+        want_modes = modes and (need_modes is None or bool(need_modes(dev)))
+        if not want_modes and not controls:
+            continue
+        try:
+            filt = _bind_filter(moniker)
+            if want_modes:
+                dev["modes"] = _modes(filt)
+            if controls:
+                dev["controls"] = _control_values(filt)
+        except Exception as exc:  # noqa: BLE001 - name and path are still useful
+            dev["error"] = f"{type(exc).__name__}: {exc}"
+    return [dev for _, dev in found]
 
 
 def _find(path: str) -> tuple[int, Any] | None:

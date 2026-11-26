@@ -175,7 +175,9 @@ def camera_card(fleet: Any, info: CameraInfo, station: str, bound: dict[str, lis
         text = f"Relay of a camera on this PC (served by another program at {relay})"
         notes.append("This is not a separate camera: another program on this PC shows one of this PC's cameras "
                      "here. Close that program and use the camera itself (its USB card).")
-    elif relay and status == "offline":
+    elif relay and status == "offline" and not d.get("cause"):
+        # only when the driver could not tell why: its cause-specific text (refused port, login, path) is shown
+        # already (lane CAMFIX, TIDYB follow-up)
         notes.append(f"Nothing answers at {relay} with this address and login: check the port, the path and the "
                      "user / password.")
     if ident.strength == IdentityStrength.WEAK:
@@ -351,9 +353,13 @@ def find(fleet: Any, station: str, *, options: dict[str, Any] | None = None) -> 
     late = [t.name.removeprefix("clcv-find-") for t in threads if t.is_alive()]
 
     found: dict[str, list[CameraInfo] | None] = dict(results["drivers"] or {})
+    reports0 = {r.driver_id: r for r in registry.reports()}
     for driver_id, cams in found.items():
         if cams is not None:
             fleet._seen_driver(driver_id, cams)
+        elif callable(getattr(fleet, "_failed_look", None)):
+            # the driver's look failed or ran out of time: its cameras stay as they were, and the page says so
+            fleet._failed_look(driver_id, getattr(reports0.get(driver_id), "error", "") or "no answer in time")
     labels = {i.driver_id: i.label for i in registry.infos()}
     bound = _bindings(fleet)
     gige_devices = [d for d in (results["gige"] or []) if isinstance(d, dict)]
@@ -403,6 +409,7 @@ def find(fleet: Any, station: str, *, options: dict[str, Any] | None = None) -> 
     usable = [p for p in results["producers"] or [] if p.get("usable")]
     return {"station": station, "took_ms": round((time.monotonic() - t0) * 1000.0), "cards": cards,
             "drivers": drivers, "late": late, "errors": errors, "producers": results["producers"] or [],
+            "looks": fleet.look_notes() if callable(getattr(fleet, "look_notes", None)) else [],
             "gige": {"available": gige_ok, "reason": gige_reason, "answered": len(gige_devices)},
             "summary": {"cameras": len(cards), "ready": sum(c["status"] == "ready" for c in cards),
                         "attention": sum(c["status"] in ("wrong-subnet", "needs-driver", "needs-software",

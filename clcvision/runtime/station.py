@@ -58,6 +58,7 @@ FAULT_PICTURE_NOT_SAVED = 5004
 KV_IMAGING_PIN = "station.imaging_pin"   # lane PIN: serial -> imaging settings the station last left on that camera
 PIN_CLEARED = "_cleared"                 # lane PIN2: in that memory: settings were changed by hand on the Cameras page
 PIN_RETRY_S = 5.0                        # a camera that did not take its settings: retried this often (status poll)
+PIN_RETRY_LOST_S = 120.0                 # ... but with nothing changed only this often, and only for outside changes
 MODES = ("production", "test")
 MODE_ALIASES = {"run": "production", "setup": "test", "simulation": "test", "trial": "test"}
 DEFAULT_MODE = "test"           # a fresh install stays out of production until someone deliberately selects it
@@ -418,6 +419,8 @@ class StationServiceImpl:
             "evidence_after": self.evidence_after(),
             "pictures_pending": self._evidence_bg.pending() if hasattr(self, "_evidence_bg") else 0,
             "last_result": last,
+            # QA3-B #27 / QA4-C p10: the newest result's id, also on the real station (links to /results/<id>)
+            "last_result_id": last.get("inspection_id") if isinstance(last, dict) else None,
             "challenge": self._challenge_due() if self._challenges is not None else None,
             "camera_notice": self.camera_notice(),        # lane PIN: settings changed outside the station, put back
             "ts": iso(self._clock()),
@@ -1282,6 +1285,12 @@ class StationServiceImpl:
                 continue
             base = self._default_for(cam)
             key = (program.number, program.revision, cam.role, b.serial, _settings_key(cam), repr(sorted(base.items())))
+            if (self.__dict__.get("_own_settings") or {}).get(cam.role) == key + (self._camera_epoch(b.serial),) \
+                    and mode != "production":
+                # lane CAMFIX (QA4-B M3): this camera did not take the settings the program was taught with on
+                # another camera; nothing changed since: it keeps its own settings (no rewrite, no audit row)
+                problems.extend(self._ensure_station_default(cam, keys, None, mode) or [])
+                continue
             # lane PIN: a camera reopened since (keeper, reconnect, restart) has unknown settings: written in full
             outside: dict[str, tuple[Any, Any]] | None = None
             if keys.get(cam.role) == key + (self._camera_epoch(b.serial),):
@@ -1337,17 +1346,85 @@ class StationServiceImpl:
             if (applied.ok or mode != "production") and self.__dict__.get("_settings_epoch", 0) == epoch:
                 keys[cam.role] = key + (self._camera_epoch(b.serial),)
             if not applied.ok:
-                bad = "; ".join(f"{k}: asked {v[0]}, camera reports {v[1]}" for k, v in sorted(applied.mismatches.items()))
+                bad = "; ".join(f"{k}: this camera has no {k}" if v[1] is None else
+                                f"{k}: asked {v[0]}, camera reports {v[1]}" for k, v in sorted(applied.mismatches.items()))
                 log.warning("camera settings for P%s r%s role %s read back differently: %s", program.number,
                             program.revision, cam.role, bad)
                 if mode == "production":
+                    other = self._taught_on_other(program, cam, b.serial)
                     problems.append(reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{cam.role}' "
-                                           f"({bad})", "Open Cameras > Live view, check the settings, then retry.",
-                                           cam.role))
+                                           f"({bad})" + (f"; the program was taught on camera {other}" if other else ""),
+                                           (f"Switch the role back to camera {other}, or teach the settings on this "
+                                            "camera: Cameras > Live view > Save settings to program" if other else
+                                            "Open Cameras > Live view, check the settings, then retry."), cam.role))
             pinned = self._pin_settle(program, cam, b.serial, mode, applied, outside)
+            other = self._taught_on_other(program, cam, b.serial) if pinned else None
+            if pinned and other is not None and mode != "production":
+                problems.extend(self._use_own_settings(program, cam, b.serial, other, applied, keys,
+                                                       key + (self._camera_epoch(b.serial),), mode))
+                continue
+            (self.__dict__.get("_own_settings") or {}).pop(cam.role, None)
             if pinned:
                 problems.extend(pinned)
                 keys.pop(cam.role, None)               # written in full again on the next trigger
+        return problems
+
+    def _taught_on_other(self, program: Program, cam: Any, serial: str) -> str | None:
+        """The camera the program's pinned settings of this role were taught on, when it is not the bound camera."""
+        from ..fleet import imaging as pin
+        entry = (getattr(program, "resources", None) or {}).get(pin.PIN_KEY)
+        if not isinstance(entry, dict) or cam.role not in {str(r) for r in entry.get("roles") or []}:
+            return None
+        taught = entry.get("camera")
+        return str(taught) if taught and str(taught) != serial else None
+
+    def _use_own_settings(self, program: Program, cam: Any, serial: str, other: str, applied: Any,
+                          keys: dict[str, Any], state: tuple[Any, ...], mode: str) -> list[Reason]:
+        """Lane CAMFIX (QA4-B M3): after a switch to another camera (Test mode) the program's settings were taught on
+        a different camera and this one does not take them (another camera type has none of the UVC names; another
+        USB camera other ranges). The station then gives this camera its own settings (its station default, or none),
+        stays READY, and says it once on the Run screen and in the audit trail - instead of NOT READY 2002, which
+        refused the very Test picture needed to re-teach. Production keeps 2002 (with the plain reason)."""
+        self.__dict__.setdefault("_pin_faults", {}).pop(cam.role, None)
+        self.__dict__.setdefault("_pin_fault_state", {}).pop(cam.role, None)
+        self.__dict__.setdefault("_pin", {}).pop(cam.role, None)
+        self.__dict__.setdefault("_own_settings", {})[cam.role] = state
+        keys.pop(cam.role, None)
+        problems = self._ensure_station_default(cam, keys, None, mode) or []
+        bad = dict(getattr(applied, "mismatches", None) or {})
+        unsupported = set((getattr(applied, "read_back", None) or {}).get("_unsupported") or []) & set(cam.features)
+        has_no = sorted({k for k, v in bad.items() if v[1] is None} | unsupported)
+        differ = sorted(k for k, v in bad.items() if v[1] is not None)
+        parts = []
+        if has_no:
+            parts.append("this camera has no " + ", ".join(has_no[:6]) + (" ..." if len(has_no) > 6 else ""))
+        if differ:
+            parts.append("it does not take " + ", ".join(f"{k} {_short(bad[k][0])} (reports {_short(bad[k][1])})"
+                                                         for k in differ[:4]) + (" ..." if len(differ) > 4 else ""))
+        why = "; ".join(parts) or "it does not take them"
+        rec = (self.__dict__.get("_applied_profiles") or {}).get(cam.role) or {}
+        own = "its station default" if rec.get("default_keys") else "its settings as they are (no station default)"
+        text = (f"Role '{cam.role}' now uses camera {serial}; program No.{program.number} rev {program.revision} was "
+                f"taught on camera {other} and {why}. Test pictures use this camera's own settings ({own}). To use "
+                f"this camera in Production, teach the program's settings on it (Cameras > Live view > Save settings "
+                f"to program), or switch the role back to {other}.")
+        log.warning("%s", text)
+        details = {"role": cam.role, "serial": serial, "taught_on": other, "program": program.number,
+                   "revision": program.revision, "has_no": has_no, "differ": differ}
+        audit, store = self.__dict__.get("_audit"), self.__dict__.get("_store")
+        if audit is not None:
+            try:
+                if store is not None:
+                    with store.transaction():
+                        audit.log("station.camera_own_settings", "system", details)
+                else:
+                    audit.log("station.camera_own_settings", "system", details)
+            except Exception:  # noqa: BLE001 - logged above; never fails the trigger
+                log.warning("audit of the camera's own settings failed", exc_info=True)
+        n = int((self.__dict__.get("_pin_notice") or {}).get("id") or 0) + 1
+        at = iso(self._clock()) if callable(self.__dict__.get("_clock")) else None
+        self.__dict__["_pin_notice"] = {"id": n, "at": at, "role": cam.role, "serial": serial, "text": text,
+                                        "changes": {}, "restored": False, "own_settings": True}
         return problems
 
     def _default_for(self, cam: Any) -> dict[str, Any]:
@@ -1698,7 +1775,8 @@ class StationServiceImpl:
         problems: list[Reason] = []
         faults = self.__dict__.setdefault("_pin_faults", {})
         if lost or taught:
-            words = "; ".join(f"{k}: asked {_short(v[0])}, camera reports {_short(v[1])}"
+            words = "; ".join(f"{k}: this camera has no {k}" if v[1] is None else
+                              f"{k}: asked {_short(v[0])}, camera reports {_short(v[1])}"
                               for k, v in sorted({**taught, **lost}.items()))
             if lost:
                 r = reason(2002, NR_SETTINGS, f"Camera settings of role '{cam.role}' were changed outside the station "
@@ -1706,16 +1784,23 @@ class StationServiceImpl:
                            "(a camera app, the old inspection app), check it on Cameras > Live view, then trigger again",
                            cam.role)
             else:
+                other = self._taught_on_other(program, cam, serial)
                 r = reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{cam.role}': the camera did not "
-                           f"take the settings the program was taught with ({words})", "Check that the program's camera "
-                           "is the one bound to this role (Cameras page); for another camera rebuild the program or use "
-                           "Save settings to program", cam.role)
+                           f"take the settings the program was taught with" + (f" on camera {other}" if other else "")
+                           + f" ({words})", (f"Switch the role back to camera {other}, or teach" if other else
+                                             "Check that the program's camera is the one bound to this role (Cameras "
+                                             "page); for another camera teach") + " the settings on this camera: "
+                           "Cameras > Live view > Save settings to program", cam.role)
             faults[cam.role] = r
+            # QA4-B M2: retried in the background only when something changed since (camera, reopen, settings)
+            self.__dict__.setdefault("_pin_fault_state", {})[cam.role] = {
+                "state": self._pin_state(program, cam.role), "kind": "lost" if lost else "taught"}
             reported = set(own_bad) if mode == "production" else set()   # the production 2002 above names these
             if set(lost) | set(taught) - reported:
                 problems.append(r)
         else:
             faults.pop(cam.role, None)
+            self.__dict__.setdefault("_pin_fault_state", {}).pop(cam.role, None)
         keep = {k: v for k, v in want.items() if k not in missing}
         state = self.__dict__.setdefault("_pin", {})
         if keep:
@@ -1766,10 +1851,33 @@ class StationServiceImpl:
         roles = {c.role for c in program.cameras}
         out = [r for role, r in sorted(faults.items()) if role in roles]
         now = time.monotonic()
-        if out and not self.__dict__.get("_busy") and now - self.__dict__.get("_pin_retry_at", -1e9) >= PIN_RETRY_S:
+        last = self.__dict__.get("_pin_retry_at", -1e9)
+        if out and not self.__dict__.get("_busy") and now - last >= PIN_RETRY_S and self._pin_retry_due(program, now):
             self.__dict__["_pin_retry_at"] = now
             threading.Thread(target=self._prepare_cameras, args=(program,), name="clcv-pin-retry", daemon=True).start()
         return out
+
+    def _pin_state(self, program: Program, role: str) -> tuple[Any, ...]:
+        """What a camera-settings fault depends on: program revision, bound camera, its reopen count, settings edits."""
+        b = self._binding_or_none(role)
+        serial = getattr(b, "serial", None)
+        return (program.number, program.revision, serial, self._camera_epoch(serial) if serial else None,
+                self.__dict__.get("_settings_epoch", 0))
+
+    def _pin_retry_due(self, program: Program, now: float) -> bool:
+        """QA4-B M2: a camera that cannot take the settings was written in full every 5 s (two audit rows each time).
+        Retry in the background only when something changed since the fault (another camera, a reopen, settings
+        edited), and a "changed outside the station" fault also every PIN_RETRY_LOST_S (the other program may have
+        let go); the next trigger always tries again."""
+        states = self.__dict__.get("_pin_fault_state") or {}
+        faults = self.__dict__.get("_pin_faults") or {}
+        for role in faults:
+            rec = states.get(role)
+            if rec is None or rec.get("state") != self._pin_state(program, role):
+                return True
+            if rec.get("kind") == "lost" and now - self.__dict__.get("_pin_retry_at", -1e9) >= PIN_RETRY_LOST_S:
+                return True
+        return False
 
     def camera_notice(self) -> dict[str, Any] | None:
         """The last "camera settings were changed outside the station" event (Run screen shows it once)."""

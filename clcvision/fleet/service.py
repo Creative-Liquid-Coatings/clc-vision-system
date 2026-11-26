@@ -42,6 +42,7 @@ from ..model.camera import (Binding, BindingState, CameraIdentity, CameraInfo, C
                             HealthBaseline, HealthSample, IdentityStrength)
 from ..runtime.services import ServiceError
 from .health import evaluate, image_metrics
+from .reconnect import liveness
 from .sources import CameraSourcesMixin
 from . import usbbusy
 from .station_defaults import IMAGING_CLASS as DEFAULT_CLASS
@@ -51,6 +52,8 @@ from .store import CameraRecord, FleetStore, baseline_to_dict, binding_to_dict, 
 log = logging.getLogger(__name__)
 
 VIRTUAL_DRIVERS = frozenset({"synthetic", "replay"})
+LIVE_FRAME_AGE_S = 2.5   # a streaming camera with a frame this fresh is connected, whatever a look says (lane CAMFIX)
+GRAB_ALIVE_S = 30.0      # a camera without a stream whose last picture came this recently (and control is kept)
 WEAK_NOTE = "development only - weak identity"
 _LEGAL = {(BindingState.PENDING, BindingState.CALIBRATED), (BindingState.CALIBRATED, BindingState.CHALLENGED),
           (BindingState.CHALLENGED, BindingState.VERIFIED)}
@@ -117,9 +120,88 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
         return self._registry.infos()
 
     def discover(self) -> list[CameraInfo]:
-        infos = self._registry.discover_all()
-        self._seen(infos, full=True)
-        return infos
+        """Look for every camera (all drivers in parallel). Presence changes only for the drivers whose look answered;
+        a driver whose look failed or ran out of time keeps its cameras as they were, and a camera that is open and
+        delivering frames is never called unplugged (lane CAMFIX: one slow USB look on the live station at 02:18
+        marked the bound, streaming main camera absent -> NOT READY 2001 until the next Find cameras)."""
+        each_fn = getattr(self._registry, "discover_each", None)
+        if each_fn is None:                      # a stand-in registry without per-driver looks
+            infos = self._registry.discover_all()
+            with self._lock:
+                self._discovered = True
+            by_driver: dict[str, list[CameraInfo]] = {}
+            for info in infos:
+                by_driver.setdefault(info.identity.driver_id, []).append(info)
+            for driver_id, found in by_driver.items():
+                self._seen_driver(driver_id, found)
+            return infos
+        each = each_fn(None)
+        with self._lock:
+            self._discovered = True
+        reports = {}
+        with contextlib.suppress(Exception):
+            reports = {r.driver_id: r for r in self._registry.reports()}
+        for driver_id, found in each.items():
+            if found is None:
+                report = reports.get(driver_id)
+                self._failed_look(driver_id, getattr(report, "error", "") or "the look did not answer in time")
+            else:
+                self._seen_driver(driver_id, found)
+        answered = {d: f for d, f in each.items() if f is not None}
+        merge = getattr(self._registry, "_merge", None)
+        return merge(answered) if merge is not None else [i for f in answered.values() for i in f]
+
+    def look_notes(self) -> list[dict[str, Any]]:
+        """Plain notes about the latest looks that failed or missed a camera that is open and streaming (newest first;
+        shown with Find cameras and on the Cameras page)."""
+        with self._lock:
+            notes = list(self.__dict__.get("_looks", {}).values())
+        return sorted(notes, key=lambda n: n.get("at", 0.0), reverse=True)
+
+    def _note_look(self, driver_id: str, text: str, **extra: Any) -> None:
+        with self._lock:
+            looks = self.__dict__.setdefault("_looks", {})
+            looks[driver_id] = {"driver_id": driver_id, "at": time.time(), "text": text, **extra}
+
+    def _clear_look(self, driver_id: str) -> None:
+        with self._lock:
+            self.__dict__.get("_looks", {}).pop(driver_id, None)
+
+    def _failed_look(self, driver_id: str, error: str) -> None:
+        """A look of one driver failed: nothing about its cameras changes; logged and said once per failure."""
+        kind = "USB" if driver_id == "uvc" else driver_id
+        text = (f"The {kind} camera look failed ({error.rstrip('.')}). The camera list is kept as it was: no camera "
+                "was marked unplugged. Press Find cameras again.")
+        log.warning("%s look failed: %s (cameras kept as they were)", driver_id, error)
+        self._note_look(driver_id, text, failed=True)
+
+    def _delivering(self, serial: str) -> bool:
+        """The camera is open here and delivering frames now: a stream with a fresh frame (no error), or a camera
+        without a stream whose last picture came within GRAB_ALIVE_S and whose control is not lost."""
+        with self._lock:
+            handle = self.__dict__.get("_handles", {}).get(serial)
+            ok_at = self.__dict__.get("_frame_ok", {}).get(serial)
+        if handle is None or getattr(handle, "closed", False):
+            return False
+        try:
+            lv = liveness(handle)
+        except Exception:  # noqa: BLE001
+            lv = {}
+        if lv.get("error") or lv.get("control_lost"):
+            return False
+        age = lv.get("last_frame_age_s")
+        if isinstance(age, (int, float)):
+            return float(age) <= LIVE_FRAME_AGE_S
+        return ok_at is not None and time.monotonic() - ok_at <= GRAB_ALIVE_S
+
+    def _mark_seen(self, serial: str) -> None:
+        """A camera opened or gave a picture: it is connected and reachable whatever an older look said (QA4 #3:
+        the switcher must never refuse a camera that streams)."""
+        with self._lock:
+            self.__dict__.setdefault("_frame_ok", {})[serial] = time.monotonic()
+            present = self.__dict__.get("_present")
+            if present is not None:
+                present.add(serial)
 
     def cameras(self) -> list[dict[str, Any]]:
         """Inventory: every camera seen or bound, with identity, bindings, presence and last health (JSON-ready)."""
@@ -520,7 +602,14 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
             record = self._state.cameras.get(binding.serial)
             if record is not None:
                 record.last_profile = summary
-            self._audit("fleet.apply_profile", "system", summary, required=False)
+            # QA4-B M2: one audit row per change of state, not per write (a camera that cannot take a program's
+            # settings was written every 5 s: ~1400 identical rows an hour drowned the real audit events)
+            sig = (summary["profile_sha256"], summary["settings_sha256"], summary["ok"],
+                   repr(sorted(summary["mismatches"].items())), self.camera_epoch(binding.serial))
+            audited = self.__dict__.setdefault("_profile_audited", {})
+            if audited.get((binding.serial, profile.imaging_class)) != sig:
+                audited[(binding.serial, profile.imaging_class)] = sig
+                self._audit("fleet.apply_profile", "system", summary, required=False)
             self._save()
         return applied
 
@@ -778,15 +867,37 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
         finally:
             self._watch_lock.release()
 
-    def _seen_driver(self, driver_id: str, infos: list[CameraInfo]) -> None:
-        """Presence of one driver's cameras from its latest discovery (unplugged ones become missing)."""
+    def _seen_driver(self, driver_id: str, infos: list[CameraInfo]) -> bool:
+        """Presence of one driver's cameras from its latest discovery (unplugged ones become missing).
+
+        A camera that is open here and delivering frames is never marked missing by a look (it is plainly there; a
+        real unplug stops its frames first, and the reconnect watch and the next look then see it). A look that lists
+        none of the driver's cameras while one of them is open and streaming is a failed look: nothing changes, it is
+        logged and noted. Returns False for a failed look."""
         found = {i.identity.serial for i in infos}
         with self._lock:
             before = {s for s in self._present
                       if (r := self._state.cameras.get(s)) is not None and r.identity.driver_id == driver_id}
+            open_here = [s for s, r in self._state.cameras.items()
+                         if r.identity.driver_id == driver_id and s in self.__dict__.get("_handles", {})]
+        streaming = [s for s in open_here if self._delivering(s)]
+        if not found and streaming:
+            self._failed_look(driver_id, "it listed no camera while " + ", ".join(streaming)
+                              + " is open and delivering frames")
+            return False
+        kept = {s for s in before - found if s in streaming}
+        with self._lock:
             first = driver_id not in self._watched
             self._watched.add(driver_id)
-            self._present -= before - found
+            self._present -= (before - found) - kept
+        for serial in sorted(kept):
+            log.warning("camera %s was not in the %s look but is open and delivering frames: kept as connected",
+                        serial, driver_id)
+        if kept:
+            self._note_look(driver_id, "The last look did not list " + ", ".join(sorted(kept)) + ", which is open and "
+                            "delivering pictures: kept as connected.", failed=False, kept=sorted(kept))
+        else:
+            self._clear_look(driver_id)
         self._seen(infos, full=False)
         with self._lock:
             if not first:                        # appeared after the first look: plugged in while the station ran
@@ -794,13 +905,17 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
                     self._arrived[serial] = time.time()
             for serial in before - found:
                 self._arrived.pop(serial, None)
-        for serial in before - found:
+        for serial in (before - found) - kept:
             log.warning("camera %s is no longer connected", serial)
         for serial in (found - before) if not first else ():
             log.warning("camera %s was plugged in", serial)
+        return True
 
     def _presence(self, serial: str, identity: CameraIdentity | None) -> bool | None:
-        """True / False when a discovery or the plug-in watch has looked for this camera's driver, else None."""
+        """True / False when a discovery or the plug-in watch has looked for this camera's driver, else None. A camera
+        open here and delivering frames is present whatever an older look said."""
+        if self._delivering(serial):
+            return True
         if self._discovered or (identity is not None and identity.driver_id in self._watched):
             return serial in self._present
         return None
@@ -989,6 +1104,7 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
         state = getattr(self, "_state", None)
         if state is None:
             return                                   # a bare fleet (tests) keeps no records
+        self._mark_seen(serial)                      # a picture came: connected and reachable (lane CAMFIX)
         with self._lock:
             record = state.cameras.get(serial)
             if record is not None and record.last_size != size:
@@ -1191,6 +1307,8 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
             with self._lock:
                 self._handles[serial] = handle
                 self._held.pop(serial, None)
+                if self.__dict__.get("_present") is not None:
+                    self._present.add(serial)     # it opened: connected (lane CAMFIX, QA4 #3)
                 gens = self.__dict__.setdefault("_open_gen", {})
                 gens[serial] = int(gens.get(serial, 0)) + 1   # lane PIN: a reopened camera's settings are unknown
             try:
