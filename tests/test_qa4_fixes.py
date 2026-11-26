@@ -4,7 +4,9 @@
   an old look that missed it (reachable False, present unknown) although Live view streamed it at 6.6 fps; a camera
   that is open counts as connected, an unchecked one may be picked, and the menu can look again;
 * the Image library printed "undefined x undefined" for pictures without a recorded size;
-* the PLC / IO page ran 216 px off the window at 1366x768 (two grid columns grew to their longest text).
+* the PLC / IO page ran 216 px off the window at 1366x768 (two grid columns grew to their longest text);
+* the PTZ panel did not say how far the camera reaches (Casey: "understand the camera extents");
+* the wizard glued the job title to the reason on live: "Identifying the partDraw the area round the part...".
 """
 from __future__ import annotations
 
@@ -72,3 +74,15 @@ def test_library_size_text_never_prints_undefined():
 def test_plc_columns_may_shrink():
     css = src("css/shell.css")
     assert ".page-plc .grid-2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }" in css
+
+
+def test_ptz_panel_shows_the_reach_in_numbers():
+    js = src("js/ptz-panel.js")
+    assert "export function reachText(d)" in js and "reachLine.textContent = reachText(d);" in js
+    assert '"Reach: " + parts.join(", ")' in js
+
+
+def test_wizard_keeps_only_the_reason_when_it_asks_for_the_area():
+    js = src("js/auto-program.js")
+    assert 'const msg = S.identBox.textContent; stepIdentify(); S.identBox.textContent = msg;' not in js
+    assert 'S.identBox.querySelector("[role=status]")' in js

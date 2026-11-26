@@ -274,7 +274,9 @@ async function identify(partNumber) {
   if (!S.poly.length && S.identBox && /Draw the area round the part/.test(S.identBox.textContent || "")) {
     S.drawing = true; $("view").classList.add("draw");
     toast("Click round the part; double-click to close the area, then press Identify.", "info");
-    const msg = S.identBox.textContent; stepIdentify(); S.identBox.textContent = msg; draw();
+    // QA4: keep only the reason (the box also holds the job title: "Identifying the partDraw the area..." on live)
+    const st = S.identBox.querySelector("[role=status]");
+    const msg = (st || S.identBox).textContent; stepIdentify(); S.identBox.replaceChildren(el("div", { class: "small ng-text", role: "status" }, msg)); draw();
   }
 }
 
