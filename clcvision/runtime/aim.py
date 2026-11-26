@@ -110,13 +110,9 @@ def focus_with_move(program: Program | None) -> bool:
 
 
 def home_ahead(program: Program | None) -> bool:
-    """The return home after the last close-up is confirmed in the background while the result is worked out (lane
-    AIMLIVE, 2026-11-25: the default now; a program can still switch it off with options["home_ahead"] = False). On the
-    live station the next trigger waited for it: home 0.27-5.5 s of each cycle."""
-    if program is None:
-        return False
-    opts = (program.resources or {}).get("options")
-    return not (isinstance(opts, dict) and opts.get(HOME_AHEAD) is False)
+    # lane AIMLIVE tried this as the default: on the real-like simulator the next trigger's settings stage then took
+    # 3.5 s instead of 0.7 s (the program's view is written and settled again), more than the 0.3-0.5 s it saves
+    return aim_option(program, HOME_AHEAD)
 
 
 def closeup_overlap(program: Program | None) -> bool:
@@ -368,7 +364,6 @@ class AimShooter:
         self._noise: dict[str, float] = {}      # camera role -> its frame change at rest (learned from still pictures)
         self._still_why: dict[str, str] = {}    # camera role -> why its last wait for a still picture ended as it did
         self._lens_at: dict[str, float] = {}    # camera role -> where its focus read back last (lens waits)
-        self._lens_before: dict[str, float] = {}   # camera role -> its focus before the current move
         self._lens_done: dict[str, bool] = {}   # camera role -> the lens was waited for since its last focus write
 
     # ------------------------------------------------------------------ public
@@ -504,8 +499,6 @@ class AimShooter:
         moved = False
         best: Frame | None = None
         try:
-            if aim.camera_role in self._lens_at:
-                self._lens_before[aim.camera_role] = self._lens_at[aim.camera_role]   # where the lens was (this tour)
             self._apply(aim.camera_role, cam, features)
             moved = True
             # the command delay is no longer slept through: the picture is watched from the command on and counts once
@@ -544,12 +537,13 @@ class AimShooter:
                     shot.error = "the camera did not reach " + _describe(missed) + " (move sent twice)"
                     return None, shot
             if steps and early is None:
-                # the confirming write sent the focus above the bracket again AFTER the zoom stopped (the camera moves
-                # the focus itself while zooming): let the lens get there before any focus is judged
-                nxt = (self._quick_focus_value(aim, cam, steps) if quick and self._sharp_ref.get(key)
-                       and aim.focus is not None else steps[0])
-                self._land_focus_after_move(aim.camera_role, cam, features.get("Focus"), shot, nxt,
-                                            int(aim.focus_overshoot or 0))
+                # where the lens is now: the camera drags the focus along with the zoom (live: 7856-7913 for 8111 sent)
+                # and the confirming write does not move it; its live read-back tells how far the next focus write
+                # travels, so the lens wait (_lens) needs no read of its own (lane AIMLIVE)
+                at = (applied.read_back or {}).get("Focus")
+                if isinstance(at, (int, float)) and not isinstance(at, bool):
+                    self._lens_at[aim.camera_role] = float(at)
+                    shot.lens_trace.append(("Focus", float(at), round((self._clock() - t0) * 1000.0)))
             if not steps:
                 # no focus bracket: the camera's autofocus (or its fixed focus) decides. A picture can be still while
                 # the autofocus is still hunting (a blurred close-up, lane AUTO): wait until it has settled
@@ -708,30 +702,6 @@ class AimShooter:
         applied = self._apply(role, cam, {"Focus": value})
         self._lens_wait(role, value, shot, cam, t_write)
         return applied
-
-    def _land_focus_after_move(self, role: str, cam: CameraRole, value: Any, shot: AimShot,
-                               nxt: int | None = None, overshoot: int = 0) -> None:
-        """After the move: the camera drags the focus along with the zoom, and the confirming write (all features
-        again) does not move the lens (live: it stayed at 7913 for 8111). When the focus read-back is off the value
-        sent, a Focus-only write lands it (8110 after 0.29 s), then the lens is waited for. Nothing without a
-        focus read-back (the pictures decide, as before)."""
-        now = self._readback(role, "Focus")
-        if now is None or value is None:
-            return
-        try:
-            want = float(value)
-        except (TypeError, ValueError):
-            return
-        self._lens_at[role] = now
-        if abs(now - want) <= LENS_TOLERANCE:
-            return
-        before = self._lens_before.pop(role, None)
-        if nxt is not None and (now >= nxt + max(overshoot, 10)
-                                or (now >= nxt + 10 and before is not None and now < before)):
-            # the lens stopped above the next focus - far enough, or it came down there: the next write comes down
-            # onto its value by itself (the approach from above that the overshoot is for); no landing write
-            return
-        self._focus_to(role, cam, int(want), shot)
 
     def _lens_wait(self, role: str, value: Any, shot: AimShot | None, cam: CameraRole | None = None,
                    t_write: float | None = None) -> None:
@@ -933,7 +903,7 @@ class AimShooter:
                             run = (run or [prev]) + [thumb]
                             # a slow creep (a zoom slowing down at its end) changes little from frame to frame, but
                             # the changes add up across the run: then it is not still yet
-                            while still > 0 and still_change(run[0], thumb) >= level:
+                            while still > 0 and still_change(run[0], thumb) >= 1.5 * level:
                                 run, still = run[1:], still - 1
                         else:
                             still, run = 0, []

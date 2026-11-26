@@ -96,7 +96,10 @@ class LensWorld:
                 t0 = self.t + self.delay
                 self.moves[key] = (now, want, t0, t0 + self.move_s)
         read = {k: feats[k] for k in ("Pan", "Tilt") if k in feats}
-        read.update({k: round(self.at(k)) for k in ("Zoom", "Focus") if k in feats})
+        if self.readable:
+            read.update({k: round(self.at(k)) for k in ("Zoom", "Focus") if k in feats})
+        elif "Zoom" in feats:                    # a camera without live read-backs echoes the command
+            read["Zoom"] = feats["Zoom"]
         return AppliedSettings(feats, read, {}, f"h{len(self.applied)}")
 
     def grab(self, station: str, role: str, timeout_ms: int = 1000) -> Frame:
@@ -266,22 +269,14 @@ def test_clear_peak_and_flat_brackets():
     assert not s._sharp_enough(1235.0, 5000.0, [(1, 1235.0)])                         # live: 12182 accepted at 1235
 
 
-def test_home_ahead_is_the_default_unless_switched_off():
-    from clcvision.model.program import Program
-    p = Program(number=1, name="x", cameras=[CameraRole(role="main", features={})], tools=[])
-    assert aimmod.home_ahead(p) is True
-    off = p.model_copy(update={"resources": {"options": {"home_ahead": False}}})
-    assert aimmod.home_ahead(off) is False
-
-
 class PatchWorld(LensWorld):
     """The camera has stopped, but something small keeps moving through the view (a hand, a cable, a fan)."""
 
     def grab(self, station: str, role: str, timeout_ms: int = 1000) -> Frame:
         f = super().grab(station, role, timeout_ms)
         img = f.image.copy()
-        x = int(self.t * 60.0) % (W - 40)
-        img[10:40, x:x + 30] = 255
+        x = int(self.t * 120.0) % (W - 60)
+        img[10:60, x:x + 50] = 255
         return Frame(img, 1, 0, "LENS-1", FrameStatus.OK, settings_hash="h")
 
 
