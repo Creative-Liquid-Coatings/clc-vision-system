@@ -995,9 +995,13 @@ class FakeChallenges:
                    "mismatches": mism, "inspection_id": r.inspection_id}
             self._records.append(rec)
             if passed:
-                self._passed.add(spec.id)
-                if self._passed >= {c.id for c in prog.challenge_parts}:
+                due = self.required()[0]
+                self._passed = (self._passed | {spec.id}) if due else set()   # passes count only inside a due window
+                # QA3-B #20: like runtime/challenge.py _check_window, a full pass is stamped only while a challenge is
+                # due; re-running one good part afterwards does not restart the 8 h window
+                if due and self._passed >= {c.id for c in prog.challenge_parts}:
                     self._why, self._last_pass, self._window = None, (at, user), (prog.number, prog.revision)
+                    self._passed = set()
             else:
                 self._why, self._passed = f"Challenge part {spec.id} failed at {at.astimezone().strftime('%H:%M')}.", set()
         if not passed:

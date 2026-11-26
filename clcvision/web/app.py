@@ -82,6 +82,11 @@ def create_app(ctx: AppContext, *, version: str = "") -> FastAPI:
             response.headers.setdefault("Cache-Control", "no-cache")
         return response
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    def _favicon() -> RedirectResponse:
+        # QA3-B #23: browsers ask for /favicon.ico on pages that do not link the icon (JSON, /api/docs): no 404 line
+        return RedirectResponse("/static/img/favicon.png", status_code=301)
+
     app.state.route_errors = _include_routers(app)
     _install_error_handlers(app)
     # GET /api/health belongs to routes/health.py (lane OPS); the shell only answers it when that module failed to

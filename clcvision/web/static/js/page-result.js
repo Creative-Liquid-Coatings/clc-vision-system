@@ -1,6 +1,6 @@
 // Evidence record of one inspection: images with overlays, every check vs limits, timings, traceability.
 import { el, api, badge, fmtTime, fmtNum, fmtSig, progRev, whyLabel } from "/static/js/common.js";
-import { empty, errorBox, mount, card, cardHead, table, kv, checkView } from "/static/js/ui.js";
+import { empty, errorBox, mount, card, cardHead, table, kv, checkView, button, act, can, needRole } from "/static/js/ui.js";
 import { evidenceViewer, highlight } from "/static/js/overlay.js";
 
 const root = document.getElementById("root");
@@ -31,6 +31,20 @@ function checksTable(r) {
   ], r.tools, { empty: empty("This result has no check results.", r.headline) });
 }
 
+// Lane TIDYA (OPS): "Keep these pictures" - the retention clean-up then never removes this result's pictures
+// (technician and above, audited evidence.pin / evidence.unpin). r.pinned is null when the station cannot tell.
+function keepButton(r) {
+  if (r.pinned === null || r.pinned === undefined || !r.images.length) return null;
+  const label = r.pinned ? "Kept: allow clean-up" : "Keep these pictures";
+  return button(label, async (e, b) => {
+    const res = await act(b, () => api("POST", "/api/ops/retention/pin", { inspection_id: r.id, pinned: !r.pinned }),
+      r.pinned ? "The clean-up may remove these pictures again after the retention time" : "Kept: the clean-up will not remove these pictures");
+    if (res) { r.pinned = !!res.pinned; render(r); }
+  }, { disabled: !can("technician"), why: needRole("technician"),
+    title: r.pinned ? "These pictures are kept forever. Click to let the retention clean-up remove them when they are old." :
+      "Keep these pictures forever: the retention clean-up (Health page) will not remove them." });
+}
+
 function render(r) {
   const images = r.images.length ? el("div", { class: "grid-2 collapse-md" }, r.images.map((i) => el("div", {},
     evidenceViewer(i, r.tools),
@@ -40,7 +54,7 @@ function render(r) {
   const timings = Object.entries(r.timings_ms || {}).map(([k, v]) => ({ k, v }));
   mount(root, el("div", { class: "stack" },
     header(r),
-    card("Evidence images", images),
+    card(cardHead("Evidence images", r.pinned ? el("span", { class: "badge s-info", title: "The retention clean-up skips these pictures" }, "kept") : null, keepButton(r)), images),
     card(cardHead("Checks", el("span", { class: "small muted" }, "hover a row to highlight it on the images")), checksTable(r)),
     el("div", { class: "grid-2 collapse-md" },
       card("Traceability", kv([
