@@ -625,6 +625,15 @@ function clearStatsButton(s) {
   }, { kind: "sm" });
 }
 
+// lane TUNE: "Set limits from good results" (engineer and above): its own page for this program revision - pick the
+// results of good parts (default: the last N in Test mode), preview old vs new limits, save a new DRAFT revision.
+function limitsButton(s) {
+  if (!s || s.program === null || s.program === undefined) return null;
+  const href = "/programs/" + s.program + "/limits?rev=" + encodeURIComponent(s.revision) + "&n=" + encodeURIComponent(Math.max(5, Math.min(200, s.count || 20)));
+  if (!can("engineer")) return button("Set limits from good results", () => {}, { kind: "sm", disabled: true, why: needRole("engineer") });
+  return button("Set limits from good results", () => { location.href = href; }, { kind: "sm" });
+}
+
 function subjectPicker(cur) {
   const tools = (stats && stats.tools) || [];
   const sel = el("select", { class: "rt-subj", "aria-label": "Tool to chart" }, tools.map((t) =>
@@ -661,7 +670,7 @@ function updateStatsTab() {
       el("tbody", {}, rows))),
     el("div", { class: "small faint st-win" }, winText(s) + ".  NG includes not evaluated.",
       helpTip("", "The window is the last N stored results of this program revision (challenge parts left out), counted from the last 'Clear statistics'. Sigma is the sample standard deviation. Clearing never deletes results or pictures.")),
-    el("div", { class: "st-clear" }, clearStatsButton(s)));
+    el("div", { class: "st-clear" }, clearStatsButton(s), limitsButton(s)));
 }
 
 // ---- SVG charts (no library): plain elements, colours from the theme (run.css), redrawn once per new answer.

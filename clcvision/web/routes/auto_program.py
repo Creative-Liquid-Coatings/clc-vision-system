@@ -70,6 +70,9 @@ class BuildBody(BaseModel):
     capture_id: str
     serial: str | None = None
     name: str = ""
+    # lane TUNE: rounds of pictures of the good part (every close-up and the overview, back to the overview pose in
+    # between); the limits are set from the spread of all rounds (inspect/auto_limits.py). The wizard offers 3-20.
+    rounds: int = Field(default=5, ge=1, le=20)
 
 
 class SaveBody(BaseModel):
@@ -79,6 +82,9 @@ class SaveBody(BaseModel):
     # lane CADFIX: build an existing number again. Its latest revision must be a draft (nothing of it approved): the
     # new build replaces that draft revision in place (a new revision only follows an approved one - save_draft)
     revise: bool = False
+    # lane TUNE: checks switched off in the Review step (None = the build's own suggestion: checks that were not OK on
+    # a good round); checks that follow them (fixture) and close-ups with no check left go too
+    off: list[str] | None = None
 
 
 def _store(request: Request):
@@ -142,6 +148,19 @@ def _camera(request: Request, meta: dict[str, Any], serial: str | None):
     if not ctl.ranges().get("zoom"):
         return serial, None, None, None
     return serial, ctl, svc.model(serial, ctl), home
+
+
+def _fresh_overview(ctx: Any, serial: str, ctl: Any) -> np.ndarray | None:
+    """A new overview picture of the camera (lane TUNE rounds for a fixed camera): None when it gives none."""
+    try:
+        frame = ctl.grab() if ctl is not None else ctx.fleet.snapshot(serial)
+    except Exception:  # noqa: BLE001 - no picture: fewer rounds, said in the report
+        return None
+    img = getattr(frame, "image", None)
+    if img is None or getattr(img, "size", 0) == 0:
+        return None
+    img = np.ascontiguousarray(img)
+    return cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) if img.ndim == 2 else img
 
 
 # ------------------------------------------------------------------------------------------------ page + reads
@@ -384,14 +403,18 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
 
     def run(jc: Any) -> dict[str, Any]:
         from ...inspect.auto_build import build_program
-        from ...inspect.auto_capture import capture_shots
+        from ...inspect.auto_capture import capture_rounds
         t0 = time.perf_counter()
+        rounds = int(body.rounds)
         overview = st.image(cid)
         if overview.ndim == 2:
             overview = cv2.cvtColor(overview, cv2.COLOR_GRAY2BGR)
         shots: dict[str, np.ndarray] = {}
         shot_caps: dict[str, str] = {}
         cap: dict[str, Any] = {"shots": [], "elapsed_s": 0.0}
+        # lane TUNE: rounds 2..N of the good part (role -> picture) and their capture ids (round -> role -> id)
+        extra: list[dict[str, np.ndarray]] = []
+        round_caps: dict[int, dict[str, str]] = {1: {"main": cid}}
         if ctl is not None and plan.get("shots"):
             svc = _ptz(request)
             guard = svc.job_guard(serial, jc)
@@ -400,23 +423,53 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
                 jc.check()
                 guard()
 
-            def on_shot(shot: dict[str, Any], img: np.ndarray, info: dict[str, Any]) -> None:
+            def on_shot(rnd: int, shot: dict[str, Any], img: np.ndarray, info: dict[str, Any]) -> None:
                 c = svc.save_capture(img, kind="frame", user=user["name"], serial=serial,
-                                     title=f"{shot['id']}: {', '.join(shot.get('names') or [])}", parent=cid,
+                                     title=f"{shot['id']}: {', '.join(shot.get('names') or [])}"
+                                           + (f" (round {rnd})" if rnd > 1 else ""), parent=cid,
                                      extra={"ptz_pose": {k: info["pose"].get(k) for k in ("pan", "tilt", "zoom", "focus")},
-                                            "auto_shot": shot["id"], "auto_sites": shot["sites"]},
+                                            "auto_shot": shot["id"], "auto_sites": shot["sites"], "auto_round": rnd},
                                      source={"job": jc.job_id})
-                shots[shot["id"]] = img
-                shot_caps[shot["id"]] = c["id"]
+                if rnd == 1:
+                    shots[shot["id"]] = img
+                    shot_caps[shot["id"]] = c["id"]
+                elif len(extra) >= rnd - 1:
+                    extra[rnd - 2][shot["id"]] = img
+                round_caps.setdefault(rnd, {})[shot["id"]] = c["id"]
                 jc.partial({"shot": shot["id"], "capture_id": c["id"], "names": shot.get("names"),
                             "sites": shot["sites"], "order": info["order"], "sharpness": info["sharpness"],
-                            "settle_ms": info["settle_ms"], "elapsed_ms": info["elapsed_ms"]})
+                            "settle_ms": info["settle_ms"], "elapsed_ms": info["elapsed_ms"], "round": rnd,
+                            "rounds": rounds})
+
+            def on_overview(rnd: int, img: np.ndarray, info: dict[str, Any]) -> None:
+                c = svc.save_capture(img, kind="frame", user=user["name"], serial=serial,
+                                     title=f"Overview (round {rnd})", parent=cid,
+                                     extra={"ptz_pose": {k: info["pose"].get(k) for k in ("pan", "tilt", "zoom", "focus")},
+                                            "auto_round": rnd},
+                                     source={"job": jc.job_id})
+                extra.append({"main": img})
+                round_caps.setdefault(rnd, {})["main"] = c["id"]
+                jc.partial({"overview": True, "capture_id": c["id"], "round": rnd, "rounds": rounds,
+                            "sharpness": info.get("sharpness"), "settle_ms": info.get("settle_ms")})
 
             def progress(f: float, text: str) -> None:
                 jc.progress(0.02 + 0.6 * f, text)
 
-            cap = capture_shots(ctl, plan, check=check, on_shot=on_shot, progress=progress,
-                                focus=plan.get("focus", "auto"))
+            cap = capture_rounds(ctl, plan, home=home, rounds=rounds, check=check, on_shot=on_shot,
+                                 on_overview=on_overview, progress=progress, focus=plan.get("focus", "auto"))
+        elif rounds > 1 and serial:
+            # fixed camera (or a plan without close-ups): rounds of fresh overview pictures of the same good part
+            for rnd in range(2, rounds + 1):
+                jc.check()
+                jc.progress(0.02 + 0.6 * (rnd - 1) / rounds, f"Round {rnd} of {rounds}: overview picture")
+                img = _fresh_overview(ctx, serial, ctl)
+                if img is None:
+                    break
+                c = st.create(img, kind="frame", user=user["name"], source={"camera": serial, "kind": "frame"},
+                              parent=cid, title=f"Overview (round {rnd})", extra={"auto_round": rnd})
+                extra.append({"main": img})
+                round_caps[rnd] = {"main": c["id"]}
+                jc.partial({"overview": True, "capture_id": c["id"], "round": rnd, "rounds": rounds})
         jc.check()
         jc.progress(0.65, "Teaching the checks on the close-ups")
         twin = next((a["part_number"] for a in ident.get("alternatives") or [] if a["part_number"] !=
@@ -435,7 +488,8 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
                                          source=f"picture {cid}",
                                          shot_focus={s["id"]: s.get("focus") for s in cap["shots"]},
                                          focus_overshoot=int(getattr(ptz_model, "backlash_focus", 0) or 0)
-                                         if ptz_model is not None else 0)
+                                         if ptz_model is not None else 0,
+                                         rounds=[e for e in extra if e] or None)
         except ValueError as exc:
             raise ServiceError("build-failed", str(exc), "Check the part is in view and identified, then retry.") \
                 from exc
@@ -446,21 +500,30 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
                        "shots": [{k: v for k, v in s.items() if k != "image"} | {"capture_id": shot_caps.get(s["id"])}
                                  for s in cap["shots"]],
                        "estimate_s": plan.get("estimate_s"), "seconds": round(time.perf_counter() - t0, 2),
-                       "name": name, "camera": serial})
+                       "name": name, "camera": serial, "rounds_requested": rounds,
+                       "round_captures": {str(k): v for k, v in sorted(round_caps.items())}})
+        if rounds > 1 and report.get("rounds", 1) < rounds:
+            report["notes"].append(f"Only {report.get('rounds', 1)} of {rounds} rounds could be taken "
+                                   + ("(no camera for this picture)." if not serial else "(the camera gave no picture)."))
         st.save_json(cid, PROGRAM, prog.model_dump(mode="json"))
         st.save_json(cid, BUILD, report)
         jc.progress(1.0, "Draft ready")
+        tune = report.get("tune") or {}
         return {"capture_id": cid, "verification": report["verification"]["total"], "tools": len(prog.tools),
                 "roles": len(prog.cameras), "dropped": len(report["dropped"]), "seconds": report["seconds"],
-                "capture_s": cap.get("elapsed_s")}
+                "capture_s": cap.get("elapsed_s"), "rounds": report.get("rounds", 1),
+                "unstable": len(tune.get("unstable") or []), "ok_rounds": tune.get("ok_rounds")}
 
-    params = {"capture_id": cid, "camera": serial, "shots": len(plan.get("shots") or [])}
+    params = {"capture_id": cid, "camera": serial, "shots": len(plan.get("shots") or []), "rounds": int(body.rounds)}
     if ctl is not None and plan.get("shots"):
         job = _ptz(request).submit("auto-build", serial, run, user=user["name"], params=params)
     else:
         job = get_jobs(ctx).submit("auto-build", run, user=user["name"], params=params)
     _audit(ctx, "auto.build_start", user["name"], params)
-    return {"job_id": job.id, "estimate_s": plan.get("estimate_s")}
+    est = plan.get("estimate_s")
+    return {"job_id": job.id, "estimate_s": est, "rounds": int(body.rounds),
+            "estimate_all_s": round(float(est) * int(body.rounds) + 3.0 * (int(body.rounds) - 1), 1)
+            if isinstance(est, (int, float)) else None}
 
 
 # ------------------------------------------------------------------------------------------------ save
@@ -475,6 +538,14 @@ def auto_save(body: SaveBody, request: Request) -> dict[str, Any]:
         raise ServiceError("not-built", "There is no built draft for this picture yet.", "Run step 4 first.")
     from ...model.program import Program
     from .studio import _next_number, _revisions, program_problems
+    build = st.load_json(body.capture_id, BUILD) or {}
+    # lane TUNE: the checks switched off in the Review step (default: the build's own suggestion)
+    off = body.off if body.off is not None else list((build.get("tune") or {}).get("off_default") or [])
+    left_out: list[str] = []
+    if off:
+        from ...inspect.auto_build import leave_out
+        cut, left_out = leave_out(Program.model_validate(raw), off)
+        raw = cut.model_dump(mode="json")
     number = body.number or _next_number(ctx)
     revs = _revisions(ctx, number) if body.number else []
     if revs and not body.revise:
@@ -496,12 +567,12 @@ def auto_save(body: SaveBody, request: Request) -> dict[str, Any]:
         raise ServiceError("program-invalid", "; ".join(errors), "Report this: the generated draft is not valid.")
     saved = ctx.programs.save_draft(prog, user["name"])
     num, rev = int(getattr(saved, "number", number)), int(getattr(saved, "revision", 1))
-    build = st.load_json(body.capture_id, BUILD) or {}
     _audit(ctx, "auto.save_program", user["name"],
            {"capture_id": body.capture_id, "number": num, "revision": rev, "replaced_draft": bool(revs),
+            "rounds": build.get("rounds", 1), "left_out": left_out,
             "tools": [t.id for t in prog.tools],
             "aimed_shots": [c.role for c in prog.cameras if c.aim is not None],
             "verification": (build.get("verification") or {}).get("total")})
     st.update(body.capture_id, extra={"program": {"number": num, "revision": rev}})
     return {"number": num, "revision": rev, "name": prog.name, "url": f"/programs/{num}/studio?rev={rev}",
-            "state": "draft"}
+            "state": "draft", "left_out": left_out}

@@ -50,7 +50,8 @@ class ProgramService(Protocol):
     def list(self) -> list[Program]: ...                                   # latest revision of each number
     def revisions(self, number: int) -> list[Program]: ...
     def get(self, number: int, revision: int | None = None) -> Program: ...   # None = active, else latest
-    def save_draft(self, program: Program, user: str) -> Program: ...     # editing a non-draft creates revision+1
+    def save_draft(self, program: Program, user: str, *, new_revision: bool = False) -> Program: ...
+    # editing a non-draft creates revision+1; new_revision=True always creates latest+1 as a draft (lane TUNE)
     def verify(self, number: int, revision: int, user: str) -> dict[str, Any]: ...  # regression on its image sets
     def approve(self, number: int, revision: int, user: str) -> Program: ...   # approver must not be the author
     def activate(self, number: int, revision: int, user: str) -> Program: ...

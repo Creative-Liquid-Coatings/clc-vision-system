@@ -94,7 +94,10 @@ class ProgramServiceImpl:
                 "reason": "" if ok else "content does not match the approved hash"}
 
     # ------------------------------------------------------------------ edits
-    def save_draft(self, program: Program, user: str) -> Program:
+    def save_draft(self, program: Program, user: str, *, new_revision: bool = False) -> Program:
+        """Save a draft. new_revision=True (lane TUNE "Set limits from good results") always creates latest + 1 as a
+        new draft authored by the saving user, also when the latest revision is itself a draft: the revision it was
+        based on stays untouched. Approval rules are unchanged (verify + approve by someone else)."""
         user = _user(user)
         number = int(program.number)
         if not 0 <= number <= MAX_PROGRAM_NUMBER:
@@ -113,6 +116,10 @@ class ProgramServiceImpl:
             if latest is None:
                 new = program.model_copy(update={**clear, "revision": 1, "author": user}, deep=True)
                 editors, event = [user], "program.create"
+            elif new_revision:
+                new = program.model_copy(update={**clear, "revision": latest.revision + 1, "author": user},
+                                         deep=True)
+                editors, event = [user], "program.new_revision"
             elif target is not None and target.state == "draft":
                 meta = self._store.program_meta(number, target.revision) or {}
                 editors = list(dict.fromkeys([*meta.get("editors", []), user]))

@@ -306,11 +306,11 @@ class FakePrograms:
                 raise KeyError(f"program {number} r{revision}")
             return revs[revision]
 
-    def save_draft(self, program: Program, user: str) -> Program:
+    def save_draft(self, program: Program, user: str, *, new_revision: bool = False) -> Program:
         with self._lock:
             revs = self._revs.setdefault(program.number, {})
             current = revs.get(program.revision)
-            rev = program.revision if current is not None and current.state == "draft" else max(revs, default=0) + 1
+            rev = program.revision if current is not None and current.state == "draft" and not new_revision                 else max(revs, default=0) + 1
             saved = program.model_copy(update={"revision": rev, "state": "draft", "author": user, "approved_by": None, "approved_at": None})
             revs[rev] = saved
             self._audit.log("program.save_draft", user, {"number": saved.number, "revision": rev})
