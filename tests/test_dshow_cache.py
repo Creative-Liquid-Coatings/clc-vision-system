@@ -360,7 +360,7 @@ def test_forget_and_idle_release(world, monkeypatch):
     assert world.binds == 2
     dshow.get_controls(OTHER)                   # a device whose filter has no control interfaces: still cached
     monkeypatch.setattr(dshow, "IDLE_S", 0.0)
-    time.sleep(0.01)
+    time.sleep(0.05)                            # more than the monotonic clock's tick (15.6 ms on Windows)
     dshow.get_controls(PATH)                    # sweeps every other idle device
     assert OTHER.lower() not in dshow._devices and PATH.lower() in dshow._devices
 
