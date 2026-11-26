@@ -359,10 +359,16 @@ def make_program_route(body: MakeProgramBody, request: Request) -> dict[str, Any
         raise ServiceError("program-exists", f"No.{int(number):03d} already exists.",
                            "Leave the number empty to take the next free one, or pick another number.")
     image = get_captures(ctx).image(body.capture_id)
+    from ...fleet.imaging import read_camera_imaging    # lane PIN: the camera's picture settings go into the program
+    try:
+        cam_serial = (get_captures(ctx).meta(body.capture_id).get("source") or {}).get("camera")
+    except Exception:  # noqa: BLE001 - an imported picture: no camera
+        cam_serial = None
+    imaging = read_camera_imaging(getattr(ctx, "fleet", None), cam_serial) if cam_serial else {}
     try:
         prog, report = make_program(pm, np.asarray(image), features=body.feature_ids, name=body.name.strip(),
                                     number=number, part_numbers=body.part_numbers, author=user["name"],
-                                    capture_id=body.capture_id)
+                                    capture_id=body.capture_id, imaging=imaging, imaging_camera=cam_serial)
     except AutoProgramError as exc:
         raise ServiceError("nothing-to-build", str(exc), "Accept at least one feature, then try again.") from exc
     errors, warnings = program_problems(prog)

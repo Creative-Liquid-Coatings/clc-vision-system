@@ -246,7 +246,9 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                   label_content: str | None = None, part_mask: np.ndarray | None = None,
                   source: str = "", shot_focus: dict[str, float | None] | None = None,
                   focus_overshoot: int = 0,
-                  rounds: list[dict[str, np.ndarray]] | None = None) -> tuple[Program, dict[str, Any]]:
+                  rounds: list[dict[str, np.ndarray]] | None = None,
+                  imaging: dict[str, Any] | None = None,
+                  imaging_camera: str | None = None) -> tuple[Program, dict[str, Any]]:
     """The draft program and a report (per-site rows for the Review step, dropped tools, verification run).
 
     rounds (lane TUNE): the pictures of rounds 2..N of the same good part (role -> image; "main" = that round's
@@ -489,7 +491,22 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                    "hand_check": hand_check(ident, label_texts, hands)})
     if report["hand_check"].get("agrees") is False:
         notes.append(report["hand_check"]["text"])
+    # lane PIN: the camera's full imaging state the pictures were taken with (exposure, gain, white balance, ...),
+    # for the main role and every close-up role of the same camera - the station writes and keeps exactly these
+    prog, report["imaging"] = pin_imaging(prog, MAIN, imaging, source="one-click builder", serial=imaging_camera)
+    if not report["imaging"]["keys"]:
+        notes.append("The camera's picture settings (exposure, gain, white balance) could not be read: the program "
+                     "uses the camera's station default. Rebuild with the camera connected to pin them.")
     return prog, report
+
+
+def pin_imaging(prog: Program, role: str, imaging: dict[str, Any] | None, *, source: str,
+                serial: str | None) -> tuple[Program, dict[str, Any]]:
+    """prog with imaging recorded for role and its aimed roles (fleet/imaging.py), and what was recorded."""
+    from ..fleet.imaging import pin_program, pinned_roles
+    imaging = dict(imaging or {})
+    out = pin_program(prog, role, imaging, source=source, serial=serial) if imaging else prog
+    return out, {"keys": sorted(imaging), "values": imaging, "roles": sorted(pinned_roles(out)), "camera": serial}
 
 
 def hand_check(ident: dict[str, Any], texts: list[str], hands: dict[str, str]) -> dict[str, Any]:

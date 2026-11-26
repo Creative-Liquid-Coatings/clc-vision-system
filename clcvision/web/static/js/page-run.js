@@ -169,8 +169,30 @@ function reasonStrip(kind, chip, title, reasons, alert) {
   return d;
 }
 
+// lane PIN: something outside the station (another program on this PC, a camera app) changed the camera's exposure,
+// gain, white balance ... and the station put its settings back before the inspection. Shown once: until OK is pressed
+// on this screen (remembered per browser), then only the audit log keeps it.
+const NOTICE_SEEN = "clcv.run.cameraNotice";
+let lastBanners = null;
+function noticeKey(n) { return n ? String(n.at || "") + "#" + String(n.id || "") : ""; }
+function noticeSeen() { try { return localStorage.getItem(NOTICE_SEEN) || ""; } catch (e) { return ""; } }
+function cameraNoticeStrip(st) {
+  const n = st.camera_notice;
+  if (!n || !n.text || noticeSeen() === noticeKey(n)) return null;
+  const detail = Object.entries(n.changes || {}).map(([k, v]) => k + ": station " + v[0] + ", found " + v[1]).join("\n");
+  const ok = button("OK", () => {
+    try { localStorage.setItem(NOTICE_SEEN, noticeKey(n)); } catch (e) { /* private mode: shown until reload */ }
+    if (lastBanners) { changed("banners", ""); updateBanners(...lastBanners); }
+  });
+  return el("div", { class: "run-strip " + (n.restored ? "info" : "warn"), role: "status" },
+    el("span", { class: "rs-chip" }, "CAMERA"),
+    el("span", { class: "rs-txt", title: n.text + (detail ? "\n" + detail : "") + (n.at ? "\n" + fmtTime(n.at) : "") }, n.text), ok);
+}
+
 function banners(st, ch) {
   const out = [];
+  const note = cameraNoticeStrip(st);
+  if (note) out.push(note);
   // a bound camera another program on this PC holds: its name and what to do (HD Camera + the old app, 2026-11-25)
   // (the station's own not-ready reasons say it too since lane FIX: then the reasons strip below carries it alone)
   const said = new Set((st.not_ready || []).map((x) => x.text));
@@ -218,7 +240,9 @@ function nextStep(st) {
 }
 
 function updateBanners(st, ch) {
-  const key = JSON.stringify([st.trial || null, st.not_ready || [], st.state, st.mode, !!st.active_program, ch || null, can("technician")]);
+  lastBanners = [st, ch];
+  const key = JSON.stringify([st.trial || null, st.not_ready || [], st.state, st.mode, !!st.active_program, ch || null, can("technician"),
+    noticeKey(st.camera_notice), noticeSeen()]);
   if (!changed("banners", key)) return;
   mount($("run-banners"), ...banners(st, ch), nextStep(st));
 }

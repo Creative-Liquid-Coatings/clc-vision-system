@@ -184,7 +184,8 @@ def _results(prog: Program, img: dict[str, np.ndarray]) -> tuple[Any, dict[str, 
 # ------------------------------------------------------------------------------------------------ build
 def make_program(pm: dict[str, Any], image: np.ndarray, *, features: list[str] | None = None, name: str,
                  number: int, part_numbers: list[str] | None = None, author: str = "",
-                 capture_id: str | None = None) -> tuple[Program, dict[str, Any]]:
+                 capture_id: str | None = None, imaging: dict[str, Any] | None = None,
+                 imaging_camera: str | None = None) -> tuple[Program, dict[str, Any]]:
     img = {ROLE: to_bgr8(image) if image.ndim == 3 else image}
     h, w = image.shape[:2]
     by_id = {f["id"]: f for f in pm.get("features", [])}
@@ -367,6 +368,13 @@ def make_program(pm: dict[str, Any], image: np.ndarray, *, features: list[str] |
     report.update({"origin": origin, "notes": notes, "dropped": dropped, "unit": unit, "box": list(box),
                    "tools": [{"id": t.id, "type": t.type, "name": t.name, "from": origin.get(t.id),
                               "enabled": t.enabled, "notes": notes_of.get(t.id, "")} for t in prog.tools]})
+    # lane PIN: the camera's full imaging state (exposure, gain, white balance, ...) - the station writes and keeps it
+    if imaging:
+        from ..fleet.imaging import pin_program
+        prog = pin_program(prog, ROLE, dict(imaging), source="Make program", serial=imaging_camera)
+        notes.append(f"Camera picture settings recorded from {imaging_camera or 'the camera'} "
+                     f"({', '.join(sorted(imaging))}): the station keeps them before every inspection.")
+    report["imaging"] = {"keys": sorted(imaging or {}), "values": dict(imaging or {}), "camera": imaging_camera}
     return prog, report
 
 

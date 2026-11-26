@@ -133,14 +133,19 @@ def test_station_default_of_an_open_camera_is_taken_at_once_and_survives_a_resta
     assert raw is None or "station_default" in json.dumps(raw)
 
 
-def test_a_camera_bound_before_this_version_gets_no_default_from_possibly_leaked_settings(env):
+def test_a_camera_bound_before_this_version_gets_its_default_at_its_first_open_before_any_write(env):
+    # lane PIN (was: no default at all once a program had written to the camera - the live HD Camera then had none
+    # and a program without imaging settings judged whatever another program had left on it). Same intent: the
+    # default is the camera's own state at its first open, taken before this station writes any program setting.
     env.fleet.bind(STATION, "main", "CAM-A", "eng")
     rec = env.fleet._state.cameras["CAM-A"]
     rec.station_default = None                                        # as in an older fleet.json
     rec.last_profile = {"ok": True, "imaging_class": "p12"}           # a program already wrote to this camera
     env.fleet.apply_profile(STATION, "main", profile(P2))
-    assert env.fleet.station_default("CAM-A") is None
-    assert env.fleet.station_default_profile(STATION, "main") is None
+    view = env.fleet.station_default("CAM-A")
+    assert view is not None and view["source"] == "first open" and view["made"] == "automatic"
+    assert view["features"]["ExposureTime"] == 5000.0                 # the camera's own value, not P2's
+    assert env.fleet.station_default_profile(STATION, "main") is not None
 
 
 def test_save_as_station_default_takes_the_current_settings(env):
