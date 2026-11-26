@@ -597,6 +597,27 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
         got = fn() if budget_s is None else fn(float(budget_s))
         return dict(got) if isinstance(got, dict) else None
 
+    def resettle_imaging(self, station: str, role: str, budget_s: float | None = None) -> dict[str, Any] | None:
+        """Lane PIN3: settle_imaging gave up - write the station's values again (and, when the camera already had them,
+        make it show its previous values and these once more) and wait again, once, before the station gives up on the
+        picture (the handle's resettle_imaging). The writes hold the camera's lock; the waits do not. None for handles
+        without it (no wait was needed in the first place) or when nothing is waiting."""
+        binding = self._require_binding(station, role)
+        with self._lock:
+            handle = self._handles.get(binding.serial)
+        fn = getattr(handle, "resettle_imaging", None) if handle is not None else None
+        if not callable(fn) or getattr(handle, "closed", False):
+            return None
+
+        def guard() -> Any:
+            return self._serial_lock(binding.serial)
+        try:
+            got = fn(guard=guard) if budget_s is None else fn(float(budget_s), guard=guard)
+        except Exception:  # noqa: BLE001 - the first settle's reason stands
+            log.warning("camera %s: settings written again but not settled", binding.serial, exc_info=True)
+            return None
+        return dict(got) if isinstance(got, dict) else None
+
     def close_all(self) -> None:
         with self._lock:
             handles = list(self._handles.items())

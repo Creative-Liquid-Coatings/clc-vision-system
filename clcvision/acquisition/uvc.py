@@ -49,6 +49,7 @@ grab() uses VideoCapture.read(), which DirectShow cannot interrupt: timeout_ms i
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import logging
@@ -60,6 +61,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import cv2
+import numpy as np
 
 from ..model.camera import CameraIdentity, CameraInfo, CameraProfile, DriverInfo, IdentityStrength
 from .base import AppliedSettings, Frame, FrameStatus
@@ -92,6 +94,15 @@ SETTLE_KEYS = frozenset({"ExposureAuto", "ExposureTime", "GainAuto", "Gain", "Ba
 """Controls whose change shows in the picture's level or colour: the station waits for a picture made with them."""
 SETTLE_BUDGET_S = 1.5           # the longest wait for a settled picture after a settings write
 SETTLE_TOLERANCE = 0.04         # two frames in a row within 4 % (at least 1 grey level) = settled
+# lane PIN3: gain, brightness and white balance writes are checked for the way they move the picture too (exposure:
+# PIN2's rule). Only a change of at least DIRECTION_STEP of the control's range with the automatic modes off counts.
+DIRECTION_STEP = 0.10           # share of the control's range a gain / brightness / white-balance change must have
+LEVEL_NUDGE = 0.02              # ... then the picture level moves at least this much (log2, ~1.4 %; >= 1 grey level)
+TINT_NUDGE = 0.02               # ... a white-balance change moves log2(red / blue) at least this much
+WB_WARMER_WITH_HIGHER_K = True  # a higher white-balance temperature makes the picture warmer (more red, less blue)
+RETRY_LEG_S = 0.6               # resettle_imaging: the longest wait for each leg of the proof write
+SAME_SCENE_CORR = 0.95          # two frames' 32x18 thumbnails correlate this well: the same view (only the level differs)
+_DIR_AUTOS = ("ExposureAuto", "GainAuto", "BalanceWhiteAuto")
 
 
 log = logging.getLogger(__name__)
@@ -374,6 +385,8 @@ class UVCStreamHandle:
         self._stream_t0 = time.monotonic()           # when the stream last (re)started, and the frame count then
         self._stream_seq0 = 0
         self._levels: list[tuple[int, float]] = []   # (arrival time_ns, mean level) of the last frames (lane PIN2)
+        self._tints: list[tuple[int, float]] = []    # (arrival time_ns, log2 red / blue) of the same frames (lane PIN3)
+        self._thumbs: list[tuple[int, Any]] = []     # (arrival time_ns, 32x18 grey thumbnail): did the view move?
         self._level_max = 255.0
         self._pending: dict[str, Any] | None = None  # a picture-changing write not yet seen settled in the frames
         self._start_reader()
@@ -405,11 +418,15 @@ class UVCStreamHandle:
                 ok, image = False, None
                 self._error = f"{type(exc).__name__}: {exc}"
             if ok and image is not None and getattr(image, "size", 0):
-                level = _level(image)
+                level, tint, thumb = _frame_stats(image)
                 with self._cond:
                     self._img, self._img_ns, self._seq = image, time.time_ns(), self._seq + 1
                     self._levels.append((self._img_ns, level))
                     del self._levels[:-120]
+                    self._tints.append((self._img_ns, tint))
+                    del self._tints[:-120]
+                    self._thumbs.append((self._img_ns, thumb))
+                    del self._thumbs[:-120]
                     if getattr(image, "dtype", None) is not None and image.dtype.itemsize > 1:
                         self._level_max = 65535.0
                     self._arrivals.append(time.monotonic())
@@ -801,7 +818,10 @@ class UVCStreamHandle:
             if pend is None:
                 prior = [lv for ts, lv in self._levels if ts <= t0_ns]
                 pend = self._pending = {"t0_ns": t0_ns, "level_before": prior[-1] if prior else None, "changes": {},
-                                        "exposure_before": None}
+                                        "exposure_before": None, "spans": {},
+                                        "auto_before": {a: (old or {}).get(a) for a in _DIR_AUTOS},
+                                        "thumb_before": next((th for ts, th in reversed(self._thumbs)
+                                                              if ts <= t0_ns), None)}
             if "ExposureTime" in changed and "ExposureTime" not in pend["changes"] and old \
                     and str(old.get("ExposureAuto", "Off")) == "Off" and old.get("ExposureTime"):
                 pend["exposure_before"] = float(old["ExposureTime"])     # the exposure the old frames were made with
@@ -814,12 +834,29 @@ class UVCStreamHandle:
             pend["exposure_us"] = float(exp) if exp is not None else pend.get("exposure_us")
             pend["exposure_manual"] = not auto
             pend["expect"] = True        # ask for the move a new exposure makes (settle_imaging decides if it can)
+            for k in changed:            # lane PIN3: the control's range (a gain / brightness / WB step is judged by it)
+                c = (before or {}).get(k) or (after or {}).get(k) or {}
+                try:
+                    span = float(c.get("max")) - float(c.get("min"))
+                except (TypeError, ValueError):
+                    span = 0.0
+                if span > 0:
+                    pend["spans"][k] = span
+            was_auto = pend.get("auto_after") or {}
+            pend["auto_after"] = {a: new.get(a, ctl.get(a, was_auto.get(a))) for a in _DIR_AUTOS}
 
     def settle_imaging(self, budget_s: float = SETTLE_BUDGET_S) -> dict[str, Any] | None:
         """After a write that changed the picture: wait until the frames are made with it. None when nothing was
         written since the last settled picture (no wait at all). Otherwise {"settled", "waited_ms", "frames",
-        "levels", "level_before", "changes": {key: [before, after, write time_ns]}, "why"}; not settled within
-        budget_s (longer only while the stream itself is still starting) -> settled False with the reason."""
+        "levels", "level_before", "changes": {key: [before, after, write time_ns]}, "why", "settled_ns", "checked"};
+        not settled within budget_s (longer only while the stream itself is still starting) -> settled False with the
+        reason. settled_ns: arrival time of the first frame of the settled pair - frames from then on are made with
+        the new settings (lane PIN3: an aimed shot takes a newer picture when the one it holds is older).
+
+        Lane PIN3: besides exposure (PIN2), a gain or brightness change of at least DIRECTION_STEP of the control's range
+        must move the picture level its way (with the exposure manual), and a white-balance change the red / blue
+        balance (warmer with a higher temperature, automatic white balance off); changes that pull the level opposite
+        ways are judged for steadiness only."""
         with self._cond:
             pend = self._pending
         if pend is None:
@@ -829,27 +866,48 @@ class UVCStreamHandle:
         period_ns = int(1e9 / max(1.0, float(fps)))
         not_before = int(pend["t_ns"]) + int(float(pend.get("exposure_us") or 0.0) * 1000.0) + 2 * period_ns
         deadline = t0 + float(budget_s)
-        exp_after = pend.get("exposure_us") if pend.get("exposure_manual") else None
         since = int(pend["t0_ns"]) - 500_000_000
         ref: float | None = None
+        what = ""
+        tint_expect: float | None = None
+        tint_ref: float | None = None
+        fresh: list[tuple[int, float]] = []
+        tints: dict[int, float] = {}
         with self._cond:
             if self._seq - self._stream_seq0 < self.FRESH_FRAMES and t0 < self._stream_t0 + self.STARTING_WAIT_S:
                 deadline = max(deadline, self._stream_t0 + self.STARTING_WAIT_S)   # a stream (re)starting: grab's rule
             while True:
-                fresh = [lv for ts, lv in self._levels if ts >= not_before]
-                expect = None
-                if pend.get("expect") and pend.get("exposure_before") and exp_after:
-                    # the old picture's level: the darkest (brighter exposure) or brightest frame from just before the
-                    # write on, without the two being judged - an outside change that reached the frames only after
-                    # the station's write is seen too
-                    around = [lv for ts, lv in self._levels if ts >= since and lv == lv][:-2]
-                    if around:
-                        up = float(exp_after) > float(pend["exposure_before"])
-                        ref = min(around) if up else max(around)
-                    else:
+                fresh = [(ts, lv) for ts, lv in self._levels if ts >= not_before]
+                tints = dict(self._tints)
+                expect = tint_expect = None
+                moving, applied_ns, why_ev = False, None, ""
+                if pend.get("expect"):
+                    # the old picture: the darkest (brighter expected) or brightest frame from just before the write
+                    # on, without the two being judged - an outside change that reached the frames only after the
+                    # station's write is seen too
+                    around = [(ts, lv) for ts, lv in self._levels if ts >= since and lv == lv][:-2]
+                    expect, ref, what = _level_expectation(pend, [lv for _, lv in around], self._level_max)
+                    if ref is None:
                         ref = pend.get("level_before")
-                    expect = _expected_move(ref, pend["exposure_before"], exp_after, self._level_max)
-                ok, why = _settled(fresh, expect, ref)
+                    tint_expect, tint_ref = _tint_expectation(pend, [tints.get(ts) for ts, _ in around], ref)
+                    if (expect is not None or tint_expect is not None) and _scene_moved(
+                            pend.get("thumb_before"), [th for ts, th in self._thumbs if ts >= since]):
+                        # lane PIN3: the view moved meanwhile (an aimed shot, the return home) - the level before is
+                        # another picture. The camera must be seen applying it: two frames of one view, the later
+                        # one moved the way the write moves it (the PTZ head starts ~0.85 s after the command, the
+                        # imaging write shows within a few frames); the frames judged come after that one
+                        moving = True
+                        seq = self._frames_since(int(pend["t_ns"]) - 3 * period_ns, tints)
+                        applied_ns, why_ev = _evidence(pend, seq, int(pend["t_ns"]), self._level_max)
+                if moving and applied_ns is None:
+                    ok, why = False, why_ev
+                elif moving:
+                    fresh = [(ts, lv) for ts, lv in fresh if ts >= applied_ns]
+                    ok, why = _settled([lv for _, lv in fresh], None, None)
+                else:
+                    ok, why = _settled([lv for _, lv in fresh], expect, ref, what=what or "exposure",
+                                       tints=[tints.get(ts) for ts, _ in fresh], tint_expect=tint_expect,
+                                       tint_ref=tint_ref)
                 left = deadline - time.monotonic()
                 if ok or left <= 0 or self._closed:
                     break
@@ -858,11 +916,105 @@ class UVCStreamHandle:
                 self._pending = None
             elif not ok:
                 pend["expect"] = None      # the next trigger asks only for steady frames (never stuck on a guess)
+        checked = [w for w in (what.split(" and ") if what and what != "conflict" else [])]
+        if moving:
+            checked.append("view moved")
+        if tint_expect is not None:
+            checked.append("white balance")
+        last_tint = tints.get(fresh[-1][0]) if fresh else None
         return {"settled": ok, "waited_ms": round((time.monotonic() - t0) * 1000.0, 1), "frames": len(fresh),
-                "levels": [round(v, 1) for v in fresh[-4:]],
+                "levels": [round(v, 1) for _, v in fresh[-4:]],
                 "level_before": round(ref if ref is not None else (pend.get("level_before") or 0.0), 1),
                 "changes": {k: list(v) for k, v in pend["changes"].items()}, "why": why,
-                "exposure_us": pend.get("exposure_us")}
+                "exposure_us": pend.get("exposure_us"),
+                "settled_ns": int(fresh[-2][0]) if ok and len(fresh) >= 2 else None, "checked": checked,
+                "tint": round(last_tint, 3) if last_tint is not None and last_tint == last_tint else None,
+                "tint_before": round(tint_ref, 3) if tint_ref is not None else None}
+
+    def resettle_imaging(self, budget_s: float = SETTLE_BUDGET_S,
+                         guard: Callable[[], Any] | None = None) -> dict[str, Any] | None:
+        """Lane PIN3: one more try after settle_imaging gave up, before the station calls the picture NOT EVALUATED.
+
+        An outside write and the station's write within one frame of each other: either the outside write came just
+        after the station's (the camera has the outside value again: writing the station's values back is a real
+        change, waited for with the full rules), or no frame ever showed the outside value (the picture was right
+        all along, but nothing moved the way the rules ask). Then the camera must prove it applies the settings: the
+        values it had before are written (RETRY_LEG_S for the picture to move that way, never judged), the station's
+        values again (the picture must move back), and the frames after that are the ones judged. A camera that
+        shows neither (it never applies them) stays not settled. guard: a context manager around each write (the
+        fleet's per-camera lock). None when nothing is waiting to be settled or nothing is known to write."""
+        with self._cond:
+            pend = self._pending
+        if pend is None or self._closed:
+            return None
+        t0 = time.monotonic()
+        changes = {k: list(v) for k, v in pend["changes"].items()}
+        want = self._station_values(changes)
+        if not want:
+            return None
+        with self._cond:
+            if self._pending is pend:
+                self._pending = None          # the failed wait is over: what follows is measured afresh
+        self._rewrite(want, guard)
+        with self._cond:
+            again = self._pending
+        if again is not None:
+            got = self.settle_imaging(budget_s)
+            how = "written again (the camera had other values)"
+        else:
+            before = self._before_values(changes)
+            how = "the camera had the values: its previous ones and these written again"
+            if not before:
+                got = {"settled": False, "why": "the camera already had the new values and nothing showed them"}
+            else:
+                self._rewrite(before, guard)
+                leg = self.settle_imaging(min(RETRY_LEG_S, float(budget_s)))
+                self._rewrite(want, guard)                      # always back to the station's values
+                if not isinstance(leg, dict) or not leg.get("settled"):
+                    why = leg.get("why") if isinstance(leg, dict) else "the camera took no write"
+                    with self._cond:                           # the picture is not proven: keep the wait pending
+                        if self._pending is None:
+                            self._pending = {**pend, "expect": None}
+                    got = {"settled": False, "why": f"it did not show its previous settings either ({why})"}
+                else:
+                    got = self.settle_imaging(min(RETRY_LEG_S, float(budget_s))) or {
+                        "settled": False, "why": "the camera did not take the values written back"}
+        out = dict(got or {"settled": False, "why": "nothing to wait for"})
+        out.update(changes=changes, retry=how, waited_ms=round((time.monotonic() - t0) * 1000.0, 1))
+        return out
+
+    def _frames_since(self, t_ns: int, tints: Mapping[int, float]) -> list[tuple[int, float, Any, Any]]:
+        """(arrival time_ns, level, log2 red / blue, thumbnail) of the frames since t_ns (caller holds _cond)."""
+        thumbs = dict(self._thumbs)
+        return [(ts, lv, tints.get(ts), thumbs.get(ts)) for ts, lv in self._levels if ts >= t_ns and lv == lv]
+
+    def _station_values(self, changes: Mapping[str, Any]) -> dict[str, Any]:
+        """The values the station last wrote for these keys (and their automatic modes), as it remembers them."""
+        autos = {v: k for k, v in dshow.AUTO_FEATURE.items()}
+        keys = set(changes)
+        for k in list(keys):
+            if k in dshow.AUTO_FEATURE:
+                keys.add(dshow.AUTO_FEATURE[k])
+            if k in autos:
+                keys.add(autos[k])
+        return {k: self._ctl_features[k] for k in sorted(keys) if k in self._ctl_features}
+
+    @staticmethod
+    def _before_values(changes: Mapping[str, Any]) -> dict[str, Any]:
+        """The values the camera had before the station's write (a manual value under an automatic mode is left out:
+        writing it would switch the mode off)."""
+        before = {k: v[0] for k, v in changes.items() if v and v[0] is not None and k in CONTROL_FEATURES}
+        for manual, auto in dshow.AUTO_FEATURE.items():
+            if str(before.get(auto)) == "Continuous":
+                before.pop(manual, None)
+        return before
+
+    def _rewrite(self, values: Mapping[str, Any], guard: Callable[[], Any] | None) -> None:
+        with (guard() if guard is not None else contextlib.nullcontext()):
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError(f"camera handle {self.identity.serial} is closed")
+                self._write_controls(dict(values))
 
     def close(self) -> None:
         with self._lock:
@@ -887,6 +1039,164 @@ def _level(image: Any) -> float:
         return float("nan")
 
 
+def _frame_stats(image: Any) -> tuple[float, float, Any]:
+    """Mean level, log2(red / blue) and a 32x18 grey thumbnail of a frame from about 10 000 sampled pixels (lane
+    PIN3; ~0.1 ms for 1920x1080). The colour balance is NaN for a grey picture."""
+    try:
+        h, w = image.shape[:2]
+        step = max(1, int(math.sqrt(h * w / 10000.0)))
+        s = image[::step, ::step]
+        level = float(s.mean())
+        tint = float("nan")
+        grey = s
+        if s.ndim == 3 and s.shape[2] >= 3:
+            b, r = float(s[..., 0].mean()), float(s[..., 2].mean())
+            tint = math.log2((r + 1.0) / (b + 1.0))
+            grey = s.mean(axis=2)
+        elif s.ndim == 3:
+            grey = s[..., 0]
+        thumb = cv2.resize(np.asarray(grey, dtype=np.float32), (32, 18), interpolation=cv2.INTER_AREA)
+        return level, tint, thumb
+    except Exception:  # noqa: BLE001 - an odd frame: no level, never a reader failure
+        return float("nan"), float("nan"), None
+
+
+def _same_scene(a: Any, b: Any) -> bool:
+    """Two thumbnails show the same view (a level or colour change only): correlation >= SAME_SCENE_CORR. A picture
+    without structure (flat, or unknown) cannot tell: the same."""
+    if a is None or b is None:
+        return True
+    sa, sb = float(a.std()), float(b.std())
+    if sa < 0.5 or sb < 0.5:
+        return True
+    corr = float(((a - a.mean()) * (b - b.mean())).mean()) / (sa * sb)
+    return corr >= SAME_SCENE_CORR
+
+
+def _scene_moved(before: Any, thumbs: list[Any]) -> bool:
+    """The view changed since the write's frames before it (an aimed move, the return home)."""
+    if not thumbs:
+        return False
+    if not _same_scene(before, thumbs[-1]):
+        return True
+    return any(not _same_scene(a, b) for a, b in zip(thumbs, thumbs[1:]))
+
+
+def _evidence(pend: Mapping[str, Any], seq: list[tuple[int, float, Any, Any]], t_ns: int,
+              level_max: float) -> tuple[int | None, str]:
+    """While the view moved: the arrival time of the first frame seen applying the write - a frame arriving after the
+    write that, against one of the three frames before it showing the same view, moved the level (and the red / blue
+    balance for a white-balance change) the way the write moves it. (None, why) until seen."""
+    level_at = tint_at = None
+    level_needed = tint_needed = False
+    what = ""
+    for j in range(1, len(seq)):
+        tj, lj, cj, hj = seq[j]
+        if tj < t_ns:
+            continue
+        for i in range(max(0, j - 3), j):
+            ti, li, ci, hi = seq[i]
+            if not _same_scene(hi, hj) or not li:
+                continue
+            e, _, w = _level_expectation(pend, [li], level_max)
+            if e is not None:
+                level_needed, what = True, w
+                moved = math.log2(max(lj, 1e-6) / li)
+                if level_at is None and ((e > 0 and moved >= e) or (e < 0 and moved <= e)):
+                    level_at = tj
+            te, _ = _tint_expectation(pend, [ci], li)
+            if te is not None and cj is not None and cj == cj:
+                tint_needed = True
+                if tint_at is None and ((te > 0 and cj - ci >= te) or (te < 0 and cj - ci <= te)):
+                    tint_at = tj
+    if (level_needed and level_at is None) or (tint_needed and tint_at is None) or not (level_needed or tint_needed):
+        names = [n for n, need in ((what or "exposure", level_needed), ("white balance", tint_needed)) if need]
+        return None, ("the view moved and no picture was seen taking the new " + (" and ".join(names) or "settings")
+                      + " yet")
+    return max(t for t in (level_at, tint_at) if t is not None), ""
+
+
+def _step(pend: Mapping[str, Any], key: str) -> int:
+    """+1 / -1 when the pending write moved this control by at least DIRECTION_STEP of its range, else 0."""
+    ch = (pend.get("changes") or {}).get(key)
+    span = (pend.get("spans") or {}).get(key)
+    if not ch or not span:
+        return 0
+    try:
+        d = float(ch[1]) - float(ch[0])
+    except (TypeError, ValueError):
+        return 0
+    if abs(d) < DIRECTION_STEP * float(span):
+        return 0
+    return 1 if d > 0 else -1
+
+
+def _manual(pend: Mapping[str, Any], auto_key: str) -> bool:
+    """The automatic mode was off before and after the write (or the camera has none)."""
+    a, b = pend.get("auto_after") or {}, pend.get("auto_before") or {}
+    return str(a.get(auto_key) or "Off") != "Continuous" and str(b.get(auto_key) or "Off") != "Continuous"
+
+
+def _nudge(ref: float | None, sign: int, level_max: float) -> float | None:
+    """The least log2 level move asked for a gain / brightness change (no known factor): LEVEL_NUDGE, at least one
+    grey level, None when the picture has no room left that way."""
+    if not ref or ref != ref:
+        return None
+    if sign > 0:
+        room = math.log2(0.98 * level_max / max(ref, 1e-6))
+        need = max(LEVEL_NUDGE, math.log2((ref + 1.0) / max(ref, 1e-6)))
+    else:
+        room = math.log2(max(ref, 1e-6) / max(0.02 * level_max, 1.0))
+        need = max(LEVEL_NUDGE, math.log2(max(ref, 1e-6) / max(ref - 1.0, 1e-6)))
+    if room < 2.0 * need:
+        return None
+    return need if sign > 0 else -need
+
+
+def _level_expectation(pend: Mapping[str, Any], around: list[float],
+                       level_max: float) -> tuple[float | None, float | None, str]:
+    """(least signed log2 level move, the old picture's level it is measured from, what moves it) for the pending
+    write: exposure by its known factor (PIN2), gain and brightness by their sign (lane PIN3). Changes pulling the
+    level opposite ways: (None, None, "conflict") - steadiness only."""
+    signs: dict[str, int] = {}
+    exp_before = pend.get("exposure_before")
+    exp_after = pend.get("exposure_us") if pend.get("exposure_manual") else None
+    if exp_before and exp_after:
+        f = math.log2(float(exp_after) / float(exp_before))
+        if abs(f) >= 0.9:
+            signs["exposure"] = 1 if f > 0 else -1
+    if pend.get("exposure_manual"):        # an automatic exposure takes a gain / brightness step back
+        for key, name in (("Gain", "gain"), ("Brightness", "brightness")):
+            s = _step(pend, key)
+            if s and (key != "Gain" or _manual(pend, "GainAuto")):
+                signs[name] = s
+    if not signs:
+        return None, None, ""
+    if len(set(signs.values())) > 1:
+        return None, None, "conflict"
+    sign = next(iter(signs.values()))
+    ref = (min(around) if sign > 0 else max(around)) if around else pend.get("level_before")
+    if "exposure" in signs:
+        expect = _expected_move(ref, exp_before, exp_after, level_max)
+    else:
+        expect = _nudge(ref, sign, level_max)
+    return expect, ref, " and ".join(signs)
+
+
+def _tint_expectation(pend: Mapping[str, Any], around: list[float | None],
+                      level: float | None) -> tuple[float | None, float | None]:
+    """(least signed log2(red / blue) move, the old picture's balance) for a white-balance change of at least
+    DIRECTION_STEP of its range with automatic white balance off before and after; None for a grey or dark picture."""
+    s = _step(pend, "WhiteBalanceTemperature")
+    if not s or not _manual(pend, "BalanceWhiteAuto") or not level or level != level or level < 8.0:
+        return None, None
+    vals = [t for t in around if t is not None and t == t]
+    if not vals:
+        return None, None
+    warmer = s if WB_WARMER_WITH_HIGHER_K else -s
+    return (TINT_NUDGE if warmer > 0 else -TINT_NUDGE), (min(vals) if warmer > 0 else max(vals))
+
+
 def _expected_move(level_before: float | None, exp_before: float | None, exp_after: float | None,
                    level_max: float) -> float | None:
     """The least log2 change of the picture level a new exposure must show (signed), or None when it cannot be told:
@@ -908,8 +1218,11 @@ def _expected_move(level_before: float | None, exp_before: float | None, exp_aft
     return need if f > 0 else -need
 
 
-def _settled(levels: list[float], expect: float | None, level_before: float | None) -> tuple[bool, str]:
-    """Two frames in a row within SETTLE_TOLERANCE (at least 1 level apart allowed), moved as expected."""
+def _settled(levels: list[float], expect: float | None, level_before: float | None, *, what: str = "exposure",
+             tints: list[float | None] | None = None, tint_expect: float | None = None,
+             tint_ref: float | None = None) -> tuple[bool, str]:
+    """Two frames in a row within SETTLE_TOLERANCE (at least 1 level apart allowed), moved as expected (level, and
+    the red / blue balance for a white-balance change: lane PIN3)."""
     if len(levels) < 2:
         return False, "no picture made after the write yet"
     a, b = levels[-2], levels[-1]
@@ -921,7 +1234,16 @@ def _settled(levels: list[float], expect: float | None, level_before: float | No
         moved = math.log2(max(b, 1e-6) / float(level_before))
         if (expect > 0 and moved < expect) or (expect < 0 and moved > expect):
             return False, (f"brightness {b:.0f} has not moved from {float(level_before):.0f} the way the new "
-                           "exposure moves it")
+                           f"{what} moves it")
+    if tint_expect is not None and tint_ref is not None:
+        t = tints[-1] if tints else None
+        if t is None or t != t:
+            return False, "colour balance unknown"
+        moved = t - float(tint_ref)
+        if (tint_expect > 0 and moved < tint_expect) or (tint_expect < 0 and moved > tint_expect):
+            way = "warmer" if tint_expect > 0 else "cooler"
+            return False, (f"the colour has not turned {way} the way the new white balance turns it (red/blue "
+                           f"{2 ** t:.3f}, before {2 ** float(tint_ref):.3f})")
     return True, ""
 
 

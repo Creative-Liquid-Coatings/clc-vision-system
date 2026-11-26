@@ -1129,10 +1129,18 @@ class StationServiceImpl:
                 run.timings[f"aim_{role}_settle"] = float(shot.settle_ms or 0.0)
                 if shot.lens_ms:
                     run.timings[f"aim_{role}_lens"] = float(shot.lens_ms)
+                if shot.imaging_ms is not None:      # lane PIN3: waited for this shot's own picture settings
+                    run.timings[f"aim_{role}_imaging"] = float(shot.imaging_ms)
                 if shot.home_error:
                     self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
                     log.warning("role %s did not return cleanly after the aimed shot: %s", aim.camera_role,
                                 shot.home_error)
+                if frame is None and shot.imaging_failed:
+                    # lane PIN3: never a close-up made before its own settings were in the picture
+                    problems.append(reason(2002, NR_SETTINGS, f"Close-up '{role}': {shot.error}: not judged",
+                                           "Trigger again. If it repeats, check the camera on Cameras > Live view "
+                                           "(another program may be changing it).", role))
+                    continue
                 if frame is None and shot.error.startswith("close-up not sharp"):
                     # never judged: a blurred close-up made false NGs (holes, lane AIMLIVE); it was retaken once
                     problems.append(reason(2004, NR_CAMERA, f"Close-up '{role}' not sharp: {shot.error}",
@@ -1503,6 +1511,18 @@ class StationServiceImpl:
                          float(got.get("waited_ms") or 0.0), changed, _short(got.get("level_before")),
                          got.get("levels"))
                 continue
+            # lane PIN3: an outside write and the station's within one frame never show the move the rules ask for -
+            # write the settings again (and prove the camera applies them) once before giving up on the picture
+            t_retry = time.perf_counter()
+            again = self._resettle(role)
+            run.timings["settings_settle_retry"] = _ms(t_retry)
+            if isinstance(again, dict) and again.get("settled"):
+                log.info("role %s: picture settled on the second try (%s): %s", role, again.get("retry"),
+                         {k: again.get(k) for k in ("waited_ms", "levels", "level_before", "checked")})
+                continue
+            if isinstance(again, dict):
+                got = {**got, "why": f"{got.get('why') or 'picture not steady'}; written again once: "
+                                     f"{again.get('why') or 'not settled'}"}
             log.warning("role %s: picture not settled after the settings write: %s", role, got)
             problems.append(reason(2002, NR_SETTINGS, f"The camera of role '{role}' had not applied its new settings "
                                    f"({changed}) to the picture {float(got.get('waited_ms') or 0.0):.0f} ms after they "
@@ -1512,6 +1532,18 @@ class StationServiceImpl:
         if waited:
             run.timings["settings_settle"] = _ms(t0)
         return problems
+
+    def _resettle(self, role: str) -> dict[str, Any] | None:
+        """fleet.resettle_imaging (lane PIN3), None when the fleet or the camera's driver has none."""
+        fn = getattr(self._fleet, "resettle_imaging", None)
+        if not callable(fn):
+            return None
+        try:
+            got = fn(self._station_id, role)
+        except Exception:  # noqa: BLE001 - the first settle's reason stands
+            log.debug("second settle of role %s failed", role, exc_info=True)
+            return None
+        return got if isinstance(got, dict) else None
 
     def _pin_name_overwritten(self, program: Program, role: str, got: dict[str, Any]) -> None:
         """A write in this inspection that the station's check did not make (the return home of a pinned role writes

@@ -350,6 +350,11 @@ class AimShot:
     lens_trace: list[tuple[str, float, float]] = field(default_factory=list)  # (control, read-back, ms) this shot
     zoom_fixes: int = 0          # the zoom ran off its target while focusing and was sent back (lane LENS)
     lens_note: str = ""          # how a lens wait ended when not plainly (zoom sent back, focus re-sent, gave up)
+    # lane PIN3: a setting the station wrote that changes the picture (the shot's own AimSpec.features: exposure, gain,
+    # white balance ...): frames made with it waited for (PIN2's settle helper), None when nothing changed
+    imaging_ms: float | None = None
+    imaging_note: str = ""       # what was settled and how (keys, written again once, directions checked) or why not
+    imaging_failed: bool = False  # the camera never showed them: NOT EVALUATED (2002), never a wrong picture judged
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -530,6 +535,12 @@ class AimShooter:
             if frame is None:
                 shot.error = f"image still moving {waited:.0f} ms after turning to the target ({shot.still_note})"
                 return None, shot
+            # lane PIN3: a picture setting written with the move is waited for in the frames - the frames were watched
+            # for motion meanwhile, so this costs nothing once the camera shows it (a still picture says nothing about
+            # brightness: still_change takes a uniform level change out)
+            frame = self._imaging(aim.camera_role, shot, frame)
+            if frame is None:
+                return None, shot
             applied = self._apply(aim.camera_role, cam, features)     # same values: confirms where it stopped
             missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
             ran_off = self._settle_ran_off.pop(aim.camera_role, None)   # the zoom left: no waiting for it (LENS)
@@ -552,6 +563,9 @@ class AimShooter:
                 if frame is None:
                     shot.error = (f"image still moving {waited2:.0f} ms after sending the move again "
                                   f"({shot.still_note})")
+                    return None, shot
+                frame = self._imaging(aim.camera_role, shot, frame)
+                if frame is None:
                     return None, shot
                 applied = self._apply(aim.camera_role, cam, features)
                 missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
@@ -612,6 +626,9 @@ class AimShooter:
                     # quick try accept ~1200 against ~5000 (holes NG on blurred close-ups, lane AIMLIVE)
                     self._best_focus[key] = int(shot.focus)
                     self._last_sharp[key] = float(best_s)
+            best = self._imaging_after(aim, cam, steps, shot, best)
+            if best is None:
+                return None, shot
             if aim.average > 1:
                 best = self._average(aim, cam, steps, shot) or best
             return best, shot
@@ -661,6 +678,103 @@ class AimShooter:
         shot.averaged = len(frames)
         return replace(frames[-1], image=mean.astype(frames[-1].image.dtype),
                        meta={**frames[-1].meta, "averaged_frames": len(frames)})
+
+    # ------------------------------------------------------------------ picture settings (lane PIN3)
+    def _imaging(self, role: str, shot: AimShot, frame: Frame | None) -> Frame | None:
+        """After a write that changed a picture setting (the shot's AimSpec.features), the frame used from here on is
+        one made with it: PIN2's settle helper (fleet.settle_imaging) - None at once when nothing changed - and a newer
+        frame when the one held arrived before the settled frames. None: not applied (shot.error says why)."""
+        got = self._settle_imaging(role, shot)
+        if got is None:
+            return frame
+        if not got.get("settled"):
+            return None
+        if frame is not None and int(frame.timestamp_ns or 0) < int(got.get("settled_ns") or 0):
+            nxt = self._grab(role)
+            if nxt is None:
+                shot.error = "no image after the close-up's camera settings were applied"
+            return nxt
+        return frame
+
+    def _imaging_after(self, aim: AimSpec, cam: CameraRole, steps: list[int], shot: AimShot,
+                       best: Frame | None) -> Frame | None:
+        """Before the close-up is handed over: a picture setting written while it was taken (the shot's own writes
+        were settled on arrival) - wait for it, and take the picture again at the chosen focus when the one kept is
+        older than the settled frames. Nothing written: no wait (one lock)."""
+        if best is None:
+            return None
+        role = aim.camera_role
+        got = self._settle_imaging(role, shot)
+        if got is None:
+            return best
+        if not got.get("settled"):
+            return None
+        if int(best.timestamp_ns or 0) >= int(got.get("settled_ns") or 0):
+            return best
+        kept = shot.sharpness
+        if steps and shot.focus is not None:
+            self._focus_to(role, cam, max(steps[0], shot.focus + aim.focus_overshoot), shot)
+            self._fresh(role)
+            self._focus_to(role, cam, shot.focus, shot)
+            frame, s = self._focused(role)
+        else:
+            frame = self._grab(role)
+            s = sharpness(frame.image) if frame is not None else 0.0
+        if frame is None:
+            shot.error = "no image after the camera settings were applied"
+            return None
+        if kept and s < FOCUS_RETRY_RATIO * float(kept):
+            shot.error = (f"close-up not sharp (sharpness {s:.0f} after the camera settings were applied, "
+                          f"{float(kept):.0f} before)")
+            return None
+        shot.sharpness = round(s, 1)
+        shot.imaging_note = f"{shot.imaging_note}; taken again after it" if shot.imaging_note else "taken again"
+        return frame
+
+    def _settle_imaging(self, role: str, shot: AimShot) -> dict[str, Any] | None:
+        """fleet.settle_imaging for the shot's camera, and once more after writing the settings again (fleet.
+        resettle_imaging) when it did not settle. Records shot.imaging_ms / imaging_note; on failure shot.error and
+        imaging_failed. None when nothing was waiting (no wait, no timing) or the fleet has no such call."""
+        fn = getattr(self._fleet, "settle_imaging", None)
+        if not callable(fn):
+            return None
+        t0 = self._clock()
+        try:
+            got = fn(self._station, role)
+        except Exception:  # noqa: BLE001 - the grab reports a camera that cannot be used
+            log.debug("settle of role %s failed", role, exc_info=True)
+            return None
+        if not isinstance(got, dict):
+            return None
+        if not got.get("settled"):
+            again_fn = getattr(self._fleet, "resettle_imaging", None)
+            again: Any = None
+            if callable(again_fn):
+                try:
+                    again = again_fn(self._station, role)
+                except Exception:  # noqa: BLE001 - the first settle's reason stands
+                    log.debug("second settle of role %s failed", role, exc_info=True)
+            if isinstance(again, dict) and again.get("settled"):
+                got = again
+            elif isinstance(again, dict):
+                got = {**got, "why": f"{got.get('why') or 'picture not steady'}; written again once: "
+                                     f"{again.get('why') or 'not settled'}"}
+        ms = (self._clock() - t0) * 1000.0
+        shot.imaging_ms = round((shot.imaging_ms or 0.0) + ms, 1)
+        keys = ", ".join(sorted(got.get("changes") or {})) or "settings"
+        if got.get("settled"):
+            checked = ", ".join(got.get("checked") or [])
+            note = (f"{keys} in the picture after {ms:.0f} ms" + (" (written again once)" if got.get("retry") else "")
+                    + (f"; moved as the {checked} moves it" if checked else ""))
+            shot.imaging_note = f"{shot.imaging_note}; {note}" if shot.imaging_note else note
+            log.info("aimed shot %s: %s", shot.role, note)
+            return got
+        shot.imaging_failed = True
+        shot.error = (f"the camera had not applied the close-up's settings ({keys}) to the picture {ms:.0f} ms after "
+                      f"they were written ({got.get('why') or 'picture not steady'})")
+        shot.imaging_note = shot.error
+        log.warning("aimed shot %s: %s", shot.role, shot.error)
+        return got
 
     # ------------------------------------------------------------------ focus with the move (option)
     def _early_focus(self, aim: AimSpec, cam: CameraRole, home: CameraRole, steps: list[int],
