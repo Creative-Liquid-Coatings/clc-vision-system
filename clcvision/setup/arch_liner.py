@@ -181,7 +181,7 @@ def build_tools(*, region, facts: dict[str, Any], clips: list[dict[str, float]],
     dm_min = 0.5 * label_area
     if sticker_area and sticker_area >= 0.85 * dm_min:
         dm_min = 0.5 * (sticker_area + label_area)
-    look = "Check the part: the Rivian label must be on it and face the camera."
+    look = "Check the part: the part label must be on it and face the camera."
     tools.append(ToolSpec(
         id="dm_find", type="code.find", name="Data Matrix label on the part", fixture="locator",
         roi=_rect(0, 0, rw, rh),

@@ -33,10 +33,10 @@ import cv2
 import numpy as np
 
 from ..cad.model import CadLibrary, CadModel, CadModelError, mirror_axis
-from ..cad.register import RegistrationError, hypotheses, register, segment_part
+from ..cad.register import hypotheses, segment_part
 from ..cad.render import CameraPose, project
 from ..runtime.aim import model_aim, model_problem
-from . import auto_cad
+from . import auto_cad, hand
 
 RAD = math.pi / 180.0
 # picture scale each check needs (px per mm at the part), "normal" detail
@@ -187,7 +187,8 @@ def families(lib: CadLibrary, parts: list[str] | None = None) -> list[list[CadMo
 def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = None, focal: float | None = None,
              region: list[list[float]] | None = None, texts: list[str] | None = None,
              mask: np.ndarray | None = None,
-             progress: Callable[[float, str], None] | None = None, fast: bool = False) -> dict[str, Any]:
+             progress: Callable[[float, str], None] | None = None, fast: bool = False,
+             picked_by: str | None = None) -> dict[str, Any]:
     """Part number, hand, visible side and 3D pose of the part in 'image' (see the module text).
 
     Lane SPEED3: the view search's candidate fits and the two twins' renders run side by side in the CAD worker
@@ -206,11 +207,17 @@ def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = No
     if found_region is not None and found_region["box"] is not None and not found_region["ok"]:
         raise AutoRouteError(f"{ASK_AREA}: {found_region['why']}.")
     box = part_box(bgr, region)
-    seg = mask if mask is not None else segment_part(bgr, box)
-    if region:
-        keep = np.zeros_like(seg)
-        cv2.fillPoly(keep, [np.rint(np.asarray(region)).astype(np.int32)], 255)
-        seg = cv2.bitwise_and(seg, keep)
+    mask_info: dict[str, Any] | None = None
+    if mask is not None:
+        seg = mask
+    elif region:
+        # lane HAND: GrabCut seeded by the drawn polygon with a wide background ring (the old 8 % ring took the dark
+        # cabinet behind the live RH panel's concave edge for part); an area far wider than the part is said plainly
+        seg, mask_info = hand.part_mask(bgr, region)
+        if mask_info["loose"]:
+            raise AutoRouteError(f"{ASK_AREA} more closely: {mask_info['why']}.")
+    else:
+        seg = segment_part(bgr, box)
     area = float((seg > 0).sum()) / float(w * h)
     timings["segment"] = round((time.perf_counter() - t0) * 1000.0, 1)
     if area < 0.004 or area > 0.9:
@@ -235,33 +242,27 @@ def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = No
         ranked.sort(key=lambda r: -r[0])
     timings["rank"] = round((time.perf_counter() - t0) * 1000.0 - sum(timings.values()), 1)
     coarse, fam = ranked[0]
-    first = fam[0]
-    _say(progress, 0.4, f"Lining up drawing {first.part_number} with the part")
+    # lane HAND: both sides of both hands are lined up (each twin on its own and turned over from the other), then
+    # one decision shared with Inspect > Identify and Drawing compare (inspect/hand.py); a pick is always used
+    reg_box = hand.mask_box(seg) if region else box
     try:
-        reg = register(bgr, first, box, focal=focal, mask=seg, fast=fast)
-    except RegistrationError as exc:
-        raise AutoRouteError(f"Drawing {first.part_number} does not line up with the part ({exc}). Draw the area "
-                             "round the part, or pick the part by hand.") from exc
-    cands = [{"part_number": first.part_number, "hand": first.hand, "model": first, "pose": reg.pose,
-              "iou": reg.iou, "edge_fit_px": reg.edge_fit_px}]
-    for other in fam[1:]:
-        _say(progress, 0.6, f"Checking the other hand ({other.part_number})")
-        axis = mirror_axis(first, other)
-        hint = auto_cad.twin_pose(reg.pose, first, axis if axis is not None else 1)
-        try:
-            r2 = register(bgr, other, box, focal=focal, hint=hint, mask=seg, fast=fast)
-            cands.append({"part_number": other.part_number, "hand": other.hand, "model": other, "pose": r2.pose,
-                          "iou": r2.iou, "edge_fit_px": r2.edge_fit_px})
-        except RegistrationError:
-            pass
+        cands = hand.hypotheses(bgr, seg, reg_box, fam, focal=focal, fast=fast,
+                                progress=lambda f, t: _say(progress, 0.4 + 0.4 * f, t))
+    except hand.HandError as exc:
+        what = f"Drawing {part_number}" if part_number else f"Drawing {fam[0].part_number}"
+        raise AutoRouteError(f"{what} does not line up with the part ({exc}). Draw the area round the part, or pick "
+                             "the part by hand.") from exc
     timings["register"] = round((time.perf_counter() - t0) * 1000.0 - sum(timings.values()), 1)
-    _say(progress, 0.8, "Deciding the side and the hand")
-    decision = auto_cad.side_and_hand(bgr, cands, texts=texts, fast=fast)
+    _say(progress, 0.85, "Deciding the side and the hand")
+    try:
+        decision = hand.decide(bgr, cands, texts=texts, pick=part_number, picked_by=picked_by, fast=fast)
+    except hand.HandError as exc:
+        raise AutoRouteError(str(exc)) from exc
     timings["side_hand"] = round((time.perf_counter() - t0) * 1000.0 - sum(timings.values()), 1)
-    chosen = next(c for c in cands if c["part_number"] == decision["part_number"])
+    chosen = decision["chosen"]
     conf = max(0.0, min(1.0, (chosen["iou"] - 0.6) / 0.35)) * (1.0 if decision["confident"] else 0.55)
     whole = guess and not (found_region and found_region["ok"])      # no object found: the whole picture was used
-    twin_missing = len(cands) < len(fam)                               # the other hand could not even be lined up
+    twin_missing = len({c["part_number"] for c in cands}) < len(fam)  # the other hand could not even be lined up
     if guess and not part_number and (not decision["confident"] or twin_missing
                                       or chosen["iou"] < (NO_AREA_MIN_IOU + (0.05 if whole else 0.0))):
         # found without an area and not sure: the outline may have been fitted to something that is not the part
@@ -274,22 +275,25 @@ def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = No
     if len(ranked) > 1:
         evidence.append(f"Next best drawing: {ranked[1][1][0].part_number} (outline {ranked[1][0]:.2f} against "
                         f"{coarse:.2f}).")
+    # one alternative per drawing: the chosen hypothesis, and for the twin the one whose outline is closest to it
+    # (auto_build hands it to the locator as the twin's pose hint)
+    alts = [chosen] + [max((c for c in cands if c["part_number"] == pn), key=lambda c: c["iou"])
+                       for pn in dict.fromkeys(c["part_number"] for c in cands) if pn != chosen["part_number"]]
     timings["total"] = round((time.perf_counter() - t0) * 1000.0, 1)
     _say(progress, 1.0, "Identified")
-    return {"part_number": chosen["part_number"], "hand": chosen["hand"] or "", "side": decision["side"],
+    return {"part_number": chosen["part_number"], "hand": chosen["hand"] or "", "side": chosen["side"],
             "confident": bool(decision["confident"]), "confidence": round(conf, 3), "decided_by": decision["decided_by"],
             "iou": round(float(chosen["iou"]), 4), "edge_fit_px": round(float(chosen.get("edge_fit_px") or 0), 2),
             "pose": chosen["pose"].to_dict(), "focal_px": round(focal, 2), "image_size": [w, h],
             "outline": outline, "box": list(box), "evidence": evidence,
             "region_from": "drawn area" if region else ("found" if found_region and found_region["ok"] else "picture"),
             "alternatives": [{"part_number": c["part_number"], "hand": c["hand"], "iou": round(float(c["iou"]), 4),
-                              "pose": c["pose"].to_dict(),
-                              **{k: v for k, v in next((s for s in decision["scores"]
-                                                        if s["part_number"] == c["part_number"]), {}).items()
-                                 if k in ("structure", "side")}} for c in cands],
+                              "pose": c["pose"].to_dict(), "structure": round(float(c.get("structure", 0.0)), 4),
+                              "side": c["side"]} for c in alts],
+            "hypotheses": decision["scores"], "station": decision["station"], "picked": bool(decision["picked"]),
+            "picked_by": decision.get("picked_by"), "mask": mask_info,
             "other_drawings": [{"part_number": f[0].part_number, "outline_match": round(s, 3)} for s, f in ranked[1:6]],
             "timings_ms": timings}
-
 
 # ------------------------------------------------------------------------------------------------ sites
 def plan_sites(ident: dict[str, Any], model: CadModel, *, label: dict[str, Any] | None = None,

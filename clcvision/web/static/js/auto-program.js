@@ -307,7 +307,8 @@ function showIdent(out) {
   if (S.parts) fill(S.parts); else api("GET", "/api/auto/parts").then((p) => { S.parts = p; fill(p); }).catch(() => {});
   mount(out, el("div", { class: "ap-card" },
     el("div", { class: "ap-big" }, d.part_number + " " + (d.hand || "")),
-    el("div", { class: "muted small" }, "Seen from side " + (d.side || "?") + (d.side === "B" ? " (back, clip towers)" : d.side === "A" ? " (show face)" : "") + " - decided by " + ({ structure: "the inside of the part", label: "the label", outline: "the outline", single: "the only drawing", none: "nothing" }[d.decided_by] || d.decided_by)),
+    el("div", { class: "muted small" }, "Seen from side " + (d.side || "?") + (d.side === "B" ? " (back, clip towers)" : d.side === "A" ? " (show face)" : "") + " - decided by " + ({ structure: "the inside of the part", label: "the label", outline: "the outline", single: "the only drawing", none: "nothing", pick: "your pick" }[d.decided_by] || d.decided_by)),
+    d.picked ? el("div", { class: "small" }, "Picked by " + (d.user || d.picked_by || "hand") + (d.station && d.station.part_number && d.station.part_number !== d.part_number ? " - the station on its own would have said " + d.station.part_number + " " + (d.station.hand || "") + (d.station.confident ? "" : " (not sure)") : "")) : null,
     el("div", { class: "ap-row", style: "margin-top:6px" }, el("span", { class: "small" }, "Confidence " + conf + " %"),
       el("div", { class: "ap-conf" + (conf < 60 ? " low" : ""), style: "flex:1", role: "meter", "aria-valuenow": String(conf), "aria-valuemin": "0", "aria-valuemax": "100", "aria-label": "Confidence" }, el("span", { style: "width:" + conf + "%" }))),
     el("ul", { class: "ap-ev" }, ...(d.evidence || []).map((t) => el("li", {}, t))),

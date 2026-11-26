@@ -48,6 +48,28 @@ from ..scan.build import merge_resources
 from ..tools.options import with_new_program_options
 from .autoprogram import code_pattern
 
+
+class TwinFoundError(ValueError):
+    """The drawing taught on the overview finds the part's mirror twin, not the part named (lane HAND): 'found' /
+    'found_hand' is what it found, 'expected' what was asked for. A ValueError, so callers that only show the
+    message keep working; the wizard offers 'It is <found>: use it and plan again'."""
+
+    def __init__(self, found: str, found_hand: str, expected: str, message: str) -> None:
+        super().__init__(message)
+        self.found, self.found_hand, self.expected = found, found_hand, expected
+
+
+def twin_found_error(said: str, parts: list[str], expected: str) -> TwinFoundError | None:
+    """The locator's 'Wrong part or wrong hand: found X RH, expected Y' about one of 'parts' -> a plain
+    TwinFoundError that keeps the engine text in brackets (the wizard's offer parses it); else None."""
+    other = re.search(r"found (\S+?)(?: (LH|RH))?, expected (\S+?)(?=[\s).,;]|$)", said or "")
+    if not other or other.group(1) not in parts or other.group(1) == expected:
+        return None
+    found, hand = other.group(1), other.group(2) or ""
+    return TwinFoundError(found, hand, expected,
+                          f"This is the other hand: the drawing taught on the overview finds {found}"
+                          f"{' ' + hand if hand else ''}, not {expected}. Use {found} and plan again ({said}).")
+
 MAIN = "main"
 NO_TEXT_READER = "label text not checked: no text reader installed"
 HAND_RE = re.compile(r"(?<![A-Z0-9])(RH|LH)(?![A-Z0-9])")
@@ -300,8 +322,11 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     ex = execute(prog, imgs)
     loc = next((r for r in ex.tools if r.tool_id == "locator"), None)
     if loc is None or loc.pose is None or loc.status != ToolStatus.OK:
-        raise ValueError(f"The taught locator does not find the part on its own overview "
-                         f"({getattr(loc, 'message', '')}).")
+        said = str(getattr(loc, "message", "") or "")
+        twin_err = twin_found_error(said, parts, pn)
+        if twin_err is not None:
+            raise twin_err
+        raise ValueError(f"The taught locator does not find the part on its own overview ({said}).")
     pose = loc.pose
     rows["locator"] = {"id": "locator", "name": "Part located by its drawing", "shot": "overview",
                        "check": f"{pn} found", "tool": "locator"}
