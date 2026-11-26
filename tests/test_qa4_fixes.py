@@ -100,3 +100,28 @@ def test_wizard_offers_the_part_the_locator_found():
     m = rx.search("The taught locator does not find the part on its own overview (Wrong part or wrong hand: found "
                   "PT01356769 RH, expected PT01356768). - Check the part is in view and identified, then retry.")
     assert m and m.group(1) == "PT01356769" and m.group(2) == "RH" and m.group(3) == "PT01356768"
+
+
+def test_inspect_plain_words_and_no_raw_tool_types():
+    js = src("js/page-inspect.js")
+    assert "Draw the area to scour first." not in js and "Draw the area to inspect first." in js
+    assert "Studio opens on the station camera's picture, not this one" not in js
+    assert '+ r.tool_type))));' not in js and 'el("span", { title: r.tool_type }, r.title' in js
+
+
+def test_run_statistics_keep_the_percent_sign_with_its_number():
+    js = src("js/page-run.js")
+    assert 'fmtNum(c.yield_pct, 1) + "\\u00a0%"' in js and 'fmtNum(s.ng_rate_pct, 1) + "\\u00a0%"' in js
+
+
+def test_help_search_renders_key_caps_and_tour_links_open_their_page():
+    js = src("js/help.js")
+    assert "const tipKids = (s) =>" in js
+    assert js.count("tipKids(hit.entry ? hit.entry.tip : hit.topic.tip)") == 2
+    assert 'location.replace(path + (path.includes("?") ? "&" : "?") + "clcv_tour=" + encodeURIComponent(tour.id));' in js
+
+
+def test_wizard_next_row_sticks_in_view_at_1366():
+    css = src("css/auto-program.css")
+    assert ".ap-panel div:not(.ap-card) > .ap-row:last-child:has(> .btn.primary) { position: sticky; bottom: 0;" in css
+    assert ".ap-sites .btn { white-space: nowrap; }" in css

@@ -34,6 +34,8 @@ export function loadHelpIndex() {
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 // QA3: replaceChildren() writes a null entry as the text "null" (seen in every help topic without a tour)
+// QA4: search results showed "[[Space]]" raw; a tip's [[Key]] becomes a key cap like on the topic pages
+const tipKids = (s) => String(s ?? "").split(/\[\[([^\]]+)\]\]/).map((p, i) => (i % 2 ? h("kbd", {}, p) : p)).filter((p) => p !== "");
 function put(node, ...kids) { node.replaceChildren(...kids.filter((k) => k !== null && k !== undefined && k !== false)); }
 
 function h(tag, attrs = {}, ...kids) {
@@ -253,7 +255,7 @@ function renderSearch(q) {
       h("button", { type: "button", onclick: () => renderTopic(hit.topic, hit.entry ? hit.entry.anchor : null) },
         h("b", {}, hit.entry ? hit.entry.name : hit.topic.title),
         h("small", {}, hit.entry ? " \u2014 " + hit.topic.title : " \u2014 " + kindLabel(hit.topic.kind)),
-        h("span", {}, hit.entry ? hit.entry.tip : hit.topic.tip))))),
+        h("span", {}, tipKids(hit.entry ? hit.entry.tip : hit.topic.tip)))))),
     hits.length ? null : h("p", { class: "muted" }, "Try other words, or open the glossary."));
 }
 
@@ -393,6 +395,15 @@ window.clcvHelp = { open: openHelp, close: closeHelp, load: loadHelpIndex, searc
       document.body.append(out);
       return;
     }
+    // QA4 (QA3 p4): /programs?clcv_tour=auto-program stayed on Programs with every step "not on this screen": go to
+    // the tour's own page first (once: only when that page is another path)
+    if (tour) {
+      const path = await resolvePath(tour.path);
+      if (!onTourPage(tour, path) && path.split("?")[0] !== location.pathname) {
+        location.replace(path + (path.includes("?") ? "&" : "?") + "clcv_tour=" + encodeURIComponent(tour.id));
+        return;
+      }
+    }
     q.delete("clcv_tour");
     history.replaceState(null, "", location.pathname + (q.toString() ? "?" + q : "") + location.hash);
     if (tour) startTour(tour, { openHelp });
@@ -452,7 +463,7 @@ async function helpPage() {
     main.replaceChildren(h("h1", {}, "Search: " + text), h("p", { class: "muted" }, hits.length + " results"),
       h("ul", { class: "help-results" }, ...hits.map((hit) => h("li", {}, h("button", { type: "button", onclick: () => go(hit.topic.id, hit.entry ? hit.entry.anchor : null) },
         h("b", {}, hit.entry ? hit.entry.name : hit.topic.title), h("small", {}, " \u2014 " + (hit.entry ? hit.topic.title : kindLabel(hit.topic.kind))),
-        h("span", {}, hit.entry ? hit.entry.tip : hit.topic.tip))))));
+        h("span", {}, tipKids(hit.entry ? hit.entry.tip : hit.topic.tip)))))));
     mark(null);
   };
   const go = (id, anchor, push = true) => {

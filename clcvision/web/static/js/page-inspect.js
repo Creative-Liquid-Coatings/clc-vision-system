@@ -343,7 +343,7 @@ function deepTab() {
   else if (!S.cap) why = "Pick a picture of a PTZ camera first.";
   else if (S.cap.kind === "mosaic") why = "This is already a deep-inspect picture (a stitched mosaic): press Analyse to map it.";
   else if (!(ptzFrame || (S.cap.kind === "panorama")) || !ptzCam) why = "This picture is from a fixed camera: Deep inspect needs a PTZ camera. Analyse uses the full-resolution picture.";
-  else if (!(S.closed && S.poly.length >= 3)) why = "Draw the area to scour first.";
+  else if (!(S.closed && S.poly.length >= 3)) why = "Draw the area to inspect first.";
   const detail = el("select", { onchange: (e) => { S.deep.detail = e.target.value; } },
     [["fine", "Fine (faster)"], ["finest", "Finest (slower)"]].map(([v, l]) => el("option", { value: v, selected: S.deep.detail === v }, l)));
   out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Detail"), el("div", { class: "ins-row" }, detail),
@@ -591,7 +591,8 @@ function programTab() {
   const num = el("input", { type: "number", id: "pnum", min: 1, placeholder: "next free" });
   const rows = S.plan.map((r) => el("label", {}, el("input", { type: "checkbox", checked: r.fixed || (r.feature_id && S.planSel.has(r.feature_id)), disabled: r.fixed,
     onchange: (e) => { if (e.target.checked) S.planSel.add(r.feature_id); else S.planSel.delete(r.feature_id); } }),
-    el("span", {}, r.title, " ", el("span", { class: "k" }, (r.feature_id && r.feature_id.startsWith("F") ? r.feature_id + " - " : "") + r.tool_type))));
+    // QA4 (QA3-A #16): the feature number only, not the engine's tool type ("presence.area", "code.find", ...)
+    el("span", { title: r.tool_type }, r.title, r.feature_id && r.feature_id.startsWith("F") ? el("span", { class: "k" }, " " + r.feature_id) : null)));
   const out = [el("div", { class: "ins-sec" }, el("h3", {}, "Draft program from this part map"),
     best ? el("div", { class: "ins-warn" }, "This looks like " + (best.number != null ? progNo(best.number) + " " : "") + (best.name || "") + ": check it is not already programmed.") : null,
     el("div", { class: "ins-row" }, name), el("div", { class: "ins-row" }, el("span", { class: "small" }, "Number"), num),
@@ -608,7 +609,7 @@ function programTab() {
     const sr = S.made.report.source_run;
     out.push(el("div", { class: "ins-made" }, "Draft " + progNo(S.made.number) + " rev " + S.made.revision + " saved. On its own picture (" + (S.cap ? S.cap.id : "") + "): " + sr.total + ". ",
       el("a", { href: S.made.url }, "Open in Studio"),
-      el("div", { class: "ins-note" }, "Studio opens on the station camera's picture, not this one: take a picture of this part there before judging the tool positions."),
+      el("div", { class: "ins-note" }, "Studio opens on this picture (it is copied to the library as 'Inspect captures')."),
       S.cap && !S.cap.px_per_mm ? el("div", { class: "ins-warn" }, "No scale on this picture: the draft measures in pixels, so its 'mm' values are pixels until the camera role's scale is set.") : null,
       S.made.report.dropped.length ? el("ul", { class: "ins-hints" }, S.made.report.dropped.map((d) => el("li", {}, (d.name || d.id) + " left out: " + String(d.why || "").replace(/^(ERROR|NG|ERR)\s*/i, "").slice(0, 120)))) : null));
   }

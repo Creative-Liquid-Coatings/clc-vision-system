@@ -71,6 +71,12 @@
 .ap-card > .ap-row:has(> .btn.primary):last-child:not(:only-child) { position: sticky; bottom: -10px; z-index: 2;
   margin-bottom: -10px; padding: 8px 0 10px; background: var(--panel, #1a1d22);
   box-shadow: 0 -8px 10px -6px rgba(0, 0, 0, .5); }
+/* QA4 (live 1366, QA4-C m1): the Sites and Review steps put their Next row in a plain wrapper div (not in a card), so
+   the two rules above never matched and "Next: capture and teach" / "Next: save the draft" sat below the fold */
+.ap-panel div:not(.ap-card) > .ap-row:last-child:has(> .btn.primary) { position: sticky; bottom: 0; z-index: 3;
+  padding: 8px 0; background: var(--panel, #1a1d22); box-shadow: 0 -8px 10px -6px rgba(0, 0, 0, .5); }
+.ap-sites .btn { white-space: nowrap; }
+.ap-sites td:first-child { overflow-wrap: normal; word-break: normal; hyphens: auto; }
 .ap-cams { max-height: min(34vh, 260px); overflow: auto; overscroll-behavior: contain; }
 .ap-cam { padding: 4px 8px; }
 .ap-cam strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
