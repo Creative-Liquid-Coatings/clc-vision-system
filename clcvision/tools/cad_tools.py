@@ -40,6 +40,7 @@ from .common import (
 R_NOT_FOUND = 20
 R_WRONG_PART = 21
 R_NO_FIXTURE = 22
+R_POSE_OFF = 41      # inspect.silhouette (lane OUTLINE3): the locator's position does not fit the part's outline
 
 
 def _rotation(theta: float) -> np.ndarray:
@@ -257,6 +258,11 @@ class SilhouetteInspect(BaseTool):
                   "px) along the taught good outline", "px", minimum=0, maximum=4),
         ParamSpec("good_min_mm2", "float", 0.0, "Ignore extra / missing regions against the good outline smaller "
                   "than this", "mm2", minimum=0.0),
+        # lane OUTLINE3: see GOOD_OFF_* / _good_part
+        ParamSpec("good_recheck", "bool", True, "With a taught outline: extra material over the limit that runs into "
+                  "the edge of the search area (where the background next to the part holds nothing in place) is "
+                  "checked again with the part separated where the taught outline lines up with it; only what both "
+                  "see counts"),
     )
     VALUES = (
         ValueSpec("out_of_view_pct", "%", "Share of the drawing outside the image (partial view)",
@@ -298,6 +304,16 @@ class SilhouetteInspect(BaseTool):
         ValueSpec("short_x_px", "px", "Image x of the largest missing region"),
         ValueSpec("short_y_px", "px", "Image y of the largest missing region"),
         ValueSpec("short_where", "", "Where the largest missing region is, in words", numeric=False),
+        # lane OUTLINE3: how far the locator's position was from where the taught good outline lines up with this part
+        ValueSpec("good_corr_deg", "deg", "Turn that lined the taught good outline up with this part (from the "
+                  "locator's position)"),
+        ValueSpec("good_corr_scale_pct", "%", "Size change that lined the taught good outline up with this part"),
+        ValueSpec("good_corr_mm", "mm", "Largest move of the outline by that line-up (how far the locator's position "
+                  "was off this part's outline)"),
+        ValueSpec("flash_recheck_mm2", "mm2", "Extra material that ran into the edge of the search area and was checked "
+                  "again where the good outline lines up (0 = no re-check); flash_mm2 is the smaller of the two"),
+        ValueSpec("short_recheck_mm2", "mm2", "Missing material over the limit that was checked again where the good "
+                  "outline lines up (0 = no re-check); short_mm2 is the smaller of the two"),
     )
     REASONS = {R_NO_FIXTURE: ("No CAD locator", "Set the fixture (or cad_tool) to a taught locate.cad tool."),
                15: ("Against the good part", ("Extra material (flash?) at the marked place: check the moulding. If "
@@ -305,7 +321,10 @@ class SilhouetteInspect(BaseTool):
                                               "good pictures.")),
                16: ("Against the good part", ("Material missing (short shot?) at the marked place: check the "
                                               "moulding. If the part is good, teach the outline again with this "
-                                              "part among the good pictures."))}
+                                              "part among the good pictures.")),
+               R_POSE_OFF: ("Position off", ("The locator's position does not fit this part's outline, so the outline "
+                                             "was not judged as flash or short shot. Check the part (seated, right "
+                                             "part, nothing in the way) and the locator."))}
     DEFAULT_LIMITS = {"out_of_view_pct": Limits(hi=1.0), "missing_pct": Limits(hi=2.0), "extra_pct": Limits(hi=3.0),
                       "largest_missing_pct": Limits(hi=1.0)}
 
@@ -323,6 +342,7 @@ class SilhouetteInspect(BaseTool):
         if view is None:
             raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, f"{fid} has no view of {part}")
         pose = ctx.pose if self.spec.fixture == fid else (upstream.pose or ctx.pose)
+        located = pose
         if params["local_align"]:
             fixed = pose
             pose = polish_pose(img, entry, part, pose)
@@ -330,9 +350,10 @@ class SilhouetteInspect(BaseTool):
             out.set("align_dy_px", pose.y - fixed.y)
             out.set("align_deg", math.degrees(pose.theta - fixed.theta))
             out.set("align_scale", pose.scale / fixed.scale)
+        ref = good_outline_ref(ctx.resources, self.spec.id, part)
         poly = cadviews.outline_in_image(view, entry, pose)
-        ignore = [pose.apply(np.asarray(q, np.float64)) for q in
-                  ((ctx.resources.get("silhouette_ignore") or {}).get(self.spec.id) or {}).get(part, [])]
+        ign_mm = ((ctx.resources.get("silhouette_ignore") or {}).get(self.spec.id) or {}).get(part, [])
+        ignore = [pose.apply(np.asarray(q, np.float64)) for q in ign_mm]
         stats = silhouette_compare(img, poly, pose.scale, params, ignore)
         out.draw("polygon", poly, f"drawing {part}", style="info")
         for key in ("out_of_view_pct", "missing_pct", "extra_pct", "largest_missing_pct", "largest_extra_pct",
@@ -352,13 +373,18 @@ class SilhouetteInspect(BaseTool):
             big = max(stats["extra_contours"], key=lambda c: abs(polygon_area(np.asarray(c, np.float64).reshape(-1, 2))))
             cx, cy = np.asarray(big, np.float64).reshape(-1, 2).mean(axis=0)
             out.draw("point", [[float(cx), float(cy)]], f"extra {stats['extra_pct']:.1f} %")
-        ref = good_outline_ref(ctx.resources, self.spec.id, part)
         if ref is not None:
-            self._good_part(stats, pose, ref, params, out)
+            self._good_part(stats, pose, ref, params, out, located,
+                            (img, lambda p: cadviews.outline_in_image(view, entry, p), ign_mm))
 
     def _good_part(self, stats: dict[str, Any], pose: Pose2D, ref: dict[str, Any], params: dict[str, Any],
-                   out: ResultBuilder) -> None:
-        """lane FLASH: this part's silhouette against the taught good-part outline (values, place, boxes)."""
+                   out: ResultBuilder, located: Pose2D | None = None, recheck: tuple[Any, Any, list] | None = None
+                   ) -> None:
+        """lane FLASH: this part's silhouette against the taught good-part outline (values, place, boxes).
+        lane OUTLINE3: also how far the locator's position (located) was from where the good outline lines up with
+        this part (good_corr_*), NG "Position off" - not flash / short shot - when that is far off, and the re-check
+        of extra material that runs into the edge of the search area (see GOOD_RECHECK). recheck = (picture,
+        outline_at(pose) -> drawing polygon in px, ignore polygons in part mm)."""
         try:
             g = good_outline_compare(stats, pose, ref, params)
         except (cv2.error, ValueError, KeyError, IndexError) as exc:
@@ -368,6 +394,36 @@ class SilhouetteInspect(BaseTool):
         for i, poly in enumerate(g["envelope_full"]):
             out.draw("polygon", poly, "good part" if i == 0 else "", style="info")
         out.set("good_fit_mm", g["resid_px"] / max(1e-9, k * pose.scale) if math.isfinite(g["resid_px"]) else 0.0)
+        located = located or pose
+        lined_up = pose_from_small(_compose(g["align"], _mm_to_small(pose, stats["_geom"])), stats["_geom"])
+        corr = outline_correction(located, lined_up, ref)
+        out.set("good_corr_deg", corr["deg"])
+        out.set("good_corr_scale_pct", corr["scale_pct"])
+        out.set("good_corr_mm", corr["mm"])
+        far = far_off(corr)
+        if far:
+            raise ToolFailure(ToolStatus.NG, R_POSE_OFF, far)
+        # the re-check (GOOD_RECHECK): extra material over the limit that reaches the crop's edge, missing material
+        # over the limit anywhere -> separate again at the lined-up pose; only what both separations see counts
+        again = []
+        for key in ("flash", "short"):
+            out.set(f"{key}_recheck_mm2", 0.0)
+            lim = limits.get(f"{key}_mm2")
+            if lim is not None and not lim.check(float(g[key]["mm2"])) and (
+                    g[key].get("edge") if key == "flash" else g[key].get("seed_out", 0.0) >= GOOD_SEED_OUT):
+                again.append(key)
+        if again and recheck is not None and params.get("good_recheck", True):
+            img, outline_at, ign_mm = recheck
+            try:
+                st1 = silhouette_compare(img, outline_at(lined_up), lined_up.scale, params,
+                                         [lined_up.apply(np.asarray(q, np.float64)) for q in ign_mm])
+                g1 = good_outline_compare(st1, lined_up, ref, params)
+            except (ToolFailure, cv2.error, ValueError, KeyError, IndexError):
+                g1 = None
+            for key in again:
+                out.set(f"{key}_recheck_mm2", g[key]["mm2"])
+                if g1 is not None and g1[key]["mm2"] < g[key]["mm2"]:
+                    g = {**g, key: g1[key]}
         for key, words in (("flash", "Flash?"), ("short", "Short shot?")):
             r = g[key]
             out.set(f"{key}_mm2", r["mm2"])
@@ -549,7 +605,9 @@ def _measure(img: FrameImage, poly: np.ndarray, px_per_mm: float, params: dict[s
            "missing_contours": contours_of(miss_regions), "extra_contours": contours_of(extra_regions),
            "ms": (time.perf_counter() - t0) * 1000.0,
            # lane FLASH: the segmented silhouette itself (analysis size) for the comparison with the taught good part
-           "_obs": observed, "_vis": vis_b, "_geom": (x0, y0, kx, ky)}
+           "_obs": observed, "_vis": vis_b, "_geom": (x0, y0, kx, ky),
+           # lane OUTLINE3: the drawing as seeded (inside = "probably part") for the re-check of missing material
+           "_exp": exp_b}
     return res
 
 
@@ -778,6 +836,8 @@ def good_outline_compare(stats: dict[str, Any], pose: Pose2D, ref: dict[str, Any
     mm2_per_px = 1.0 / (pose.scale * pose.scale)
     min_mm2 = float(params.get("good_min_mm2", 0.0))
 
+    exp_seed = stats.get("_exp")
+
     def largest(mask: np.ndarray) -> dict[str, Any]:
         n, _lab, st, cen = cv2.connectedComponentsWithStats(mask, connectivity=8)
         best = None
@@ -788,18 +848,78 @@ def good_outline_compare(stats: dict[str, Any], pose: Pose2D, ref: dict[str, Any
             if best is None or area_px > best[0]:
                 best = (area_px, i)
         if best is None:
-            return {"px": 0.0, "mm2": 0.0, "x": float("nan"), "y": float("nan"), "box": None, "where": ""}
+            return {"px": 0.0, "mm2": 0.0, "x": float("nan"), "y": float("nan"), "box": None, "where": "",
+                    "edge": False, "seed_out": 0.0}
         i = best[1]
         bx, by, bw, bh = (int(v) for v in st[i, :4])
         cx = (float(cen[i][0]) + 0.5) / kx + x0 - 0.5
         cy = (float(cen[i][1]) + 0.5) / ky + y0 - 0.5
         fb = [(bx) / kx + x0 - 0.5, (by) / ky + y0 - 0.5, (bx + bw) / kx + x0 - 0.5, (by + bh) / ky + y0 - 0.5]
-        return {"px": best[0], "mm2": best[0] * mm2_per_px, "x": cx, "y": cy, "box": fb, "where": _where(cx, cy, box)}
+        # edge: the region reaches the analysis crop's border - only possible at the drawing's extreme points, where
+        # the search band runs to the crop's edge and no definite background holds the colour models (lane OUTLINE3)
+        edge = bx <= 0 or by <= 0 or bx + bw >= sw or by + bh >= sh
+        # seed_out: share of the region outside the drawing that seeded the separation - where the seed itself said
+        # "probably background" (a drawing placed off by the locator leaves a corner of the part there)
+        reg = _lab == i
+        seed_out = float((reg & ~exp_seed).sum()) / max(1.0, float(reg.sum())) if exp_seed is not None else 0.0
+        return {"px": best[0], "mm2": best[0] * mm2_per_px, "x": cx, "y": cy, "box": fb, "where": _where(cx, cy, box),
+                "edge": bool(edge), "seed_out": seed_out}
 
     fl, sh_ = largest(extra), largest(missing)
     return {"flash": fl, "short": sh_, "align": t, "resid_px": resid, "envelope_full": [
         (_apply(ta, np.asarray(p, np.float64)) + 0.5) / np.array([kx, ky]) + np.array([x0 - 0.5, y0 - 0.5])
         for p in ref["envelope"]], "ms": (time.perf_counter() - t0) * 1000.0}
+
+
+# Re-check of extra material at the search area's edge (lane OUTLINE3, 2026-11-26). The part is separated from the
+# background by GrabCut seeded with the drawing at the locator's pose; the search band around the drawing runs to the
+# crop's edge at the drawing's extreme points, where no definite background holds the colour models. On No.102 (dark
+# part, dark cabinet post next to the lower-left tip) the SAME picture read 0 mm2 at one locator pose and 2,760 mm2
+# of "flash" running into that edge at a pose 0.5 px away (#1077 / #1070 - the live false NG; #1138 the same), and the
+# locator jumps between three poses 1.4 deg / 2.5 % apart on the static part. Real flash there is pose-sensitive too
+# (a 60 x 40 px flash at the lower left read 544 mm2 at the locator's pose and 124 at the lined-up pose), so nothing
+# else changes: the part is measured as before; only when the largest extra region is over the limit AND reaches the
+# crop's edge is the part separated again at the pose where the taught good outline lines up with it, and only what
+# both separations see counts (the smaller). The line-up (good_corr_*) is recorded on every part; a correction beyond
+# GOOD_OFF_* means the locator's position is off (or a very different part): reason R_POSE_OFF, not flash.
+GOOD_SEED_OUT = 0.5         # missing material is re-checked when at least this share lies outside the seeding drawing
+GOOD_OFF_DEG = 4.0          # correction that means "the locator's position is off" (the line-up is bounded at 6 deg)
+GOOD_OFF_SCALE_PCT = 5.0    # ... size change (bounded at 8 %)
+GOOD_OFF_FRAC = 0.10        # ... largest move of the outline, x the outline's radius
+
+
+def pose_from_small(ta: np.ndarray, geom: tuple[float, float, float, float]) -> Pose2D:
+    """The Pose2D whose _mm_to_small(pose, geom) is (the similarity part of) ta - inverse of _mm_to_small."""
+    x0, y0, kx, ky = geom
+    f = np.vstack([ta[0] / kx, ta[1] / ky])
+    f[0, 2] = (ta[0, 2] + 0.5) / kx + x0 - 0.5
+    f[1, 2] = (ta[1, 2] + 0.5) / ky + y0 - 0.5
+    s = math.sqrt(abs(float(np.linalg.det(f[:, :2]))))
+    th = math.atan2(f[1, 0] - f[0, 1], f[0, 0] + f[1, 1])
+    return Pose2D(float(f[0, 2]), float(f[1, 2]), th, s)
+
+
+def outline_correction(located: Pose2D, lined_up: Pose2D, ref: dict[str, Any]) -> dict[str, float]:
+    """How far the taught good outline moved from the locator's pose to where it lines up with the part: turn (deg),
+    size (%), largest move of the outline (mm) and the outline's radius (mm)."""
+    pts = np.vstack([np.asarray(p, np.float64).reshape(-1, 2) for p in ref["mean"]])
+    move = np.hypot(*(lined_up.apply(pts) - located.apply(pts)).T)
+    c = pts.mean(axis=0)
+    dth = lined_up.theta - located.theta
+    return {"deg": math.degrees(math.atan2(math.sin(dth), math.cos(dth))),
+            "scale_pct": 100.0 * (lined_up.scale / located.scale - 1.0),
+            "mm": float(move.max()) / located.scale, "radius_mm": float(np.hypot(*(pts - c).T).max())}
+
+
+def far_off(corr: dict[str, float]) -> str | None:
+    """Plain words when the correction is more than the locator's noise can explain, else None."""
+    lim_mm = GOOD_OFF_FRAC * corr["radius_mm"]
+    if abs(corr["deg"]) <= GOOD_OFF_DEG and abs(corr["scale_pct"]) <= GOOD_OFF_SCALE_PCT and corr["mm"] <= lim_mm:
+        return None
+    return (f"the taught good outline fits this part only {corr['deg']:+.1f} deg / {corr['scale_pct']:+.1f} % / "
+            f"{corr['mm']:.0f} mm away from the locator's position (more than {GOOD_OFF_DEG:g} deg / "
+            f"{GOOD_OFF_SCALE_PCT:g} % / {lim_mm:.0f} mm). The part is not where the locator says (moved, other part, "
+            f"something in the way or a large piece missing): not judged as flash or short shot")
 
 
 def observe_silhouette(resources: dict[str, Any], spec: Any, img: np.ndarray, part: str, pose: Pose2D,
@@ -815,12 +935,14 @@ def observe_silhouette(resources: dict[str, Any], spec: Any, img: np.ndarray, pa
     if params.get("local_align"):
         pose = polish_pose(frame, entry, part, pose)
     poly = cadviews.outline_in_image(view, entry, pose)
-    ignore = [pose.apply(np.asarray(q, np.float64)) for q in
-              ((resources.get("silhouette_ignore") or {}).get(getattr(spec, "id", "")) or {}).get(part, [])]
+    ign_mm = ((resources.get("silhouette_ignore") or {}).get(getattr(spec, "id", "")) or {}).get(part, [])
+    ignore = [pose.apply(np.asarray(q, np.float64)) for q in ign_mm]
     stats = silhouette_compare(frame, poly, pose.scale, params, ignore)
     stats["_pose"] = pose
     stats["_params"] = params
     stats["_poly_mm"] = pose.inverse_apply(poly)
+    # lane OUTLINE3: what SilhouetteInspect._good_part needs for the re-check
+    stats["_recheck"] = (frame, lambda p: cadviews.outline_in_image(view, entry, p), ign_mm)
     return stats
 
 
@@ -884,26 +1006,46 @@ def learn_good_outline(resources: dict[str, Any], spec: Any, items: list[tuple[n
         hi = p0["_poly_mm"].max(axis=0) + pad
         gw, gh = math.ceil((hi[0] - lo[0]) / cell) + 1, math.ceil((hi[1] - lo[1]) / cell) + 1
         g = np.array([[cell, 0.0, lo[0]], [0.0, cell, lo[1]]])
-        masks: list[np.ndarray] = []
-        for st in sts:
-            gs = _compose(_mm_to_small(st["_pose"], st["_geom"]), g)          # grid -> analysis px
-            m = cv2.warpAffine(st["_obs"], gs, (gw, gh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-            masks.append((m > 127).astype(np.uint8))
-        # line every silhouette up with the first, then with the mean of all (two passes)
-        aligned = list(masks)
-        shifts: list[float] = []
-        for _ in range(2):
-            occ = np.sum([m.astype(np.uint16) for m in aligned], axis=0)
-            refm = (occ * 2 >= len(aligned)).astype(np.uint8) if len(aligned) > 1 else aligned[0]
-            pts = _contour_pts(refm)
-            new, shifts = [], []
-            for m in masks:
-                t, _r = align_outline(pts, _sdf(m), float(max(gw, gh)))
-                # t moves reference points onto this silhouette: sample this silhouette there
-                new.append((cv2.warpAffine(m * 255, t, (gw, gh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
-                            > 127).astype(np.uint8))
-                shifts.append(float(np.hypot(t[0, 2], t[1, 2])) * cell)
-            aligned = new
+
+        def grid_masks(sts_: list[dict[str, Any]]) -> list[np.ndarray]:
+            out_: list[np.ndarray] = []
+            for st in sts_:
+                gs = _compose(_mm_to_small(st["_pose"], st["_geom"]), g)          # grid -> analysis px
+                m = cv2.warpAffine(st["_obs"], gs, (gw, gh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+                out_.append((m > 127).astype(np.uint8))
+            return out_
+
+        def line_up(masks_: list[np.ndarray]) -> tuple[list[np.ndarray], list[float]]:
+            """line every silhouette up with the first, then with the mean of all (two passes); then put the stack
+            back into the AVERAGE locator frame (lane OUTLINE3): the line-up's frame is the first picture's, and each
+            pass shrinks it a little (contour points sit half a cell inside, the distance map's zero on the edge) -
+            3 % in size after the passes on a clean synthetic part. The line-up correction (good_corr_*) and the
+            re-check pose are measured from that frame, so it must be the locators' average."""
+            aligned_ = list(masks_)
+            shifts_: list[float] = []
+            ts_: list[np.ndarray] = []
+            for _ in range(2):
+                occ_ = np.sum([m.astype(np.uint16) for m in aligned_], axis=0)
+                refm = (occ_ * 2 >= len(aligned_)).astype(np.uint8) if len(aligned_) > 1 else aligned_[0]
+                pts = _contour_pts(refm)
+                new, shifts_, ts_ = [], [], []
+                for m in masks_:
+                    t, _r = align_outline(pts, _sdf(m), float(max(gw, gh)))
+                    # t moves reference points onto this silhouette: sample this silhouette there
+                    new.append((cv2.warpAffine(m * 255, t, (gw, gh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+                                > 127).astype(np.uint8))
+                    shifts_.append(float(np.hypot(t[0, 2], t[1, 2])) * cell)
+                    ts_.append(np.asarray(t, np.float64))
+                aligned_ = new
+            if len(ts_) > 1:
+                back = cv2.invertAffineTransform(np.mean(ts_, axis=0))
+                aligned_ = [(cv2.warpAffine(m * 255, _compose(t, back), (gw, gh),
+                                            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP) > 127).astype(np.uint8)
+                            for m, t in zip(masks_, ts_)]
+            return aligned_, shifts_
+
+        masks = grid_masks(sts)
+        aligned, shifts = line_up(masks)
         occ = np.sum([m.astype(np.uint16) for m in aligned], axis=0)
         ring = (occ > 0) & (occ < len(aligned))
         spread[part] = {"pictures": len(aligned), "unsure_mm2": round(float(ring.sum()) * cell * cell, 1),
