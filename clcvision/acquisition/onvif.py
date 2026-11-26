@@ -189,7 +189,9 @@ def _security_header(user: str, password: str, offset_s: float = 0.0) -> str:
     if not user:
         return ""
     nonce = os.urandom(16)
-    created = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=offset_s)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    # the form of the ONVIF spec's worked example ("2010-09-16T07:50:45Z", Application Programmer's Guide 6.1.1.3):
+    # whole seconds in UTC; the clock offset from GetSystemDateAndTime puts it on the camera's clock
+    created = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=offset_s)).strftime("%Y-%m-%dT%H:%M:%SZ")
     return (f'<wsse:Security s:mustUnderstand="1" xmlns:wsse="{NS["wsse"]}" xmlns:wsu="{NS["wsu"]}">'
             f'<wsse:UsernameToken><wsse:Username>{_xml_escape(user)}</wsse:Username>'
             f'<wsse:Password Type="{PASSWORD_DIGEST}">{password_digest(nonce, created, password)}</wsse:Password>'
@@ -236,6 +238,9 @@ def find_service(address: str | list[str], timeout_s: float = PORT_PROBE_S) -> s
     """The first candidate address (service_candidates, or the given list) that answers GetSystemDateAndTime (no
     login needed), tried in parallel; None when none answers. Only one read-only request per port."""
     cands = list(address) if isinstance(address, list) else service_candidates(address)
+    cands = [c for c in cands if not _own_service(c)]       # never a request to this station's own web / PLC port
+    if not cands:
+        return None
     if len(cands) == 1:
         return cands[0]
     import threading
@@ -398,6 +403,14 @@ class OnvifClient:
                                             p["width"] * p["height"]), default=None)
         return {"xaddr": self.xaddr, "device": info, "profiles": profiles, "best": best,
                 "clock_offset_s": round(self._offset_s, 1)}
+
+
+def _own_service(url: str) -> str | None:
+    try:
+        from ..fleet.usbbusy import own_service
+    except ImportError:  # pragma: no cover - the fleet package is always there in the app
+        return None
+    return own_service(url)
 
 
 def _fault_text(raw: bytes) -> str:
