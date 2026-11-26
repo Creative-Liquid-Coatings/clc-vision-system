@@ -87,6 +87,11 @@ function renderRevbar() {
   const noDiff = !m || m.revisions.length < 2;
   explain(diff, noDiff ? (S.isNew ? "Save the new program first: there is nothing to compare yet." : "Only one revision so far: nothing to compare.") : "");
   diff.title = noDiff ? diff.dataset.why : "Compare this revision with an earlier one";
+  // lane TUNE: "Set limits from good results" (engineer and above) - opens its own page for this revision
+  const lim = $("btn-limits");
+  const rank = ["operator", "technician", "engineer", "quality", "admin"].indexOf(S.boot.user.role);
+  explain(lim, S.isNew ? "Save the new program first: it has no results yet." : rank < 2 ? "Setting limits from results needs the engineer role." : "");
+  lim.title = lim.dataset.why || "Set limits from good results: propose limits from the results of good parts and save them as a new draft revision";
 }
 
 // Night UI2: each notice is one short line; the full text sits behind its "?" (at 1366x768 two full-width banners
@@ -230,6 +235,9 @@ function wire() {
   $("btn-approve").addEventListener("click", () => lifecycle("approve"));
   $("btn-activate").addEventListener("click", () => lifecycle("activate"));
   $("btn-diff").addEventListener("click", () => { if (S.meta) diffDialog(S.program.number, S.meta.revisions, S.program.revision); });
+  $("btn-limits").addEventListener("click", () => {
+    if (!S.isNew && S.program && !$("btn-limits").dataset.why) location.href = "/programs/" + S.program.number + "/limits?rev=" + encodeURIComponent(S.program.revision);
+  });
   $("rv-rev").addEventListener("change", async (e) => {
     const rev = e.target.value;
     if (!S.program || String(S.program.revision) === rev) return;

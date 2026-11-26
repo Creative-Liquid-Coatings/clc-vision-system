@@ -1,0 +1,12 @@
+{% extends "shell.html" %}
+{% block title %}Set limits from good results{% endblock %}
+{% block head %}{{ super() }}<link rel="stylesheet" href="/static/css/limits.css">{% endblock %}
+{% block content %}
+<div class="page-head lm-head">
+  <div><h1>Set limits from good results <span class="muted" id="lm-prog">No.{{ "%03d" % number }}</span></h1>
+    <div class="muted small">Tick the results of GOOD parts. The station sets every limit from their spread (the same rules as the program builder), shows old and new limits and which stored results would change verdict, then saves a NEW DRAFT revision. Nothing is approved.</div></div>
+  <div class="page-actions" id="page-actions"></div>
+</div>
+<div id="root" class="page-limits" data-number="{{ number }}"><div class="loading"><span class="spinner"></span>Loading...</div></div>
+{% endblock %}
+{% block scripts %}<script type="module" src="/static/js/limits.js"></script>{% endblock %}

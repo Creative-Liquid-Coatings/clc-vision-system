@@ -499,7 +499,9 @@ def suspects(samples: list[tuple[Any, dict[str, dict[str, Any]]]], program: Prog
              z: float = 6.0) -> dict[Any, list[str]]:
     """Results that look unlike the others (an out-of-focus close-up reads a hole at 0 % while the others read 70 %):
     a ruled value further than z robust sigmas (1.4826 x median absolute deviation, at least 2 % of the median) from
-    the median of all results. Counts are not used. Returns {result id: [reasons in plain words]}; needs 4 results."""
+    the median of all results, or a value that reads like the known fault (at or below the floor, e.g. a hole under
+    5 % open) while the median is well clear of it. Counts are not used. Returns {result id: [reasons in plain
+    words]}; needs 4 results."""
     out: dict[Any, list[str]] = {}
     if len(samples) < 4:
         return out
@@ -518,8 +520,13 @@ def suspects(samples: list[tuple[Any, dict[str, dict[str, Any]]]], program: Prog
             mad = (devs[m] if len(devs) % 2 else (devs[m - 1] + devs[m]) / 2.0) * 1.4826
             k = KINDS[kind]
             scale = max(mad, 0.02 * abs(med), 1e-6)
+            lo_rule = k.lo if k.lo is not None and k.lo.fault is not None and not k.rel_window else None
+            floor = lo_rule.fault + lo_rule.guard if lo_rule is not None else None
             for rid, v in col:
-                if v is not None and abs(v - med) / scale > z:
+                if v is None:
+                    continue
+                like_fault = floor is not None and v <= floor and med > floor + lo_rule.guard
+                if abs(v - med) / scale > z or like_fault:
                     out.setdefault(rid, []).append(f"{spec.name or spec.id}: {k.words} {_fmt(v, k)} "
                                                    f"(typical {_fmt(med, k)})")
     return out

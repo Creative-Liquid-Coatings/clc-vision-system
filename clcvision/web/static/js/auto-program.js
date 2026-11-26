@@ -6,7 +6,7 @@
 //   6 Save draft (Open in Studio / Try it now = trial in Test mode + one trigger, result on the Run screen).
 // Deep link: /auto-program?capture=<id> (from Inspect) starts at step 2 with that picture.
 import { el, api, toast, fmtNum } from "/static/js/common.js";
-import { can, needRole, button, act, mount } from "/static/js/ui.js";
+import { can, needRole, button, act, mount, helpTip } from "/static/js/ui.js";
 import { mountPtzPanel } from "/static/js/ptz-panel.js";
 
 const STEPS = [["camera", "Camera"], ["identify", "Identify"], ["sites", "Sites"], ["capture", "Capture and teach"],
@@ -14,7 +14,8 @@ const STEPS = [["camera", "Camera"], ["identify", "Identify"], ["sites", "Sites"
 const qs = new URLSearchParams(location.search);
 const S = { step: "camera", cams: [], cam: null, cap: null, img: null, ident: null, plan: null, build: null, saved: null,
   parts: null, job: null, tiles: [], poly: [], drawing: false, detail: "normal", off: new Set(), panel: null,
-  label: null, moves: {}, pick: null };   // step 3: a clicked label {x, y}, sites moved by hand, what the next click sets
+  label: null, moves: {}, pick: null,     // step 3: a clicked label {x, y}, sites moved by hand, what the next click sets
+  rounds: Math.max(3, Math.min(20, Number(qs.get("rounds")) || 5)), leave: new Set() };   // TUNE: rounds; checks switched off in Review
 const root = document.getElementById("root");
 const $ = (id) => document.getElementById(id);
 const enc = encodeURIComponent;
@@ -370,8 +371,17 @@ function stepCapture() {
   const n = (S.plan && S.plan.shots ? S.plan.shots.length : 0);
   const start = button(S.build ? "Capture and teach again" : "Capture and teach", (e, b) => capture(b), { kind: S.build ? null : "primary",
     disabled: !can("technician"), why: needRole("technician") });
+  // lane TUNE: rounds of the good part - every close-up and the overview again, back to the overview pose in between,
+  // so the limits come from the spread of the good values (aim and focus repeatability included), not from one picture
+  const rounds = el("input", { type: "number", min: "3", max: "20", step: "1", value: String(S.rounds), class: "ap-rounds", "aria-label": "Rounds of pictures of the good part" });
+  const est = el("span", { class: "small muted", id: "cap-est" });
+  const showEst = () => { const k = Math.max(3, Math.min(20, Number(rounds.value) || 5)); est.textContent = n ? "about " + secs(k * (S.plan.estimate_s || 0) + 3 * (k - 1)) + " with the good part in view" : k + " overview pictures"; };
+  rounds.addEventListener("input", () => { S.rounds = Math.max(3, Math.min(20, Number(rounds.value) || 5)); showEst(); });
+  showEst();
   mount(panel, el("div", { class: "ap-card" }, el("h2", {}, "4  Capture and teach"),
-    el("p", { class: "ap-note" }, n ? "The camera visits " + n + " close-ups (about " + secs(S.plan.estimate_s) + "), focuses, takes each picture and comes back. Then every check is taught on the good part." : "Every check is taught on the overview picture."),
+    el("p", { class: "ap-note" }, n ? "The camera visits " + n + " close-ups (about " + secs(S.plan.estimate_s) + " a round), focuses, takes each picture and goes back to the overview. It does this for every round on the same GOOD part, then teaches every check and sets each limit from the spread of all rounds." : "Every check is taught on the overview picture; each round takes a new overview picture of the good part."),
+    el("div", { class: "ap-row" }, el("label", { class: "ap-field ap-inline" }, "Rounds", rounds), est,
+      helpTip("", "3 to 20 rounds (5 by default). Keep the same good part in view and do not touch it. More rounds show more of the real spread (aim, focus, light): a limit taught on one picture can raise NG on a good part. Checks whose good values spread too much are flagged 'unstable here' in the Review step.")),
     el("div", { class: "ap-row" }, start), box), el("div", { class: "ap-card" }, el("h2", {}, "Close-ups"), tiles));
   paintTiles();
   if (S.build) mount(box, el("div", { class: "small" }, "Draft built: verification " + ((S.build.verification || {}).total || "-") + ". ", button("Review", () => go("review"), { kind: "sm primary" })));
@@ -382,22 +392,24 @@ function paintTiles() {
   if (!t) return;
   const shots = (S.plan && S.plan.shots) || [];
   t.replaceChildren(...shots.map((s) => {
-    const got = S.tiles.find((x) => x.shot === s.id);
+    const got = S.tiles.filter((x) => x.shot === s.id).pop();    // the latest round's picture
     return el("figure", { class: "ap-tile" + (got ? "" : " wait"), style: "margin:0" },
       got ? el("img", { src: prev(got.capture_id, 480), alt: "Close-up " + s.order }) : el("div", { class: "ph", "aria-hidden": "true" }),
       el("figcaption", { class: "cap" }, el("strong", {}, String(s.order) + " "), (s.names || []).join(", "),
-        got ? el("div", { class: "muted" }, "settled " + Math.round(got.settle_ms) + " ms" + (got.sharpness ? ", sharpness " + Math.round(got.sharpness) : "")) : el("div", { class: "muted" }, "zoom " + s.zoom)));
+        got ? el("div", { class: "muted" }, (got.rounds > 1 ? "round " + got.round + " of " + got.rounds + ", " : "") + "settled " + Math.round(got.settle_ms) + " ms" + (got.sharpness ? ", sharpness " + Math.round(got.sharpness) : "")) : el("div", { class: "muted" }, "zoom " + s.zoom)));
   }));
 }
 
 async function capture(b) {
-  const r = await act(b, () => api("POST", "/api/auto/build", { capture_id: S.cap.id, serial: S.cam }));
+  const r = await act(b, () => api("POST", "/api/auto/build", { capture_id: S.cap.id, serial: S.cam, rounds: S.rounds }));
   if (!r) return;
   S.tiles = []; S.build = null; S.saved = null; paintTiles();
-  const res = await runJob(r.job_id, "Capture and teach", $("cap-job"), (item) => { S.tiles.push(item); paintTiles(); });
+  const res = await runJob(r.job_id, "Capture and teach", $("cap-job"), (item) => { if (item.shot) { S.tiles.push(item); paintTiles(); } });
   if (!res) return;
   try { const st = await api("GET", "/api/auto/captures/" + enc(S.cap.id)); S.build = st.build; } catch { return; }
-  toast("Draft built: " + res.tools + " checks, verification " + res.verification + ".", res.verification === "OK" ? "ok" : "error");
+  S.leave = new Set(((S.build && S.build.tune) || {}).off_default || []);
+  toast("Draft built: " + res.tools + " checks from " + (res.rounds || 1) + " round" + ((res.rounds || 1) > 1 ? "s" : "") + ", verification " + res.verification +
+    (res.unstable ? ", " + res.unstable + " unstable here" : "") + ".", res.verification === "OK" ? "ok" : "error");
   go("review");
 }
 
@@ -427,18 +439,44 @@ function stepReview() {
   const panel = $("panel");
   if (!b) { mount(panel, el("div", { class: "muted" }, "Capture and teach first.")); return; }
   const v = b.verification || {};
-  const rows = (b.rows || []).map((r) => el("tr", {},
-    el("td", {}, r.capture_id ? el("img", { src: prev(r.capture_id, 240), alt: "Close-up of " + r.name, loading: "lazy" }) : el("span", { class: "muted small" }, "overview")),
-    el("td", {}, el("div", {}, r.name), el("div", { class: "muted" }, r.check)),
-    el("td", { class: "ap-num" }, el("div", {}, val(r)), r.limits ? el("div", { class: "small muted ap-tol" }, lim(r.limits)) : null),
-    el("td", {}, el("span", { class: "ap-st " + (r.status === "left out" ? "left" : r.status) }, r.status || "-"))));
+  const tune = b.tune || null;
+  const capOf = (r, rnd) => (b.round_captures && b.round_captures[String(rnd)] && b.round_captures[String(rnd)][r.shot]) || null;
+  // lane TUNE: per check the spread over the rounds (min / mean / max), the limit and the margin to the nearest good value;
+  // "unstable here" with the reason and a suggestion; "Use" switches a check off before saving
+  const spread = (r) => (r.stats || []).filter((c) => c.n).map((c) => el("div", { class: "ap-spread" + (c.unstable ? " warn" : "") },
+    el("span", {}, c.value.replaceAll("_", " ") + " " + fmtNum(c.min, 2) + " / " + fmtNum(c.mean, 2) + " / " + fmtNum(c.max, 2)),
+    el("span", { class: "muted" }, "  limit " + (c.lo !== null && c.lo !== undefined ? ">= " + fmtNum(c.lo, 3) : "") + (c.hi !== null && c.hi !== undefined ? " <= " + fmtNum(c.hi, 3) : "") +
+      (c.margin !== null && c.margin !== undefined ? ", margin " + fmtNum(c.margin, 2) : ""))));
+  const rows = (b.rows || []).map((r) => {
+    const t = r.tool || r.id;
+    const use = tune && r.status !== "left out" && t !== "locator" ? el("input", { type: "checkbox", checked: S.leave.has(t) ? null : true, "aria-label": "Use " + r.name }) : null;
+    if (use) use.addEventListener("change", () => { if (use.checked) S.leave.delete(t); else S.leave.add(t); tr.classList.toggle("ap-off", !use.checked); });
+    const worst = (r.stats || []).map((c) => c.worst_round).find((x) => x);
+    const wcap = r.unstable && worst ? capOf(r, worst) : null;
+    const tr = el("tr", { class: (r.unstable ? "ap-unstable" : "") + (S.leave.has(t) ? " ap-off" : "") },
+      el("td", {}, r.capture_id ? el("img", { src: prev(r.capture_id, 240), alt: "Close-up of " + r.name, loading: "lazy" }) : el("span", { class: "muted small" }, "overview")),
+      el("td", {}, el("div", {}, r.name), el("div", { class: "muted" }, r.check),
+        r.unstable ? el("div", {}, el("span", { class: "ap-flag" }, "unstable here")) : null,
+        ...((r.reasons || []).map((x) => el("div", { class: "ap-why" }, x))),
+        r.unstable && r.suggestion ? el("div", { class: "ap-sug" }, "Suggestion: " + r.suggestion) : null,
+        wcap ? el("a", { class: "small", href: prev(wcap, 1280), target: "_blank", rel: "noopener" }, "picture of round " + worst + " (nearest the limit)") : null),
+      el("td", { class: "ap-num" }, el("div", {}, val(r)), tune && (r.stats || []).length ? el("div", { class: "small ap-tol" }, ...spread(r)) : r.limits ? el("div", { class: "small muted ap-tol" }, lim(r.limits)) : null),
+      el("td", {}, el("span", { class: "ap-st " + (r.status === "left out" ? "left" : r.status) }, r.status || "-")),
+      tune ? el("td", {}, use) : null);
+    return tr;
+  });
+  const okRounds = tune ? tune.verdicts.filter((x) => x.total === "OK").length : null;
   mount(panel,
     el("div", { class: "ap-card" }, el("h2", {}, "5  Review"),
       el("div", { class: "ap-row" }, el("span", {}, "On the good part:"), el("span", { class: "ap-st " + (v.ok ? "OK" : "NG") }, v.total || "-"),
         el("span", { class: "muted small" }, (b.tools || []).length + " checks, " + ((b.roles || []).length - 1) + " aimed close-ups")),
-      b.capture && b.capture.elapsed_s ? el("div", { class: "small muted" }, "Close-ups took " + secs(b.capture.elapsed_s) + " (plan " + secs(b.estimate_s) + ").") : null),
-    el("div", { class: "ap-card" }, el("table", { class: "ap-review" }, el("colgroup", {}, el("col", { class: "c-img" }), el("col", {}), el("col", { class: "c-val" }), el("col", { class: "c-st" })),
-      el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, "Value / tolerance"), el("th", { "aria-label": "Result" }, ""))), el("tbody", {}, ...rows))),
+      tune ? el("div", { class: "small" }, "Limits from " + tune.rounds + " rounds of the good part: OK on " + okRounds + " of " + tune.rounds + " rounds" +
+        (tune.unstable.length ? "; " + tune.unstable.length + " check" + (tune.unstable.length > 1 ? "s" : "") + " unstable here." : "."),
+        helpTip("", "Each limit comes from all rounds (rules " + tune.rules + "): an 'at least' limit = smallest good value minus max(3 x sigma, a relative margin), never below a floor that still catches the fault (a blocked hole about 0 %, a missing clip, a missing label); 'at most' is the mirror. Min / mean / max are over the rounds; the margin is the distance from the limit to the nearest good value. Untick 'Use' to leave a check out of the saved draft."))
+        : el("div", { class: "small ap-warn" }, "Limits taught on one picture: use 3 or more rounds, or 'Set limits from good results' after test runs, before approval."),
+      b.capture && b.capture.elapsed_s ? el("div", { class: "small muted" }, (tune ? "Pictures" : "Close-ups") + " took " + secs(b.capture.elapsed_s) + " (plan " + secs(b.estimate_s) + (tune ? " a round" : "") + ").") : null),
+    el("div", { class: "ap-card" }, el("table", { class: "ap-review" + (tune ? " tuned" : "") }, el("colgroup", {}, el("col", { class: "c-img" }), el("col", {}), el("col", { class: "c-val" }), el("col", { class: "c-st" }), tune ? el("col", { class: "c-use" }) : null),
+      el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, tune ? "Value / min, mean, max / limit" : "Value / tolerance"), el("th", { "aria-label": "Result" }, ""), tune ? el("th", {}, "Use") : null)), el("tbody", {}, ...rows))),
     (b.dropped || []).length ? el("div", { class: "ap-card" }, el("h2", {}, "Left out"), el("ul", { class: "ap-ev" }, ...b.dropped.map((d) => el("li", {}, (d.name || d.id) + ": " + d.why)))) : null,
     (b.notes || []).length ? el("div", { class: "ap-card" }, el("ul", { class: "ap-ev" }, ...b.notes.map((n) => el("li", {}, n)))) : null,
     el("div", { class: "ap-row" }, button("Next: save the draft", () => go("save"), { kind: "primary" })));
@@ -459,7 +497,7 @@ function stepSave() {
 }
 
 async function doSave(b, name, number) {
-  const r = await act(b, () => api("POST", "/api/auto/save", { capture_id: S.cap.id, name: name || "", number: number ? Number(number) : null }),
+  const r = await act(b, () => api("POST", "/api/auto/save", { capture_id: S.cap.id, name: name || "", number: number ? Number(number) : null, off: [...S.leave] }),
     (x) => "Saved program No." + String(x.number).padStart(3, "0") + " rev " + x.revision + " (draft)");
   if (!r) return;
   S.saved = r; renderSteps(); savedView();

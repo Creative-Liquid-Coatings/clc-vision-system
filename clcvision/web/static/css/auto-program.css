@@ -80,3 +80,16 @@
   .ap-panel { max-height: calc(100vh - 220px); gap: 8px; }
   .ap-card { padding: 8px 10px; }
 }
+
+/* lane TUNE: rounds of the good part, spread per check, unstable checks, "Use" switch */
+.ap-inline { display: inline-flex; align-items: center; gap: 6px; }
+.ap-rounds { width: 64px; }
+.ap-review col.c-use { width: 40px; }
+.ap-review.tuned col.c-val { width: 42%; }
+.ap-spread { white-space: normal; line-height: 1.25; margin-top: 2px; }
+.ap-spread.warn { color: var(--warn); }
+.ap-review tr.ap-unstable td { background: var(--warn-bg); }
+.ap-review tr.ap-off td { opacity: .45; }
+.ap-flag { font-size: .72rem; padding: 0 6px; border-radius: 10px; border: 1px solid var(--warn); color: var(--warn); white-space: nowrap; }
+.ap-why { font-size: .78rem; color: var(--warn); margin-top: 2px; }
+.ap-sug { font-size: .78rem; color: var(--muted); margin-top: 2px; }

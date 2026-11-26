@@ -57,7 +57,8 @@ def _program(ctx: Any, number: int, revision: int) -> Program:
 
 
 def _of_revision(ctx: Any, number: int, revision: int, flag: str | None, limit: int) -> list[Any]:
-    filters: dict[str, Any] = {"program": int(number), "program_number": int(number), "challenge": False}
+    filters: dict[str, Any] = {"program": int(number), "program_number": int(number), "revision": int(revision),
+                               "challenge": False}
     if flag in ("test", "production"):
         filters["is_test"] = flag == "test"
     rows = ctx.station.results(limit=SCAN, offset=0, filters=filters)
