@@ -224,3 +224,17 @@ def test_plain_text_strips_class_names(raw, want) -> None:
 def test_diagnostics_rows_use_plain_text() -> None:
     js = src("js/page-cameras-live.js")
     assert 'el("span", { class: "diag-text" }, plainText(c.text))' in js
+
+
+def test_panorama_plan_only_counts_without_moving(env) -> None:
+    """TIDYA: the panorama question shows exact picture counts (plan_only answers without a job or a move)."""
+    before = env.client.get(f"/api/ptz/{SER}").json().get("pose")
+    r = env.client.post(f"/api/ptz/{SER}/panorama", json={"around": True, "plan_only": True})
+    assert r.status_code == 200, r.text
+    around = r.json()["pictures"]
+    assert around > 0 and "job_id" not in r.json()
+    full = env.client.post(f"/api/ptz/{SER}/panorama", json={"plan_only": True}).json()["pictures"]
+    assert full >= around
+    assert env.client.get(f"/api/ptz/{SER}").json().get("pose") == before
+    js = src("js/page-inspect.js")
+    assert "plan_only: true" in js and "panoramaChoice(await panoramaCounts(serial))" in js

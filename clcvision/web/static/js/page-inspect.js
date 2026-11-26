@@ -137,15 +137,20 @@ function renderLeft() {
 // pictures and about how long (about 2 s a picture on this station).
 const PANO_S = 2;
 const aboutTime = (s) => (s < 90 ? "about " + Math.round(s) + " s" : "about " + Math.round(s / 60) + " min");
-function panoramaChoice() {
+function panoramaChoice(n = {}) {
+  // TIDYA: exact counts from POST .../panorama {plan_only} when the camera answers; typical counts otherwise
+  const aroundText = n.around ? n.around + " pictures centred on where the camera looks now, " + aboutTime(n.around * PANO_S) + "."
+    : "about 9 pictures centred on where the camera looks now, " + aboutTime(9 * PANO_S) + ".";
+  const fullText = n.full ? "everything the camera can reach, " + n.full + " pictures, " + aboutTime(n.full * PANO_S) + "."
+    : "everything the camera can reach, often 60 to 90 pictures, about 2 to 3 min.";
   return new Promise((resolve) => {
     let pick = null;
     const around = el("button", { class: "btn primary", type: "button" }, "Around the current view");
     const full = el("button", { class: "btn", type: "button" }, "Full range");
     const no = el("button", { class: "btn", type: "button" }, "Cancel");
     const body = el("div", { class: "ins-pano-q" },
-      el("p", {}, el("strong", {}, "Around the current view: "), "about 9 pictures centred on where the camera looks now, " + aboutTime(9 * PANO_S) + "."),
-      el("p", {}, el("strong", {}, "Full range: "), "everything the camera can reach, often 60 to 90 pictures, about 2 to 3 min."),
+      el("p", {}, el("strong", {}, "Around the current view: "), aroundText),
+      el("p", {}, el("strong", {}, "Full range: "), fullText),
       el("p", { class: "small muted" }, "The camera moves while it runs. Cancel stops it and the camera goes back to where it started."));
     const dlg = dialog("PTZ panorama", body, [no, full, around]);
     dlg.classList.add("confirm");
@@ -156,8 +161,14 @@ function panoramaChoice() {
     around.focus();
   });
 }
+async function panoramaCounts(serial) {
+  const url = "/api/ptz/" + encodeURIComponent(serial) + "/panorama";
+  const one = (body) => api("POST", url, { ...body, plan_only: true }, { quiet: true }).then((r) => Number(r.pictures) || 0).catch(() => 0);
+  const [around, full] = await Promise.all([one({ around: true }), one({})]);
+  return { around, full };
+}
 async function panorama(btn, serial) {
-  const pick = await panoramaChoice();
+  const pick = await panoramaChoice(await panoramaCounts(serial));
   if (!pick) return;
   await act(btn, async () => {
     const r = await api("POST", "/api/ptz/" + encodeURIComponent(serial) + "/panorama", pick === "around" ? { around: true } : {});
