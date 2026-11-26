@@ -83,8 +83,9 @@ def test_retire_and_bring_back(rig):
     assert done.state == "retired" and rig.programs.is_retired(8)
     assert rig.programs.get(8).state == "retired"
     assert 8 in rig.programs.retired() and rig.programs.retired()[8]["by"] == "eng"
-    with pytest.raises(ServiceError):                          # never activated, never on trial
+    with pytest.raises(ServiceError) as e:                     # never activated, never on trial
         rig.programs.activate(8, d.revision, "eng")
+    assert e.value.code == "program-retired" and "Bring it back" in e.value.action
     with pytest.raises(ServiceError) as e:
         rig.station.set_trial(8, d.revision, "eng")
     assert e.value.code == "program-retired"

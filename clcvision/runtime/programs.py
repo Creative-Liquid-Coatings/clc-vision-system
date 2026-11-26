@@ -248,6 +248,10 @@ class ProgramServiceImpl:
         user = _user(user)
         with self._lock, self._store.transaction():
             prog = self.get(number, revision)
+            if prog.state == "retired":
+                raise ServiceError("program-retired",
+                                   f"Program No.{int(number):03d} is retired: it cannot be activated.",
+                                   "Bring it back on the Programs page (More > Bring back) first.")
             if prog.state not in ("approved", "active"):
                 raise ServiceError("not-approved", f"Program No.{int(number):03d} rev {revision} is {prog.state}; "
                                    "only an approved revision can be activated.", "Ask quality to approve it first.")
