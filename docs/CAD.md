@@ -142,8 +142,9 @@ Keyence-class station, inspect.silhouette now also judges flash and short shots 
   the locator's scale / angle jitter - No.102 jumps between two poses 1.3 deg and 1.3 % apart); then extra material
   outside the envelope (+ `good_band_mm`) and missing material inside the core (- `good_band_mm`), after an opening
   of `good_open_px`, give `flash_mm2 / flash_px / flash_x_px / flash_y_px / flash_where` and the same for `short_*`,
-  plus `good_fit_mm`. Boxes on the result picture; the message speaks plain words: *Extra material (flash?): 412 mm2
-  at the lower edge, allowed up to 189 mm2* (reason 15) / *Material missing (short shot?)* (reason 16). About 10-18 ms
+  plus `good_fit_mm`. Boxes on the result picture; the message speaks plain words: *Extra material (flash?) 412 mm2
+  at the lower edge, allowed up to 189 mm2* (reason 15 "Against the good part") / *Material missing (short shot?) ...*
+  (reason 16); a drawing-compare failure in the same check keeps its own reason code. About 10-18 ms
   per check at No.102's size on a busy PC (the segmentation itself is ~200 ms). Without a taught outline the tool
   works exactly as before; the drawing values are computed the same way in both cases.
 - **Limits** (`auto_limits.good_outline_limits`): every teaching picture is compared with the outline learned from

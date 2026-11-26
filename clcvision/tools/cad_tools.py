@@ -300,11 +300,12 @@ class SilhouetteInspect(BaseTool):
         ValueSpec("short_where", "", "Where the largest missing region is, in words", numeric=False),
     )
     REASONS = {R_NO_FIXTURE: ("No CAD locator", "Set the fixture (or cad_tool) to a taught locate.cad tool."),
-               15: ("Extra material (flash?)", ("Check the moulding at the marked place. If the part is good, "
-                                                "teach the outline again with this part among the good pictures.")),
-               16: ("Material missing (short shot?)", ("Check the moulding at the marked place. If the part is good, "
-                                                       "teach the outline again with this part among the good "
-                                                       "pictures."))}
+               15: ("Against the good part", ("Extra material (flash?) at the marked place: check the moulding. If "
+                                              "the part is good, teach the outline again with this part among the "
+                                              "good pictures.")),
+               16: ("Against the good part", ("Material missing (short shot?) at the marked place: check the "
+                                              "moulding. If the part is good, teach the outline again with this "
+                                              "part among the good pictures."))}
     DEFAULT_LIMITS = {"out_of_view_pct": Limits(hi=1.0), "missing_pct": Limits(hi=2.0), "extra_pct": Limits(hi=3.0),
                       "largest_missing_pct": Limits(hi=1.0)}
 
@@ -383,12 +384,12 @@ class SilhouetteInspect(BaseTool):
                          style=None if over else "info")
 
     def judge(self, values: dict[str, Any], limits: dict[str, Limits]) -> list[tuple[int, str]]:
-        """As every tool, but the comparison with the taught good part speaks plain words and comes first:
-        'Extra material (flash?): 412 mm2 at the lower edge, allowed up to 150 mm2'."""
+        """As every tool (same order: a drawing-compare failure keeps its reason code), but the comparison with the
+        taught good part speaks plain words: 'Extra material (flash?) 412 mm2 at the lower edge, allowed up to
+        150 mm2' (reason 15 "Against the good part"; 16 for missing material)."""
         failures = super().judge(values, limits)
         names = {i: v.name for i, v in enumerate(self.VALUES, start=1)}
-        plain: list[tuple[int, str]] = []
-        rest: list[tuple[int, str]] = []
+        out: list[tuple[int, str]] = []
         for code, detail in failures:
             name = names.get(code, "")
             key = name.split("_")[0]
@@ -399,10 +400,11 @@ class SilhouetteInspect(BaseTool):
                 where = values.get(f"{key}_where") or ""
                 bound = f"allowed up to {lim.hi:g} {unit}" if lim.hi is not None else f"at least {lim.lo:g} {unit}"
                 code = 15 if key == "flash" else 16
-                plain.append((code, f"{float(x):.0f} {unit} {where}, {bound}".replace("  ", " ")))
+                words = "Extra material (flash?)" if key == "flash" else "Material missing (short shot?)"
+                out.append((code, f"{words} {float(x):.0f} {unit} {where}, {bound}".replace("  ", " ")))
             else:
-                rest.append((code, detail))
-        return plain + rest
+                out.append((code, detail))
+        return out
 
 
 def silhouette_values_at(resources: dict[str, Any], spec: Any, img: np.ndarray, part: str, x_px: float, y_px: float,
