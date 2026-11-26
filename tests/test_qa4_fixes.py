@@ -218,3 +218,25 @@ def test_result_page_leaves_out_empty_values():
     js = src("js/page-result.js")
     assert "Object.entries(t.values || {}).filter(([, v]) => v !== null && v !== undefined)" in js
 
+
+def test_studio_source_copy_works_on_a_real_library_without_the_collection(tmp_path, monkeypatch):
+    """QA4-C M1: a real LibraryService refuses list() of an unknown collection; the copy must still make it."""
+    import numpy as np
+
+    import clcvision.inspect as inspect_pkg
+    from clcvision.library.service import ImageLibraryImpl as LibraryService
+    from clcvision.web.routes import studio
+    lib = LibraryService(tmp_path / "library")
+    assert studio.SOURCE_COLLECTION not in {c.get("id") for c in lib.collections()}
+    img = np.full((60, 80, 3), 128, np.uint8)
+    monkeypatch.setattr(inspect_pkg, "get_captures", lambda ctx: types.SimpleNamespace(image=lambda cid: img))
+    logged = []
+    ctx = types.SimpleNamespace(library=lib, audit=types.SimpleNamespace(log=lambda *a: logged.append(a)))
+    prog = types.SimpleNamespace(number=905)
+    assert studio.source_image_id(ctx, prog, "Eve", cid="c20261126-000000-abcdef") is None   # reading never copies
+    first = studio.source_image_id(ctx, prog, "Eve", copy=True, cid="c20261126-000000-abcdef")
+    assert first, "the copy must create the collection and return the new image id"
+    assert studio.SOURCE_COLLECTION in {c.get("id") for c in lib.collections()}
+    again = studio.source_image_id(ctx, prog, "Eve", cid="c20261126-000000-abcdef")
+    assert again == first and logged and logged[0][0] == "studio.source_copied"
+

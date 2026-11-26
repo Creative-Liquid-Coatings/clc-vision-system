@@ -716,9 +716,14 @@ def source_image_id(ctx: AppContext, program: Program, user: str = "", *, copy: 
     if not cid or lib is None:
         return None
     try:
-        for meta in lib.list(SOURCE_COLLECTION, limit=1000):
-            if cid in str(meta.get("filename") or meta.get("id") or ""):
-                return str(meta["id"])
+        # QA4 (QA4-C M1): list only a collection that exists - a real library refuses an unknown one, and that refusal
+        # ended here before the collection was ever made: every Studio open of a wizard / Inspect draft said
+        # "source-copy-failed" on a real station
+        known = {c.get("id") for c in lib.collections()}
+        if SOURCE_COLLECTION in known:
+            for meta in lib.list(SOURCE_COLLECTION, limit=1000):
+                if cid in str(meta.get("filename") or meta.get("id") or ""):
+                    return str(meta["id"])
         if not copy:
             return None
         import cv2
@@ -728,7 +733,7 @@ def source_image_id(ctx: AppContext, program: Program, user: str = "", *, copy: 
         if not ok:
             return None
         ensure = getattr(lib, "ensure_collection", None)
-        if callable(ensure) and not any(c.get("id") == SOURCE_COLLECTION for c in lib.collections()):
+        if callable(ensure) and SOURCE_COLLECTION not in known:
             ensure(SOURCE_COLLECTION, "Inspect captures", "upload", "Pictures programs were made from on the Inspect page")
         who = user or "studio"
         added = lib.add(buf.tobytes(), f"{cid}.png", SOURCE_COLLECTION, user=who)
