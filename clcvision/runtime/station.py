@@ -1503,7 +1503,8 @@ class StationServiceImpl:
         else:
             got = dict(getattr(applied, "read_back", None) or {})
         missing = {k for k in not_taken if k in want}
-        outside = dict(outside or {})
+        # what this profile writes: a setting changed outside that the new profile does not set is not put back
+        outside = {k: v for k, v in (outside or {}).items() if k in want}
         lost = {k: (want.get(k, v[0]), got.get(k, v[1])) for k, v in outside.items() if k in missing}
         if outside:
             self._pin_report(cam.role, serial, {k: v for k, v in outside.items() if k not in lost}, lost)
