@@ -350,9 +350,26 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     pm_ok, pm_why = partmap_outline_confident(partmap, (w, h)) if partmap else (False, "no part map")
     want_pm = use_partmap is True or (isinstance(use_partmap, str) and use_partmap.lower() in ("yes", "true", "on")) \
         or (use_partmap == "auto" and pm_ok)
-    if partmap and want_pm:
+    reseg: dict[str, Any] = {}
+    hand_mask = None
+    if region is not None and len(region) >= 3:
+        # lane HAND: a drawn area -> the part cut out the way Identify and the wizard do it (inspect/hand.part_mask:
+        # GrabCut with a wide background ring), before the part map's outline (QA4 live: the part map of a too-wide
+        # area was the drawer cabinet) and before the colour split (it took the cabinet behind the part's concave
+        # edge for part, and the drawing then lined up as the other hand: NG 'short shot 8.7 %')
+        try:
+            hm, hm_info = handmod.part_mask(img, np.asarray(region, np.float64).reshape(-1, 2), fill_holes=False)
+        except cv2.error:            # pragma: no cover - degenerate picture
+            hm, hm_info = None, {"loose": True, "why": "GrabCut failed"}
+        reseg["hand_mask"] = {k: v for k, v in hm_info.items() if k in ("share", "border", "loose", "why", "ms")}
+        if hm is not None and not hm_info.get("loose"):
+            got = _shape_from_mask(hm, hm_info)
+            if got is not None:
+                part, hand_mask = got, hm
+                reseg["used"] = "hand mask"
+    if part is None and partmap and want_pm:
         part = from_partmap(partmap)
-    elif partmap and use_partmap == "auto":
+    elif part is None and partmap and use_partmap == "auto":
         warnings.append(f"The part map outline was not used ({pm_why}): the part was found in the picture again.")
     user_area = None
     if region is not None and len(region) >= 3:
@@ -363,22 +380,6 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         except (TypeError, ValueError):
             user_area = None
     grown = grow_area(user_area, (w, h), area_margin) if user_area is not None else None
-    reseg: dict[str, Any] = {}
-    hand_mask = None
-    if part is None and user_area is not None:
-        # lane HAND: the part cut out the way Identify and the wizard do it (inspect/hand.part_mask: GrabCut with a
-        # wide background ring). On the live RH panel the colour split of the area took the cabinet behind the
-        # part's concave edge for part, and the drawing then lined up as the other hand (NG 'short shot 8.7 %').
-        try:
-            hm, hm_info = handmod.part_mask(img, user_area, fill_holes=False)
-        except cv2.error:            # pragma: no cover - degenerate picture
-            hm, hm_info = None, {"loose": True, "why": "GrabCut failed"}
-        reseg["hand_mask"] = {k: v for k, v in hm_info.items() if k in ("share", "border", "loose", "why", "ms")}
-        if hm is not None and not hm_info.get("loose"):
-            got = _shape_from_mask(hm, hm_info)
-            if got is not None:
-                part, hand_mask = got, hm
-                reseg["used"] = "hand mask"
     if part is None:
         try:
             part = segment_part(img, region)
@@ -521,6 +522,23 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                             "check the part.")
             decision["confident"] = False
     timings["hand_ms"] = round((time.perf_counter() - t_h) * 1000.0, 1)
+    if decision["confident"] and decision.get("hand") and geo["hand"] != decision["hand"]:
+        # lane HAND: the hand came from text on the part after the side check: the geometry follows it (the hand's
+        # best hypothesis among the outlines that fit, by its inside)
+        mine = [c for c in hyps if c["hand"] == decision["hand"]]
+        if mine:
+            top_iou = max(c["iou"] for c in hyps)
+            inside = {(s.get("part_number"), s.get("side")): float(s.get("structure") or 0.0)
+                      for s in decision.get("scores") or [] if isinstance(s, dict)}
+            geo = max(mine, key=lambda c: (c["iou"] >= top_iou - handmod.OUTLINE_BAND,
+                                           inside.get((c["part_number"], c["side"]), 0.0), c["iou"]))
+            by_pn[geo["part_number"]] = geo
+            tried = sorted(((float(c["iou"]), c["model"], _Fit(c)) for c in by_pn.values()), key=lambda x: -x[0])
+            own = next((x for x in tried if x[1] is model), own)
+            best_iou, best_model, reg = float(geo["iou"]), geo["model"], _Fit(geo)
+            pose = reg.pose
+            if not decision.get("side"):
+                decision["side"] = geo["side"]
     hand_found = decision.get("hand") if decision["confident"] else None
     wrong_hand = twin is not None and hand_found is not None and hand_found != model.hand
     if twin is not None and not decision["confident"]:
@@ -560,6 +578,10 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
             area_info["outside_grown_pct"] = round(100.0 * out_grown, 2)
             if out_grown > 0.005:
                 ignore = [_outside_polygon(grown, (w, h))]
+        drawn_px = float((_area_mask(user_area, (w, h)) > 0).sum())
+        if drawn_px > 0 and sil_px / drawn_px < WIDE_AREA:
+            warnings.append(f"The drawn area is about {drawn_px / sil_px:.0f} times the part: furniture next to the part "
+                            "can be judged as flash and the hand may not be told - draw the area closer round the part.")
         if out_user > CUT_SHARE:
             area_info["cuts_part"] = True
             msg = (f"The area cuts the part: draw it a little wider ({100.0 * out_user:.0f} % of the drawing's "
@@ -732,6 +754,7 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     }
 
 
+WIDE_AREA = 0.33         # lane HAND: the drawing covers less than this share of the drawn area -> 'draw it closer'
 BAND_MM = 10.0           # lane HAND: missing / extra areas no thicker than this along the edge are not judged
 # lane HAND, measured on the black RH arch panel: the good part (live HD Camera x 3 pictures x 2 areas, reference photo
 # rh_good) judges at most 3.1 % / 1.44 % missing and 2.3 % / 1.64 % extra; a corner cut of 70 px radius

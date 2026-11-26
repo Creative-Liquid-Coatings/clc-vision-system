@@ -259,10 +259,11 @@ def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[
             (ev if said == m.hand.upper() else ag).insert(
                 0, f"The label says {said}." if said == m.hand.upper() else f"The label says {said}, not {m.hand}.")
         is_best = pn == chosen["part_number"]
+        said_by_decision = " ".join(decision["evidence"])
         if is_best:
-            ev = list(decision["evidence"]) + ev
-        elif decided:
-            ag = [f"Not {m.hand or pn}: " + " ".join(decision["evidence"])] + ag
+            ev = list(decision["evidence"]) + [e for e in ev if e not in said_by_decision]
+        elif decided:      # identify.score_entry puts "Not <hand>: " in front
+            ag = [said_by_decision] + [e for e in ag if e.split(",")[0].rstrip(".") not in said_by_decision]
         score = float(r.get("structure", 0.0)) + (3.0 if (is_best and decided) else 0.0)
         cands[pn] = {"part_number": pn, "hand": m.hand, "iou": round(float(r["iou"]), 4),
                      "edge_fit_px": None if r.get("edge_fit_px") is None else round(float(r["edge_fit_px"]), 2),
