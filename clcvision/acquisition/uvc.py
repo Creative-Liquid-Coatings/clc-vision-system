@@ -415,6 +415,7 @@ class UVCStreamHandle:
             self._cap.release()
         except Exception:  # noqa: BLE001
             pass
+        self._forget_device()          # a re-plugged camera is a new device: its controls are bound again
         why = "the camera is not connected (unplugged?)"
         cap = None
         try:
@@ -454,6 +455,15 @@ class UVCStreamHandle:
         log.warning("USB camera %s (%s) reconnected at index %s after %d attempt(s)", self._name,
                     self.identity.serial, index, self._attempts)
         self._attempts = 0
+
+    def _forget_device(self) -> None:
+        """Release the cached DirectShow control filter of this camera (dshow keeps one per device path)."""
+        forget = getattr(dshow, "forget", None)
+        if callable(forget) and self._path:
+            try:
+                forget(self._path)
+            except Exception:
+                log.debug("USB camera %s: control cache not released", self._name, exc_info=True)
 
     def _remember_controls(self, ctl: dict[str, Any]) -> None:
         autos = {v: k for k, v in dshow.AUTO_FEATURE.items()}     # auto switch -> the value it controls
@@ -693,6 +703,7 @@ class UVCStreamHandle:
             self._cap.release()
         except Exception:  # noqa: BLE001
             pass
+        self._forget_device()
 
 
 def _control_matches(name: str, requested: Any, actual: Any, controls: dict[str, Any]) -> bool:
