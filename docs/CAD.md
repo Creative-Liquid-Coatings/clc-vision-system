@@ -124,6 +124,41 @@ The check works at work_px (default 520 px for the part's longer side) and takes
 * Teach without a pose hint relies on GrabCut seeded by the ROI. Draw the ROI tightly round the part. If the
   report shows a low "fit", give a pose hint or re-teach on a cleaner image.
 
+### Taught good-part outline (lane FLASH, 2026-11-26)
+
+The drawing and the real part differ all round (No.102: a 6-7 % band of "extra" and a 2-4 % largest extra region on
+the GOOD part), so the drawing compare needs loose limits and a 110 x 70 px moulding flash passed it. Like a
+Keyence-class station, inspect.silhouette now also judges flash and short shots against the GOOD PART:
+
+- **Teaching** (Studio Teach of the tool, the program builder's rounds, Studio **Teach outline** = POST
+  `/api/studio/programs/{n}/teach-outline`, engineer+, audited `program.outline_taught`): every good picture's
+  silhouette (the same segmentation as the drawing compare) is mapped into the CAD locator's part frame (mm), lined up
+  with the others (robust edge fit - similarity, truncated so a blob does not pull it) and stacked into an occupancy
+  map. Stored in `resources["good_outline"][tool id][part number]` as three polygon sets in part mm: `mean` (material
+  on at least half the pictures; used to line the reference up), `envelope` (material on at least one good picture;
+  from 80 pictures on, on at least 2.5 %) and `core` (material on all). About 300 points each, ~15 KB of JSON; the
+  program signature (SHA-256 of the program) covers it.
+- **Run**: the mean outline is placed with the locator's pose and lined up with this part's silhouette (this absorbs
+  the locator's scale / angle jitter - No.102 jumps between two poses 1.3 deg and 1.3 % apart); then extra material
+  outside the envelope (+ `good_band_mm`) and missing material inside the core (- `good_band_mm`), after an opening
+  of `good_open_px`, give `flash_mm2 / flash_px / flash_x_px / flash_y_px / flash_where` and the same for `short_*`,
+  plus `good_fit_mm`. Boxes on the result picture; the message speaks plain words: *Extra material (flash?): 412 mm2
+  at the lower edge, allowed up to 189 mm2* (reason 15) / *Material missing (short shot?)* (reason 16). About 10-18 ms
+  per check at No.102's size on a busy PC (the segmentation itself is ~200 ms). Without a taught outline the tool
+  works exactly as before; the drawing values are computed the same way in both cases.
+- **Limits** (`auto_limits.good_outline_limits`): every teaching picture is compared with the outline learned from
+  the others (leave-one-out, the run's own code); limit = worst x 1.5 + max(0.2 % of the part's area, 20 mm2). From 10
+  pictures on, the single worst is treated as a one-off (its picture is in the envelope now) and the limit rests on the
+  second worst. "Set limits from good results" leaves these two limits alone (a taught picture always reads 0).
+- **Builder**: with 2+ rounds the outline check learns its good outline; when the locator's position is not unique the
+  check is no longer left out - its drawing values get wide limits (worst round + 10 points: wrong part, big shape
+  errors) and the good-part compare does the fine work.
+- **Limits of the method**: it sees what the segmentation sees. Dark-on-dark edges (No.102's right side against the
+  dark rail) show no flash at all; a flash that sticks out further than `band_mm` (25 mm) beyond the drawing can be cut
+  off as background by the segmentation and vanish (also for the drawing compare); a shadow taken for part on one good
+  picture reads like a flash until that picture is taught (No.102: 316 mm2 once in 37 pictures).
+  Offline proof on No.102's 37 good results: lane-flash/REPORT.md.
+
 ## Proof on the original station's samples (neo-assets/samples, 2026-11-21)
 The scripts are in the lane's scratch folder and are not committed. The numbers below come from them.
 * Program: locate.cad (part_numbers PT01356769 RH and PT01356768 LH, ROI round the part on the first image) plus

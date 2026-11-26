@@ -744,6 +744,10 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
     position, pos_flag = _position_check(prog, sets, samples, prop, pose_ambiguity(samples), propose_program)
     tuned, changes = apply(prog, prop["checks"])
     prog.tools = tuned.tools
+    good = _good_outline(prog, sets, runs, pos_flag, notes)       # lane FLASH
+    if good["taught"]:
+        runs = [execute(prog, s) for s in sets]                    # the flash / short-shot values are measured now
+        pos_flag = pos_flag - set(good["kept"])
     # the measured values do not depend on the limits: every round is judged again from its values (as the engine's
     # judge does) - only round 1 runs once more, for the verification shown in the Review step
     first_ex = execute(prog, sets[0])
@@ -802,6 +806,8 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
                            f"{', '.join(str(x) for x in row['rounds_failed'])} of {len(sets)}.")
         if t.id in pos_flag:
             reasons.append(position["reason"])
+        if t.id in good["rows"]:
+            row["good_outline"] = good["rows"][t.id]
         row["unstable"] = bool(reasons) or any(c.get("unstable") for c in checks)
         row["reasons"] = reasons
         row["suggestion"] = (position["suggestion"] if t.id in pos_flag else None) or next(
@@ -823,10 +829,73 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
     if position.get("ambiguous"):
         notes.append(position["reason"] + (" The outline check's limits were learned over both poses."
                                            if position.get("learned_over_both") else
+                                           " The outline check judges flash / short shots against the good part "
+                                           "(its drawing compare only big shape errors)." if good["kept"] else
                                            " The outline check is left out by default."))
     return {"rules": prop["rules"], "rounds": len(sets), "checks": prop["checks"], "changes": changes,
             "verdicts": verdicts, "off_default": off, "unstable": unstable, "ok_rounds": ok_rounds,
             "position": position}
+
+
+GOOD_CAD_GROSS = 10.0      # drawing values of an outline check kept for its good outline: worst round + 10 points
+
+
+def _good_outline(prog: Program, sets: list[dict[str, np.ndarray]], runs: list[Any], pos_flag: set[str],
+                  notes: list[str]) -> dict[str, Any]:
+    """Lane FLASH: every outline check (inspect.silhouette) also learns the part's OWN outline from the rounds (the
+    locator's pose of each round), with flash / short-shot limits from leave-one-out runs over them, so flash and short
+    shots are judged against the good part, not only against the drawing. When the position is not unique here (the
+    drawing compare then moves with the pose), the check stays in: its drawing values get wide limits (worst round +
+    GOOD_CAD_GROSS points: wrong part, big shape errors) and the good-part compare - which lines itself up with the
+    part - does the fine work. Returns {"taught": ids, "kept": ids un-flagged, "rows": per tool summary}."""
+    from ..tools.cad_tools import GOOD_KEY, learn_good_outline
+    from .auto_limits import good_outline_limits
+    out: dict[str, Any] = {"taught": [], "kept": [], "rows": {}}
+    for t in [t for t in prog.tools if t.type == "inspect.silhouette" and t.enabled]:
+        fid = str(t.params.get("cad_tool") or t.fixture or "")
+        items = []
+        cad: dict[str, list[float]] = {}
+        for s, ex in zip(sets, runs):
+            loc = next((x for x in ex.tools if x.tool_id == fid), None)
+            img = s.get(t.camera_role)
+            part = (loc.values or {}).get("part_number") if loc is not None else None
+            if loc is None or loc.pose is None or img is None or loc.status != ToolStatus.OK or not part:
+                continue
+            items.append((img, loc.pose, str(part)))
+            mine = next((x for x in ex.tools if x.tool_id == t.id), None)
+            for k, v in ((mine.values or {}) if mine is not None else {}).items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    cad.setdefault(k, []).append(float(v))
+        if len(items) < 2:
+            notes.append(f"{t.name or t.id}: the good outline needs 2 or more located rounds - drawing compare only.")
+            continue
+        try:
+            learned = learn_good_outline(prog.resources, t, items)
+        except (ValueError, KeyError, cv2.error) as exc:
+            notes.append(f"{t.name or t.id}: the good outline could not be learned ({exc}) - drawing compare only.")
+            continue
+        limits, lnotes = good_outline_limits(learned)
+        lim = dict(t.limits)
+        lim.update(limits)
+        if t.id in pos_flag:
+            for k in ("missing_pct", "extra_pct", "largest_missing_pct", "largest_extra_pct"):
+                if cad.get(k):
+                    lim[k] = Limits(hi=round(min(100.0, max(cad[k]) + GOOD_CAD_GROSS), 2))
+            if cad.get("out_of_view_pct"):
+                lim["out_of_view_pct"] = Limits(hi=round(max(1.0, max(cad["out_of_view_pct"]) + 1.0), 2))
+            out["kept"].append(t.id)
+        t.limits = lim
+        res = dict(prog.resources.get(GOOD_KEY) or {})
+        res[t.id] = learned["refs"]
+        prog.resources[GOOD_KEY] = res
+        out["taught"].append(t.id)
+        out["rows"][t.id] = {"rounds": len(items), "flash_mm2_hi": limits["flash_mm2"].hi,
+                             "short_mm2_hi": limits["short_mm2"].hi, "notes": learned["notes"] + lnotes,
+                             "drawing_gross": t.id in out["kept"]}
+        notes.append(f"{t.name or t.id}: the part's own outline learned from {len(items)} rounds - extra material "
+                     f"(flash?) up to {limits['flash_mm2'].hi:g} mm2 and missing material (short shot?) up to "
+                     f"{limits['short_mm2'].hi:g} mm2 against the good part.")
+    return out
 
 
 def _position_check(prog: Program, sets: list[dict[str, np.ndarray]], samples: list[dict[str, dict[str, Any]]],

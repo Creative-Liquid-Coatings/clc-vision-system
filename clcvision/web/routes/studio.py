@@ -900,6 +900,156 @@ def studio_teach(request: Request, body: dict[str, Any] = Body(...)) -> JSONResp
                   "program": updated.model_dump(mode="json")})
 
 
+# --------------------------------------------------------------------------------------------- lane FLASH
+OUTLINE_MAX_RESULTS = 60
+OUTLINE_SCAN = 500
+OUTLINE_CAD_GROSS = 10.0     # a new outline check's drawing values: worst good + 10 points (wrong part, big errors)
+
+
+def _outline_results(ctx: AppContext, prog: Program, ids: list[int] | None, limit: int) -> list[Any]:
+    """Good (OK, not test-challenge) results of exactly this program revision, newest first, or the given ids."""
+    if ids:
+        out = []
+        for rid in dict.fromkeys(int(i) for i in ids):
+            try:
+                r = ctx.station.result(rid)
+            except (KeyError, LookupError) as exc:
+                raise ServiceError("not-found", f"Result #{rid} does not exist (or was archived).",
+                                   "Pick results that are still stored.") from exc
+            if int(r.program_number) != prog.number or int(r.program_revision) != prog.revision:
+                raise ServiceError("wrong-result", f"Result #{rid} is not of No.{prog.number:03d} rev {prog.revision}.",
+                                   "Pick good results of this program revision only.")
+            if TotalStatus(int(r.total)) != TotalStatus.OK:
+                raise ServiceError("not-good", f"Result #{rid} is not OK.", "Teach the outline from good parts only.")
+            out.append(r)
+        return out[:limit]
+    filters = {"program": prog.number, "program_number": prog.number, "revision": prog.revision, "challenge": False}
+    rows = ctx.station.results(limit=OUTLINE_SCAN, offset=0, filters=filters)
+    return [r for r in rows if int(r.program_revision) == prog.revision
+            and TotalStatus(int(r.total)) == TotalStatus.OK][:limit]
+
+
+def _outline_tool(prog: Program, tool_id: str, add: bool) -> tuple[Program, ToolSpec, bool]:
+    """The outline check to teach; with add=True a new one (fixtured on the first locate.cad tool) when there is
+    none (e.g. the builder left it out because the position was not unique)."""
+    if tool_id:
+        spec = prog.tool(tool_id)
+        if spec is None or spec.type != "inspect.silhouette":
+            raise ServiceError("unknown-tool", f"'{tool_id}' is not an outline check of this program.",
+                               "Pick the program's outline check (inspect.silhouette).")
+        return prog, spec, False
+    found = [t for t in prog.tools if t.type == "inspect.silhouette"]
+    if found:
+        return prog, found[0], False
+    loc = next((t for t in prog.tools if t.type == "locate.cad"), None)
+    if not add or loc is None:
+        raise ServiceError("no-outline-check", f"No.{prog.number:03d} has no outline check"
+                           + ("" if loc is not None else " and no CAD locator") + ".",
+                           "Add an outline check (inspect.silhouette) fixtured on the CAD locator first.")
+    used = {t.id for t in prog.tools}
+    new_id = next(i for i in ("outline", "outline_2", "outline_3", "outline_good") if i not in used)
+    spec = ToolSpec.model_validate({"id": new_id, "type": "inspect.silhouette", "camera_role": loc.camera_role,
+                                    "name": "Outline vs good part (flash / short shot)", "fixture": loc.id,
+                                    "roi": {"shape": "rect", "cx": 0, "cy": 0, "w": 10, "h": 10},
+                                    "params": {"cad_tool": loc.id}})
+    data = prog.model_dump(mode="json")
+    tools = data["tools"]
+    at = next(i for i, t in enumerate(tools) if t["id"] == loc.id) + 1
+    tools.insert(at, spec.model_dump(mode="json"))
+    return parse_program(data), spec, True
+
+
+@router.post("/api/studio/programs/{number}/teach-outline")
+def studio_teach_outline(request: Request, number: int, body: dict[str, Any] = Body(default={})) -> JSONResponse:
+    """Teach outline from good pictures (lane FLASH, engineer+, audited): the outline check learns the part's own
+    outline from the program's good results (or the given result ids) and judges flash / short shots against it.
+    Saved in place on a draft (an approved revision gets a new draft revision). With no outline check yet, one is
+    added (add_tool, default on); its drawing limits are then set wide (worst good + 10 points)."""
+    user = require_role(request, *EDIT_ROLES)
+    ctx = get_ctx(request)
+    _require_engine(ctx, "teach_tool")                 # the engine must be loaded; teach_good_outline is its function
+    rev = body.get("revision")
+    prog = _load_program(ctx, int(number), int(rev) if rev is not None else None)
+    base = body.get("base_sha256")
+    if prog.state == "draft" and isinstance(base, str) and base and prog.content_sha256() != base:
+        raise ServiceError("stale", f"Revision {prog.revision} was changed since you opened it.",
+                           "Reload the studio, then teach the outline again.")
+    if prog.state != "draft":
+        newer = [p for p in _revisions(ctx, prog.number) if p.revision > prog.revision and p.state == "draft"]
+        if newer:
+            raise ServiceError("draft-exists", f"Revision {newer[0].revision} is already an open draft of "
+                                               f"program No.{prog.number:03d}.", "Teach the outline on that draft.")
+    limit = max(1, min(int(body.get("limit") or 40), OUTLINE_MAX_RESULTS))
+    ids = body.get("result_ids") or None
+    rows = _outline_results(ctx, prog, [int(i) for i in ids] if ids else None, limit)
+    if len(rows) < 2:
+        raise ServiceError("too-few-good", f"Only {len(rows)} good result(s) of No.{prog.number:03d} rev "
+                           f"{prog.revision} are stored.", "Run a few good parts (Test is fine), then teach again.")
+    work, spec, added = _outline_tool(prog, str(body.get("tool_id") or ""), bool(body.get("add_tool", True)))
+    roles = {spec.camera_role} | {t.camera_role for t in work.tools if t.id == spec.fixture}
+    from ._imaging import read_image_file
+    frames, used, skipped = [], [], []
+    for r in rows:
+        imgs = {}
+        for role in roles:
+            path = (r.evidence or {}).get(role)
+            img = read_image_file(path) if path else None
+            if img is None:
+                break
+            imgs[role] = img
+        if len(imgs) == len(roles):
+            frames.append(imgs)
+            used.append(int(r.inspection_id))
+        else:
+            skipped.append(int(r.inspection_id))
+    if len(frames) < 2:
+        raise ServiceError("no-pictures", "The good results' pictures are no longer stored.",
+                           "Run a few good parts again, then teach the outline.")
+    from ...engine.teach import teach_good_outline
+    with _engine_slot():
+        outcome = _call_engine("teach-failed", "teach the outline", lambda: teach_good_outline(work, spec.id, frames))
+    new_spec = _coerce_spec(outcome.spec, spec)
+    report = to_jsonable(outcome.report)
+    if added:
+        rows_cad = (report.get("good_outline") or {}).get("cad_values") or []
+        cad = dict(new_spec.limits)
+        for name in ("missing_pct", "extra_pct", "largest_missing_pct", "largest_extra_pct"):
+            worst = max((float(x[name]) for x in rows_cad), default=0.0)
+            cad[name] = {"hi": round(min(100.0, worst + OUTLINE_CAD_GROSS), 2)}
+        oov = max((float(x["out_of_view_pct"]) for x in rows_cad), default=0.0)
+        cad["out_of_view_pct"] = {"hi": round(max(1.0, oov + 1.0), 2)}
+        new_spec = ToolSpec.model_validate({**new_spec.model_dump(mode="json"), "limits": {
+            k: (v.model_dump(mode="json", exclude_none=True) if hasattr(v, "model_dump") else v)
+            for k, v in cad.items()}})
+    resources = merge_resources(work.resources, to_jsonable(outcome.resources))
+    taught = dict(resources["taught"]) if isinstance(resources.get("taught"), dict) else {}
+    taught[f"{spec.id}:outline"] = {"by": user["name"], "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                    "results": used}
+    resources["taught"] = taught
+    data = work.model_dump(mode="json")
+    data["tools"] = [new_spec.model_dump(mode="json") if t.id == spec.id else t.model_dump(mode="json")
+                     for t in work.tools]
+    data["resources"] = resources
+    note = f"Outline taught from {len(used)} good results" + (" (outline check added)" if added else "")
+    if "revision_note" in data:
+        data["revision_note"] = note[:200]
+    updated = parse_program(data)
+    updated = updated.model_copy(update={k: getattr(prog, k) for k in ("state", "author", "approved_by", "approved_at")})
+    saved = ctx.programs.save_draft(updated, user["name"])
+    audit = getattr(ctx, "audit", None)
+    if audit is not None:
+        audit.log("program.outline_taught", user["name"], {
+            "number": prog.number, "from_revision": prog.revision, "revision": saved.revision, "tool_id": spec.id,
+            "tool_added": added, "results": used, "skipped": skipped,
+            "limits": {k: new_spec.limits[k].model_dump(exclude_none=True) for k in ("flash_mm2", "short_mm2")
+                       if k in new_spec.limits}})
+    payload = program_payload(ctx, user, saved)
+    payload["outline"] = {"tool_id": spec.id, "added": added, "results": used, "skipped": skipped,
+                          "report": report, "limits": {k: new_spec.limits[k].model_dump(exclude_none=True)
+                                                       for k in new_spec.limits}}
+    return _json(payload)
+
+
 def _regression_row(expected: str, sample: dict[str, str], payload: dict[str, Any] | None,
                     error: str | None = None) -> dict[str, Any]:
     row: dict[str, Any] = {"image": sample, "image_id": next(iter(sample.values())), "expected": expected,

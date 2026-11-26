@@ -250,6 +250,13 @@ class SilhouetteInspect(BaseTool):
         ParamSpec("local_align", "bool", False, "Refine the drawing's pose against the part's edges at full "
                   "resolution (small window round the fixture's pose) before measuring. Off by default: on program "
                   "No.102 it did not make the measurement steadier (lane STABLE, 2026-11-25)"),
+        # lane FLASH: comparison with the taught good-part outline (only when one is taught - see GOOD_KEY)
+        ParamSpec("good_band_mm", "float", 1.0, "Band round the taught good-part outline that is not judged (on top "
+                  "of the spread the good pictures showed)", "mm", minimum=0.0, maximum=20.0),
+        ParamSpec("good_open_px", "int", 1, "Ignore extra / missing slivers thinner than about twice this (analysis "
+                  "px) along the taught good outline", "px", minimum=0, maximum=4),
+        ParamSpec("good_min_mm2", "float", 0.0, "Ignore extra / missing regions against the good outline smaller "
+                  "than this", "mm2", minimum=0.0),
     )
     VALUES = (
         ValueSpec("out_of_view_pct", "%", "Share of the drawing outside the image (partial view)",
@@ -273,8 +280,31 @@ class SilhouetteInspect(BaseTool):
         ValueSpec("align_dy_px", "px", "Local alignment: drawing moved in y"),
         ValueSpec("align_deg", "deg", "Local alignment: drawing turned"),
         ValueSpec("align_scale", "", "Local alignment: drawing size change (1 = none)"),
+        # lane FLASH: against the taught good-part outline (only when one is taught; see GOOD_KEY). Appended so the
+        # reason codes of the values above stay; index 22 is a text value (22 = R_NO_FIXTURE).
+        ValueSpec("flash_mm2", "mm2", "Largest extra material against the taught good part (flash?)",
+                  action="Extra material at the marked place: check the moulding for flash. If the part is good, "
+                         "teach the outline again with this part among the good pictures."),
+        ValueSpec("short_mm2", "mm2", "Largest missing material against the taught good part (short shot?)",
+                  action="Material missing at the marked place: check the moulding for a short shot. If the part is "
+                         "good, teach the outline again with this part among the good pictures."),
+        ValueSpec("flash_px", "px", "Area of that extra region in picture pixels"),
+        ValueSpec("short_px", "px", "Area of that missing region in picture pixels"),
+        ValueSpec("good_fit_mm", "mm", "How far the taught good outline lies from this part's outline after lining "
+                  "up (median; large = the part or its segmentation differs all round)"),
+        ValueSpec("flash_x_px", "px", "Image x of the largest extra region"),
+        ValueSpec("flash_y_px", "px", "Image y of the largest extra region"),
+        ValueSpec("flash_where", "", "Where the largest extra region is, in words", numeric=False),
+        ValueSpec("short_x_px", "px", "Image x of the largest missing region"),
+        ValueSpec("short_y_px", "px", "Image y of the largest missing region"),
+        ValueSpec("short_where", "", "Where the largest missing region is, in words", numeric=False),
     )
-    REASONS = {R_NO_FIXTURE: ("No CAD locator", "Set the fixture (or cad_tool) to a taught locate.cad tool.")}
+    REASONS = {R_NO_FIXTURE: ("No CAD locator", "Set the fixture (or cad_tool) to a taught locate.cad tool."),
+               15: ("Extra material (flash?)", ("Check the moulding at the marked place. If the part is good, "
+                                                "teach the outline again with this part among the good pictures.")),
+               16: ("Material missing (short shot?)", ("Check the moulding at the marked place. If the part is good, "
+                                                       "teach the outline again with this part among the good "
+                                                       "pictures."))}
     DEFAULT_LIMITS = {"out_of_view_pct": Limits(hi=1.0), "missing_pct": Limits(hi=2.0), "extra_pct": Limits(hi=3.0),
                       "largest_missing_pct": Limits(hi=1.0)}
 
@@ -321,6 +351,58 @@ class SilhouetteInspect(BaseTool):
             big = max(stats["extra_contours"], key=lambda c: abs(polygon_area(np.asarray(c, np.float64).reshape(-1, 2))))
             cx, cy = np.asarray(big, np.float64).reshape(-1, 2).mean(axis=0)
             out.draw("point", [[float(cx), float(cy)]], f"extra {stats['extra_pct']:.1f} %")
+        ref = good_outline_ref(ctx.resources, self.spec.id, part)
+        if ref is not None:
+            self._good_part(stats, pose, ref, params, out)
+
+    def _good_part(self, stats: dict[str, Any], pose: Pose2D, ref: dict[str, Any], params: dict[str, Any],
+                   out: ResultBuilder) -> None:
+        """lane FLASH: this part's silhouette against the taught good-part outline (values, place, boxes)."""
+        try:
+            g = good_outline_compare(stats, pose, ref, params)
+        except (cv2.error, ValueError, KeyError, IndexError) as exc:
+            raise ToolFailure(ToolStatus.ERROR, 92, f"comparison with the taught good outline failed: {exc}") from exc
+        k = 0.5 * (stats["_geom"][2] + stats["_geom"][3])
+        limits = self.effective_limits()
+        for i, poly in enumerate(g["envelope_full"]):
+            out.draw("polygon", poly, "good part" if i == 0 else "", style="info")
+        out.set("good_fit_mm", g["resid_px"] / max(1e-9, k * pose.scale) if math.isfinite(g["resid_px"]) else 0.0)
+        for key, words in (("flash", "Flash?"), ("short", "Short shot?")):
+            r = g[key]
+            out.set(f"{key}_mm2", r["mm2"])
+            out.set(f"{key}_px", r["px"])
+            out.set(f"{key}_x_px", r["x"])
+            out.set(f"{key}_y_px", r["y"])
+            out.set(f"{key}_where", r["where"])
+            if r["box"] is not None and r["mm2"] > 0:
+                x0, y0, x1, y1 = r["box"]
+                x0, y0, x1, y1 = x0 - 4, y0 - 4, x1 + 4, y1 + 4
+                lim = limits.get(f"{key}_mm2")
+                over = lim is not None and not lim.check(float(r["mm2"]))
+                out.draw("polygon", [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], f"{words} {r['mm2']:.0f} mm2",
+                         style=None if over else "info")
+
+    def judge(self, values: dict[str, Any], limits: dict[str, Limits]) -> list[tuple[int, str]]:
+        """As every tool, but the comparison with the taught good part speaks plain words and comes first:
+        'Extra material (flash?): 412 mm2 at the lower edge, allowed up to 150 mm2'."""
+        failures = super().judge(values, limits)
+        names = {i: v.name for i, v in enumerate(self.VALUES, start=1)}
+        plain: list[tuple[int, str]] = []
+        rest: list[tuple[int, str]] = []
+        for code, detail in failures:
+            name = names.get(code, "")
+            key = name.split("_")[0]
+            x = values.get(name)
+            if name in GOOD_VALUES and isinstance(x, (int, float)) and math.isfinite(float(x)):
+                lim = limits[name]
+                unit = "mm2" if name.endswith("mm2") else "px"
+                where = values.get(f"{key}_where") or ""
+                bound = f"allowed up to {lim.hi:g} {unit}" if lim.hi is not None else f"at least {lim.lo:g} {unit}"
+                code = 15 if key == "flash" else 16
+                plain.append((code, f"{float(x):.0f} {unit} {where}, {bound}".replace("  ", " ")))
+            else:
+                rest.append((code, detail))
+        return plain + rest
 
 
 def silhouette_values_at(resources: dict[str, Any], spec: Any, img: np.ndarray, part: str, x_px: float, y_px: float,
@@ -463,7 +545,9 @@ def _measure(img: FrameImage, poly: np.ndarray, px_per_mm: float, params: dict[s
            "iou": inter / max(1.0, union),
            "ignored_pct": 100.0 * float((exp_b & vis_b & ~judged).sum()) / max(1.0, exp_vis),
            "missing_contours": contours_of(miss_regions), "extra_contours": contours_of(extra_regions),
-           "ms": (time.perf_counter() - t0) * 1000.0}
+           "ms": (time.perf_counter() - t0) * 1000.0,
+           # lane FLASH: the segmented silhouette itself (analysis size) for the comparison with the taught good part
+           "_obs": observed, "_vis": vis_b, "_geom": (x0, y0, kx, ky)}
     return res
 
 
@@ -502,3 +586,317 @@ def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, para
     """Missing / extra material of the part against the drawing polygon (full-res image px). See SilhouetteInspect.
     'ignore' polygons (image px) are regions taught as unreliable on OK parts (dark flange on dark background...)."""
     return _measure(img, poly, px_per_mm, params, ignore)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Taught good-part outline (lane FLASH, 2026-11-26).
+# The drawing and the real part differ all round (No.102: a 6-7 % band of "extra" and a 2-4 % largest extra region on
+# the GOOD part), so the drawing compare needs loose limits and a moulding flash of 110 x 70 px passed. The tool can
+# therefore also learn the part's OWN outline from the good teaching pictures: every good silhouette is mapped into the
+# locator's part frame (mm), lined up with the others (robust edge fit: a flash blob does not pull it), and stacked into
+# an occupancy map. Stored per part number in resources["good_outline"][tool id][part] as three small polygon sets in
+# part mm - "mean" (in at least half the good pictures, used to line the reference up at run time), "envelope" (good
+# material can reach this far) and "core" (always material on a good part) - so the program JSON stays small and the
+# program signature (sha256 of the whole program) covers it. At run time the reference is lined up with this part's
+# silhouette and: material outside the envelope (+ band) = extra (flash?), no material inside the core (- band) =
+# missing (short shot?). Limits come from leave-one-out runs over the teaching pictures (worst good + margin).
+GOOD_KEY = "good_outline"
+GOOD_VERSION = 1
+GOOD_VALUES = ("flash_mm2", "flash_px", "short_mm2", "short_px")
+GOOD_RARE = 0.025    # from 80 good pictures on, material seen on fewer than 2.5 % of them is not "good part"
+
+
+def good_outline_ref(resources: dict[str, Any], tool_id: str, part: str) -> dict[str, Any] | None:
+    """The taught good-part outline of this tool and part number, or None (the tool then works on the drawing only)."""
+    ref = ((resources.get(GOOD_KEY) or {}).get(tool_id) or {}).get(part)
+    if not isinstance(ref, dict) or not ref.get("mean") or not ref.get("envelope"):
+        return None
+    return ref
+
+
+def _mm_to_small(pose: Pose2D, geom: tuple[float, float, float, float]) -> np.ndarray:
+    """2x3 affine: part mm -> analysis-size px of one silhouette measurement (see _measure)."""
+    x0, y0, kx, ky = geom
+    m = pose.matrix()
+    return np.array([[kx * m[0, 0], kx * m[0, 1], kx * (m[0, 2] - x0 + 0.5) - 0.5],
+                     [ky * m[1, 0], ky * m[1, 1], ky * (m[1, 2] - y0 + 0.5) - 0.5]], np.float64)
+
+
+def _compose(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """a after b (2x3 affines)."""
+    return np.hstack([a[:, :2] @ b[:, :2], (a[:, :2] @ b[:, 2:3] + a[:, 2:3])])
+
+
+def _apply(t: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    return np.asarray(pts, np.float64).reshape(-1, 2) @ t[:, :2].T + t[:, 2]
+
+
+def _fill(shape: tuple[int, int], polys: list[np.ndarray]) -> np.ndarray:
+    out = np.zeros(shape, np.uint8)
+    pts = [np.round(np.asarray(q, np.float64).reshape(-1, 2) * 16).astype(np.int32) for q in polys if len(q) >= 3]
+    if pts:
+        cv2.fillPoly(out, pts, 255, cv2.LINE_8, 4)
+    return out
+
+
+def _sdf(mask: np.ndarray) -> np.ndarray:
+    """Signed distance to the mask's boundary (px): + outside, - inside."""
+    m = (mask > 0).astype(np.uint8)
+    out_d = cv2.distanceTransform(1 - m, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    in_d = cv2.distanceTransform(m, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    return (out_d - in_d).astype(np.float32)
+
+
+def align_outline(pts: np.ndarray, sdf: np.ndarray, size: float) -> tuple[np.ndarray, float]:
+    """Similarity (2x3) that moves boundary points onto the zero line of a signed distance map: Gauss-Newton with a
+    shrinking truncation (points further than the truncation from the boundary - a flash blob, a short shot - do not
+    pull), bounded to +-8 % size, +-6 deg and 15 % of the size. Returns (transform, median |distance| after)."""
+    pts = np.asarray(pts, np.float64).reshape(-1, 2)
+    if len(pts) < 8:
+        return np.array([[1.0, 0, 0], [0, 1.0, 0]]), float("nan")
+    if len(pts) > 400:
+        pts = pts[np.linspace(0, len(pts) - 1, 400).astype(int)]
+    gy, gx = np.gradient(sdf.astype(np.float32))
+    stack = cv2.merge([sdf.astype(np.float32), gx.astype(np.float32), gy.astype(np.float32)])
+
+    def look(p: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        mx = p[:, 0].astype(np.float32).reshape(1, -1)
+        my = p[:, 1].astype(np.float32).reshape(1, -1)
+        v = cv2.remap(stack, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).reshape(-1, 3)
+        return v[:, 0].astype(np.float64), v[:, 1:3].astype(np.float64)
+
+    c = pts.mean(axis=0)
+    q = pts - c
+    perp = np.stack([-q[:, 1], q[:, 0]], axis=1)
+    prm = np.zeros(4)                               # a (scale-1), b (rotation), tx, ty
+    lim = np.array([0.08, math.radians(6.0), 0.15 * size, 0.15 * size])
+
+    def moved(v: np.ndarray) -> np.ndarray:
+        return c + (1.0 + v[0]) * q + v[1] * perp + v[2:4]
+
+    for tau in (max(4.0, 0.05 * size), max(2.0, 0.025 * size), 1.5):
+        for _ in range(10):
+            p = moved(prm)
+            r, g = look(p)
+            w = (np.abs(r) < tau).astype(np.float64)
+            if w.sum() < max(8, 0.3 * len(p)):
+                break
+            jac = np.stack([(g * q).sum(axis=1), (g * perp).sum(axis=1), g[:, 0], g[:, 1]], axis=1)
+            jw = jac * w[:, None]
+            h_m = jw.T @ jac + np.diag([1e-3 * size * size, 1e-3 * size * size, 1e-3, 1e-3])
+            step = np.linalg.solve(h_m, -(jw.T @ r))
+            prm = np.clip(prm + step, -lim, lim)
+            if abs(step[2]) + abs(step[3]) < 0.02 and abs(step[0]) * size < 0.02 and abs(step[1]) * size < 0.02:
+                break
+    a, b = 1.0 + prm[0], prm[1]
+    rot = np.array([[a, -b], [b, a]])
+    t = np.hstack([rot, (c - rot @ c + prm[2:4]).reshape(2, 1)])
+    resid = float(np.median(np.abs(look(moved(prm))[0])))
+    return t, resid
+
+
+def _contour_pts(mask: np.ndarray, step: float = 1.0) -> np.ndarray:
+    cs, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs:
+        return np.zeros((0, 2))
+    pts = np.vstack([c.reshape(-1, 2) for c in cs if len(c) >= 8] or [np.zeros((0, 2))]).astype(np.float64)
+    k = max(1, round(step))
+    return pts[::k]
+
+
+def _polys_mm(mask: np.ndarray, origin: np.ndarray, cell: float) -> list[list[list[float]]]:
+    """Outer contours of a grid mask as simplified polygons in part mm (pixel centres)."""
+    cs, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    out = []
+    for c in cs:
+        if cv2.contourArea(c) < 4:
+            continue
+        a = cv2.approxPolyDP(c, 0.35, True).reshape(-1, 2).astype(np.float64)
+        if len(a) >= 3:
+            mm = origin + a * cell
+            out.append([[round(float(x), 2), round(float(y), 2)] for x, y in mm])
+    return out
+
+
+def _where(cx: float, cy: float, box: tuple[float, float, float, float]) -> str:
+    """Plain words for a place on the part as seen in the picture."""
+    x0, y0, x1, y1 = box
+    fx = (cx - x0) / max(1e-6, x1 - x0)
+    fy = (cy - y0) / max(1e-6, y1 - y0)
+    v = "upper" if fy < 0.3 else ("lower" if fy > 0.7 else "")
+    h = "left" if fx < 0.3 else ("right" if fx > 0.7 else "")
+    if v and h:
+        return f"at the {v} {h} corner"
+    if v:
+        return f"at the {v} edge"
+    if h:
+        return f"at the {h} edge"
+    return "near the middle"
+
+
+def good_outline_compare(stats: dict[str, Any], pose: Pose2D, ref: dict[str, Any],
+                         params: dict[str, Any]) -> dict[str, Any]:
+    """This part's silhouette (from silhouette_compare) against the taught good outline: largest extra region
+    (flash?) and largest missing region (short shot?) in mm2 / px with place and box. See GOOD_KEY."""
+    t0 = time.perf_counter()
+    obs = stats["_obs"] > 0
+    vis = stats["_vis"]
+    geom = stats["_geom"]
+    x0, y0, kx, ky = geom
+    sh, sw = obs.shape
+    a = _mm_to_small(pose, geom)
+    mean_polys = [_apply(a, np.asarray(p, np.float64)) for p in ref["mean"]]
+    size = float(max(sw, sh))
+    pts = np.vstack([_contour_pts(_fill((sh, sw), mean_polys))]) if mean_polys else np.zeros((0, 2))
+    sdf = _sdf(obs.astype(np.uint8))
+    t, resid = align_outline(pts, sdf, size) if len(pts) else (np.array([[1.0, 0, 0], [0, 1.0, 0]]), float("nan"))
+    ta = _compose(t, a)
+    env = _fill((sh, sw), [_apply(ta, np.asarray(p, np.float64)) for p in ref["envelope"]])
+    core = _fill((sh, sw), [_apply(ta, np.asarray(p, np.float64)) for p in ref.get("core") or ref["mean"]])
+    k = 0.5 * (kx + ky)
+    band = max(0.0, float(params.get("good_band_mm", 1.0)) * pose.scale * k)
+    rb = round(band)
+    if rb > 0:
+        el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rb + 1, 2 * rb + 1))
+        env = cv2.dilate(env, el)
+        core = cv2.erode(core, el)
+    extra = (obs & (env == 0) & vis).astype(np.uint8)
+    missing = ((core > 0) & ~obs & vis).astype(np.uint8)
+    ro = int(params.get("good_open_px", 1))
+    if ro > 0:
+        el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ro + 1, 2 * ro + 1))
+        extra = cv2.morphologyEx(extra, cv2.MORPH_OPEN, el)
+        missing = cv2.morphologyEx(missing, cv2.MORPH_OPEN, el)
+    mean_full = [(_apply(t, q) + 0.5) / np.array([kx, ky]) + np.array([x0 - 0.5, y0 - 0.5]) for q in mean_polys]
+    allp = np.vstack(mean_full) if mean_full else np.array([[0.0, 0.0], [1.0, 1.0]])
+    box = (float(allp[:, 0].min()), float(allp[:, 1].min()), float(allp[:, 0].max()), float(allp[:, 1].max()))
+    per_px = 1.0 / (kx * ky)
+    mm2_per_px = 1.0 / (pose.scale * pose.scale)
+    min_mm2 = float(params.get("good_min_mm2", 0.0))
+
+    def largest(mask: np.ndarray) -> dict[str, Any]:
+        n, _lab, st, cen = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        best = None
+        for i in range(1, n):
+            area_px = float(st[i, cv2.CC_STAT_AREA]) * per_px
+            if area_px * mm2_per_px < min_mm2:
+                continue
+            if best is None or area_px > best[0]:
+                best = (area_px, i)
+        if best is None:
+            return {"px": 0.0, "mm2": 0.0, "x": float("nan"), "y": float("nan"), "box": None, "where": ""}
+        i = best[1]
+        bx, by, bw, bh = (int(v) for v in st[i, :4])
+        cx = (float(cen[i][0]) + 0.5) / kx + x0 - 0.5
+        cy = (float(cen[i][1]) + 0.5) / ky + y0 - 0.5
+        fb = [(bx) / kx + x0 - 0.5, (by) / ky + y0 - 0.5, (bx + bw) / kx + x0 - 0.5, (by + bh) / ky + y0 - 0.5]
+        return {"px": best[0], "mm2": best[0] * mm2_per_px, "x": cx, "y": cy, "box": fb, "where": _where(cx, cy, box)}
+
+    fl, sh_ = largest(extra), largest(missing)
+    return {"flash": fl, "short": sh_, "align": t, "resid_px": resid, "envelope_full": [
+        (_apply(ta, np.asarray(p, np.float64)) + 0.5) / np.array([kx, ky]) + np.array([x0 - 0.5, y0 - 0.5])
+        for p in ref["envelope"]], "ms": (time.perf_counter() - t0) * 1000.0}
+
+
+def observe_silhouette(resources: dict[str, Any], spec: Any, img: np.ndarray, part: str, pose: Pose2D,
+                       fixture: str = "locator") -> dict[str, Any]:
+    """silhouette_compare for one picture at the given fixture pose, exactly as the tool measures it."""
+    params = parse_params(getattr(spec, "params", None) or {}, SilhouetteInspect.PARAMS)
+    fid = params.get("cad_tool") or getattr(spec, "fixture", None) or fixture
+    entry = cadviews.view_entry(resources, fid)
+    view = cadviews.view_for(entry, part)
+    if view is None:
+        raise ValueError(f"{fid} has no view of {part}")
+    frame = img if isinstance(img, FrameImage) else FrameImage(img)
+    if params.get("local_align"):
+        pose = polish_pose(frame, entry, part, pose)
+    poly = cadviews.outline_in_image(view, entry, pose)
+    ignore = [pose.apply(np.asarray(q, np.float64)) for q in
+              ((resources.get("silhouette_ignore") or {}).get(getattr(spec, "id", "")) or {}).get(part, [])]
+    stats = silhouette_compare(frame, poly, pose.scale, params, ignore)
+    stats["_pose"] = pose
+    stats["_params"] = params
+    stats["_poly_mm"] = pose.inverse_apply(poly)
+    return stats
+
+
+def _ref_from_masks(masks: list[np.ndarray], origin: np.ndarray, cell: float, skip: int | None = None,
+                    ) -> dict[str, Any]:
+    use = [m for i, m in enumerate(masks) if i != skip]
+    n = len(use)
+    occ = np.sum([m.astype(np.uint16) for m in use], axis=0)
+    # envelope: material on at least one good picture (from 80 pictures on: on at least GOOD_RARE of them, so one
+    # odd segmentation does not widen it for good); core: material on all of them (but as many)
+    out_n = max(1, int(GOOD_RARE * n))
+    in_n = max(1, n - out_n + 1)
+    return {"mean": _polys_mm(occ * 2 >= n, origin, cell), "envelope": _polys_mm(occ >= out_n, origin, cell),
+            "core": _polys_mm(occ >= in_n, origin, cell), "n": n}
+
+
+def learn_good_outline(resources: dict[str, Any], spec: Any, items: list[tuple[np.ndarray, Pose2D, str]],
+                       ) -> dict[str, Any]:
+    """Learn the good-part outline from good pictures: items = (image, fixture pose, part number). Returns
+    {"refs": {part: ref}, "loo": [{flash_mm2, flash_px, short_mm2, short_px, ...} per picture], "limits": {...},
+    "notes": [...], "spread": {...}}. Leave-one-out: every picture is compared with the outline learned from the
+    others (the same code as the run), so the limits rest on how much a good part really differs from the others."""
+    by_part: dict[str, list[dict[str, Any]]] = {}
+    notes: list[str] = []
+    for i, (img, pose, part) in enumerate(items, start=1):
+        st = observe_silhouette(resources, spec, img, part, pose)
+        st["_index"] = i
+        by_part.setdefault(part, []).append(st)
+    refs: dict[str, Any] = {}
+    loo: list[dict[str, Any]] = []
+    spread: dict[str, Any] = {}
+    for part, sts in by_part.items():
+        p0 = sts[0]
+        params = p0["_params"]
+        _x0, _y0, kx, ky = p0["_geom"]
+        k = 0.5 * (kx + ky)
+        cell = 1.0 / (p0["_pose"].scale * k)          # one grid cell = one analysis px of the first picture
+        pad = float(params["band_mm"]) + 2.0
+        lo = p0["_poly_mm"].min(axis=0) - pad
+        hi = p0["_poly_mm"].max(axis=0) + pad
+        gw, gh = math.ceil((hi[0] - lo[0]) / cell) + 1, math.ceil((hi[1] - lo[1]) / cell) + 1
+        g = np.array([[cell, 0.0, lo[0]], [0.0, cell, lo[1]]])
+        masks: list[np.ndarray] = []
+        for st in sts:
+            gs = _compose(_mm_to_small(st["_pose"], st["_geom"]), g)          # grid -> analysis px
+            m = cv2.warpAffine(st["_obs"], gs, (gw, gh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+            masks.append((m > 127).astype(np.uint8))
+        # line every silhouette up with the first, then with the mean of all (two passes)
+        aligned = list(masks)
+        shifts: list[float] = []
+        for _ in range(2):
+            occ = np.sum([m.astype(np.uint16) for m in aligned], axis=0)
+            refm = (occ * 2 >= len(aligned)).astype(np.uint8) if len(aligned) > 1 else aligned[0]
+            pts = _contour_pts(refm)
+            new, shifts = [], []
+            for m in masks:
+                t, _r = align_outline(pts, _sdf(m), float(max(gw, gh)))
+                # t moves reference points onto this silhouette: sample this silhouette there
+                new.append((cv2.warpAffine(m * 255, t, (gw, gh), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+                            > 127).astype(np.uint8))
+                shifts.append(float(np.hypot(t[0, 2], t[1, 2])) * cell)
+            aligned = new
+        ref = _ref_from_masks(aligned, lo, cell)
+        occ = np.sum([m.astype(np.uint16) for m in aligned], axis=0)
+        ref.update({"version": GOOD_VERSION, "cell_mm": round(cell, 4), "band_mm": float(params["good_band_mm"]),
+                    "area_mm2": round(float((occ * 2 >= len(aligned)).sum()) * cell * cell, 1)})
+        refs[part] = ref
+        ring = (occ > 0) & (occ < len(aligned))
+        spread[part] = {"pictures": len(aligned), "unsure_mm2": round(float(ring.sum()) * cell * cell, 1),
+                        "align_mm_max": round(max(shifts), 2) if shifts else 0.0}
+        for j, st in enumerate(sts):
+            if len(aligned) < 2:
+                break
+            r_j = _ref_from_masks(aligned, lo, cell, skip=j)
+            cmp_ = good_outline_compare(st, st["_pose"], r_j, params)
+            loo.append({"picture": st["_index"], "part": part, "flash_mm2": cmp_["flash"]["mm2"],
+                        "flash_px": cmp_["flash"]["px"], "short_mm2": cmp_["short"]["mm2"],
+                        "short_px": cmp_["short"]["px"], "flash_where": cmp_["flash"]["where"],
+                        "short_where": cmp_["short"]["where"], "resid_px": cmp_["resid_px"]})
+    if len(items) < 3:
+        notes.append(f"The good outline was learned from {len(items)} picture{'s' if len(items) != 1 else ''}: use 3 "
+                     "or more good pictures so the limits rest on a measured spread.")
+    return {"refs": refs, "loo": loo, "notes": notes, "spread": spread}
