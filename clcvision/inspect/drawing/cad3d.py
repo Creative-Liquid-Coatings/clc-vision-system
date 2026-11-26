@@ -321,7 +321,9 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                 progress: Callable[[float, str], None] | None = None, capture_kind: str | None = None,
                 use_partmap: Any = "auto", area_margin: float = AREA_MARGIN,
                 hint_text: str | list[str] | None = None, start_poses: dict[str, Any] | None = None,
-                fast: bool = True, cancel_check: Callable[[], None] | None = None) -> dict[str, Any]:
+                fast: bool = True, cancel_check: Callable[[], None] | None = None,
+                _second_pass: bool = False, _focal_source: str | None = None,
+                _min_start_iou: float | None = None) -> dict[str, Any]:
     """Compare the part in 'image' with a 3D drawing (see the module doc).
 
     region: the area drawn round the part (picture px) - grown by 'area_margin' x its size before the part is
@@ -338,6 +340,15 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     for the twin, the twin starts from the drawing's pose turned over (as Identify does), and the side check renders
     with auto_cad.shade_fast. Without any start pose the compare is the one of before (full view search, side by side
     in worker processes, identical results). fast=False refines start poses with the full-quality fit instead.
+
+    Lane COMPARE (2026-11-26, live false NG 'Short shot 4.1 %' on the good RH part):
+    - focal: without a given focal length the start poses' own one is used (Identify lines the drawing up with the
+      camera's known focal length; the route passes none). Only when none is known is 0.615 x width assumed, and then,
+      before an NG is called, the fit is tried at other lens focal lengths (_focal_sweep) and the best one kept.
+    - the part is cut out round the start pose (Identify / an earlier compare on this picture) when there is one, so a
+      wide area judges the same as a close one; without a start pose an area that holds more than the part (the
+      cut-out runs along its line) with a poor fit is refused with plain advice instead of a verdict on furniture.
+    - the verdict and its limits are explained in plain words (judged["explain"], judged["can_see"]).
     """
     prog = progress or (lambda f, t: None)
     t0 = time.perf_counter()
@@ -345,6 +356,19 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     h, w = img.shape[:2]
     tol = float(tolerance_mm)
     warnings: list[str] = []
+    models_all = [model] + ([twin] if twin is not None else [])
+    starts = _start_poses(start_poses, partmap, (w, h), models_all)
+    focal_px, focal_source = _resolve_focal(focal, starts, w)
+    if _focal_source:
+        focal_source = _focal_source
+    seg_region = region
+    cut_out: dict[str, Any] = {"source": "drawn area" if region is not None and len(region) >= 3 else None}
+    if region is not None and len(region) >= 3:
+        sb = _start_box(starts, start_poses, models_all, (w, h), region)
+        if sb is not None:
+            seg_region = sb["polygon"]
+            cut_out = {"source": "round the pose found before", "from": sb["from"], "box": sb["box"],
+                       "drawn_to_part": sb["drawn_to_part"]}
     prog(0.05, "Finding the part")
     part = None
     pm_ok, pm_why = partmap_outline_confident(partmap, (w, h)) if partmap else (False, "no part map")
@@ -358,7 +382,7 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         # area was the drawer cabinet) and before the colour split (it took the cabinet behind the part's concave
         # edge for part, and the drawing then lined up as the other hand: NG 'short shot 8.7 %')
         try:
-            hm, hm_info = handmod.part_mask(img, np.asarray(region, np.float64).reshape(-1, 2), fill_holes=False)
+            hm, hm_info = handmod.part_mask(img, np.asarray(seg_region, np.float64).reshape(-1, 2), fill_holes=False)
         except cv2.error:            # pragma: no cover - degenerate picture
             hm, hm_info = None, {"loose": True, "why": "GrabCut failed"}
         reseg["hand_mask"] = {k: v for k, v in hm_info.items() if k in ("share", "border", "loose", "why", "ms")}
@@ -418,17 +442,16 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     prog(0.2, f"Registering {model.part_number} {model.hand}".strip())
     t1 = time.perf_counter()
     tried = []
-    starts = _start_poses(start_poses, partmap, (w, h), [model] + ([twin] if twin is not None else []))
     start_used: dict[str, str] = {}
     # lane HAND: both sides of both hands (each drawing on its own - from its start pose when there is one - and
     # each turned over from the other); the side module (_side_and_hand_fn -> inspect/hand.decide, shared with
     # Identify and the wizard: text on the part, then the ribs / clip towers inside the outline) picks one
     models = [model] + ([twin] if twin is not None else [])
     try:
-        hyps = handmod.hypotheses(img, mask, box, models, focal=float(focal or 0.615 * w), fast=fast,
+        hyps = handmod.hypotheses(img, mask, box, models, focal=focal_px, fast=fast,
                                   check=cancel_check,
                                   start_poses={pn: sp for pn, (sp, _how) in starts.items() if sp is not None},
-                                  min_start_iou=START_MIN_IOU, register_fn=lambda *a, **k: register(*a, **k),
+                                  min_start_iou=START_MIN_IOU if _min_start_iou is None else _min_start_iou, register_fn=lambda *a, **k: register(*a, **k),
                                   progress=lambda fr, t: prog(0.2 + 0.35 * fr, t))
     except handmod.HandError as exc:
         raise DrawingError(f"The 3D drawing could not be lined up with the part: {exc}",
@@ -539,6 +562,79 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
             pose = reg.pose
             if not decision.get("side"):
                 decision["side"] = geo["side"]
+    # ------------------------------------------------------------------ lane COMPARE: area and focal length
+    started = any(c.get("started") for c in hyps)
+    border = float((reseg.get("hand_mask") or {}).get("border") or 0.0)
+
+    def second_pass(poses: dict[str, Any]) -> dict[str, Any] | None:
+        """The compare again, cut out round 'poses' (this picture's first fit, kept as the start at >= SECOND_START_MIN
+        overlap); None (go on with the first pass) when it fails or lines the drawing up worse (25c476: a dropped
+        first fit and a fresh search gave overlap 0.75 and 2.2 px/mm)."""
+        try:
+            rep2 = compare_cad(
+                image, model, region=region, partmap=partmap, tolerance_mm=tolerance_mm, twin=twin,
+                focal=focal_px if focal_source != "assumed" else focal, progress=progress, capture_kind=capture_kind,
+                use_partmap=use_partmap, area_margin=area_margin, hint_text=hint_text, start_poses=poses, fast=fast,
+                cancel_check=cancel_check, _second_pass=True, _focal_source=focal_source,
+                _min_start_iou=SECOND_START_MIN)
+        except DrawingError:
+            return None
+        if float(rep2["transform"].get("iou") or 0.0) < best_iou - SECOND_WORSE:
+            return None
+        return _again(t0, rep2)
+
+    if not _second_pass and cut_out.get("source") == "round the pose found before":
+        # the pose found before placed the cut-out; when the drawing lines up elsewhere (a rough start pose: the box
+        # clipped the part's tip on 25c476 and it read 'missing') cut the part out again round the fit
+        fitted = {c["part_number"]: {"pose": c["pose"].to_dict(), "iou": round(float(c["iou"]), 4),
+                                     "source": "the first fit in the cut-out"} for c in by_pn.values()}
+        nb = _start_box({pn: (CameraPose.from_dict(v["pose"]), v["source"]) for pn, v in fitted.items()}, fitted,
+                        models_all, (w, h), region)
+        if nb is not None and max(abs(a - b) for a, b in zip(nb["box"], cut_out["box"])) > RECUT_MOVE_PX:
+            rep2 = second_pass(fitted)
+            if rep2 is not None:
+                return rep2
+            warnings.append("Cutting the part out again round the fitted drawing did not line it up better: the "
+                            "first cut-out is judged.")
+    if user_area is not None and cut_out.get("source") == "drawn area" and not started:
+        fit_box = _pose_box(best_model, pose, (w, h))
+        drawn_px = float(cv2.contourArea(user_area.astype(np.float32)))
+        if not _second_pass and fit_box is not None and best_iou >= FIT_GOOD and \
+                drawn_px > SECOND_PASS_WIDE * fit_box[4]:
+            # a wide area without a pose found before: cut the part out again round the drawing as it lined up
+            again = {c["part_number"]: {"pose": c["pose"].to_dict(), "iou": round(float(c["iou"]), 4),
+                                        "source": "the first fit in the drawn area"} for c in by_pn.values()}
+            rep2 = second_pass(again)
+            if rep2 is not None:
+                return rep2
+        if border > LOOSE_AREA_BORDER and (best_iou < FIT_GOOD or not decision["confident"]):
+            raise DrawingError(
+                f"The drawn area holds more than the part: what stands out runs along the drawn line for "
+                f"{100.0 * border:.0f} % of its outline, and the drawing lines up only loosely (outline overlap "
+                f"{best_iou:.2f}; a good fit is {FIT_GOOD:.2f} or more{'' if decision['confident'] else ', hand not sure'})"
+                " - a verdict here would judge the furniture, not the part.",
+                "Draw the area round the part (a little wider than the part is enough), or press Identify first: the "
+                "compare then cuts the part out round the pose Identify found, whatever area is drawn.")
+    focal_info: dict[str, Any] = {"focal_px": round(float(focal_px), 1), "source": focal_source}
+    if focal_source == "assumed":
+        quick = _material_at(img, best_model, pose, (w, h), user_area, grown, tol, hand_mask, part.outer)
+        if _material_reasons(quick["judged"]):
+            # before an NG on an assumed lens: the wrong focal length bends the drawing's outline (live: 4.1 %
+            # 'missing' on the good part at the assumed 1181 px, 2.0 % at the camera's 1604 px)
+            t_f = time.perf_counter()
+            g = _focal_sweep(img, best_model, pose, box, mask, cancel_check)
+            focal_info["tried"] = [round(ASSUMED_FOCAL * w * k, 1) for k in FOCAL_SWEEP]
+            if g is not None and float(g.iou) >= best_iou + FOCAL_GAIN:
+                focal_info.update(focal_px=round(float(g.pose.f), 1), source="estimated from the fit",
+                                  overlap_before=round(best_iou, 4), overlap_after=round(float(g.iou), 4))
+                geo = dict(geo, pose=g.pose, iou=float(g.iou), edge_fit_px=float(g.edge_fit_px)
+                           if math.isfinite(float(g.edge_fit_px)) else None)
+                by_pn[geo["part_number"]] = geo
+                tried = sorted(((float(c["iou"]), c["model"], _Fit(c)) for c in by_pn.values()), key=lambda x: -x[0])
+                own = next((x for x in tried if x[1] is model), own)
+                best_iou, reg = float(geo["iou"]), _Fit(geo)
+                pose = reg.pose
+            timings["focal_ms"] = round((time.perf_counter() - t_f) * 1000.0, 1)
     hand_found = decision.get("hand") if decision["confident"] else None
     wrong_hand = twin is not None and hand_found is not None and hand_found != model.hand
     if twin is not None and not decision["confident"]:
@@ -556,44 +652,34 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     hand_model = model if not wrong_hand else (twin if twin is not None and twin.hand == hand_found else best_model)
     prog(0.6, "Comparing with the drawing")
     t2 = time.perf_counter()
-    sil = silhouette_mask(best_model, pose, (w, h))
-    cs, _ = cv2.findContours(sil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not cs:
-        raise DrawingError("The drawing's outline is not in the picture at the registered pose.")
-    poly = max(cs, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
-    zc = float((best_model.vertices.mean(axis=0) @ pose.rotation().T + np.asarray(pose.tvec))[2])
-    ppm = pose.f / zc
+    mat = _material_at(img, best_model, pose, (w, h), user_area, grown, tol, hand_mask, part.outer)
+    poly, ppm, zc, ignore, stats = mat["poly"], mat["ppm"], mat["zc"], mat["ignore"], mat["stats"]
     # ------------------------------------------------------------------ does the area cut the part? (QA2 #6)
     area_info: dict[str, Any] = {"drawn": user_area is not None, "margin": round(float(area_margin), 3),
                                  "grown_px": np.round(grown, 1).tolist()[:400] if grown is not None else None,
                                  "outside_drawn_pct": 0.0, "outside_grown_pct": 0.0, "cuts_part": False,
-                                 "segmentation": reseg or None}
-    ignore = None
-    sil_px = float((sil > 0).sum())
+                                 "segmentation": reseg or None, "cut_out": cut_out,
+                                 "second_pass": bool(_second_pass)}
+    sil_px = mat["sil_px"]
     if user_area is not None and sil_px > 0:
-        out_user = float(((sil > 0) & (_area_mask(user_area, (w, h)) == 0)).sum()) / sil_px
+        out_user = mat["out_user"]
         area_info["outside_drawn_pct"] = round(100.0 * out_user, 2)
-        if grown is not None:
-            out_grown = float(((sil > 0) & (_area_mask(grown, (w, h)) == 0)).sum()) / sil_px
-            area_info["outside_grown_pct"] = round(100.0 * out_grown, 2)
-            if out_grown > 0.005:
-                ignore = [_outside_polygon(grown, (w, h))]
-        drawn_px = float((_area_mask(user_area, (w, h)) > 0).sum())
+        area_info["outside_grown_pct"] = round(100.0 * mat["out_grown"], 2)
+        drawn_px = mat["drawn_px"]
         if drawn_px > 0 and sil_px / drawn_px < WIDE_AREA:
-            warnings.append(f"The drawn area is about {drawn_px / sil_px:.0f} times the part: furniture next to the part "
-                            "can be judged as flash and the hand may not be told - draw the area closer round the part.")
+            if cut_out.get("source") == "round the pose found before" or _second_pass:
+                warnings.append(f"The drawn area is about {drawn_px / sil_px:.0f} times the part: the part was cut out "
+                                "round the drawing as it lined up, so furniture in the area is not judged.")
+            else:
+                warnings.append(f"The drawn area is about {drawn_px / sil_px:.0f} times the part: furniture next to the "
+                                "part can be judged as flash and the hand may not be told - draw the area closer round "
+                                "the part.")
         if out_user > CUT_SHARE:
             area_info["cuts_part"] = True
             msg = (f"The area cuts the part: draw it a little wider ({100.0 * out_user:.0f} % of the drawing's "
                    "outline lies outside the drawn area")
             msg += (": that part was not judged)." if ignore else "; it was judged with a margin round the area).")
             warnings.insert(0, msg)
-    from ...tools.cad_tools import (
-        silhouette_compare,  # import only: the station's own short shot / flash logic
-    )
-    from ...tools.common import FrameImage
-    params = dict(SIL_PARAMS, tolerance_mm=tol)
-    stats = silhouette_compare(FrameImage(img), poly, ppm, params, ignore)
     # per-edge deviation (signed: + part beyond the drawing, - missing), in mm at the part's depth
     outer_pts, outer_n = part.outer_with_normals(0.5)
     tree = cKDTree(outer_pts)
@@ -673,16 +759,9 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     # lane HAND: judged on what BOTH the station's silhouette check and the part cut-out (inspect/hand.part_mask)
     # call missing / extra, and only on areas thicker than an edge band: on the live black RH panel the dark side
     # walls and flanges against the dark cabinet read as "no material" (8 % short shot on the good part)
-    judged = _judge_material(stats, hand_mask, sil, ppm, ignore, _side_walls(best_model, pose, (w, h)))
-    lim = JUDGE_LIMITS
-    if judged["missing_pct"] > lim["missing_pct"]:
-        reasons.append(f"Short shot: {judged['missing_pct']:.1f} % of the drawing area has no material.")
-    elif judged["largest_missing_pct"] > lim["largest_missing_pct"]:
-        reasons.append(f"Short shot: one area of {judged['largest_missing_mm2']:.0f} mm\u00b2 has no material.")
-    if judged["extra_pct"] > lim["extra_pct"]:
-        reasons.append(f"Flash: {judged['extra_pct']:.1f} % material outside the drawing.")
-    elif judged["largest_extra_pct"] > lim["largest_extra_pct"]:
-        reasons.append(f"Flash: one area of {judged['largest_extra_mm2']:.0f} mm\u00b2 of material outside the drawing.")
+    judged = mat["judged"]
+    reasons += _material_reasons(judged)
+    judged["focal"] = focal_info
     if judged["band_missing_pct"] + judged["band_extra_pct"] + judged.get("side_wall_missing_pct", 0.0) >= 0.5:
         warnings.append(f"Not judged: thin bands along the edge (up to {BAND_MM:g} mm wide: "
                         f"{judged['band_missing_pct']:.1f} % 'missing', {judged['band_extra_pct']:.1f} % 'extra') and "
@@ -694,7 +773,18 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         reasons.append(f"{stats['out_of_view_pct']:.0f} % of the part is outside the picture.")
     verdict = "NG" if reasons else "OK"
     if not reasons:
-        reasons.append(f"Everything within \u00b1{tol:g} mm.")
+        reasons.append(f"No short shot or flash the compare can see at this scale (judged: missing "
+                       f"{judged['missing_pct']:.1f} %, largest {judged['largest_missing_mm2']:.0f} mm\u00b2; extra "
+                       f"{judged['extra_pct']:.1f} %, largest {judged['largest_extra_mm2']:.0f} mm\u00b2).")
+    if judged.get("can_see"):
+        warnings.append(judged["can_see"])
+    if focal_info.get("source") == "estimated from the fit":
+        warnings.append(f"The camera's focal length is not known: the drawing lined up best at {focal_info['focal_px']:.0f} "
+                        f"px (outline overlap {focal_info['overlap_before']:.2f} -> {focal_info['overlap_after']:.2f}). "
+                        "Press Identify first, or calibrate the camera, for exact sizes.")
+    elif focal_info.get("source") == "assumed":
+        warnings.append(f"The camera's focal length is not known: {focal_info['focal_px']:.0f} px was assumed. Press "
+                        "Identify first, or calibrate the camera, for exact sizes.")
     if out:
         worst = max(out, key=lambda s: s["p90_dev"])
         warnings_edges = [f"{len(out)} of {len(seg_out)} edges lie more than {tol:g} mm from the drawing for most of "
@@ -760,6 +850,12 @@ BAND_MM = 10.0           # lane HAND: missing / extra areas no thicker than this
 # rh_good) judges at most 3.1 % / 1.44 % missing and 2.3 % / 1.64 % extra; a corner cut of 70 px radius
 # (testing.cut_corner) gives a 1.96 % area, 110 px 2.71 %. Smaller defects need the program's taught good outline.
 JUDGE_LIMITS = {"missing_pct": 4.0, "largest_missing_pct": 1.8, "extra_pct": 3.0, "largest_extra_pct": 2.0}
+# lane COMPARE, measured on the live HD Camera overview (1.44 px/mm; 03eeca, 25c476, 2c98e9, 0f071a, 3c715e, results
+# #1027-#1060; script's / tight / wide areas): what the fit leaves along a good part's edge is long and at most ~16 mm
+# thick (missing) / ~11 mm thick and ~250 mm2 (extra); a short shot or flash is a compact area. One compact area over
+# these is NG whatever its share of the part (a 110 px corner cut: ~2000 mm2, 23 mm thick; flash 110 x 70 px: ~900 mm2,
+# 18 mm thick).
+REGION_LIMITS = {"missing": {"thick_mm": 22.0, "mm2": 1000.0}, "extra": {"thick_mm": 15.0, "mm2": 800.0}}
 
 
 SIDE_WALL = 0.35         # drawing surfaces seen this edge-on (|normal . view axis| below it) are side walls
@@ -790,6 +886,7 @@ def _judge_material(stats: dict[str, Any], hand_mask: np.ndarray | None, sil: np
     ppm = float(ppm) if ppm and math.isfinite(float(ppm)) and ppm > 0 else 1.0
     out: dict[str, Any] = {"method": "station check AND part cut-out" if hand_mask is not None else "station check",
                            "band_mm": BAND_MM, "limits": dict(JUDGE_LIMITS)}
+    regions: list[dict[str, Any]] = []
     skip = None
     if ignore:
         skip = np.zeros((h, w), np.uint8)
@@ -814,7 +911,7 @@ def _judge_material(stats: dict[str, Any], hand_mask: np.ndarray | None, sil: np
             wall_px = float(on_wall.sum())
             m[on_wall] = 0
         judged_px, band_px, largest = 0.0, 0.0, 0.0
-        n, lab, st, _ = cv2.connectedComponentsWithStats((m > 0).astype(np.uint8))
+        n, lab, st, cen = cv2.connectedComponentsWithStats((m > 0).astype(np.uint8))
         for i in range(1, n):
             x, y, bw, bh, a = (int(v) for v in st[i])
             one = (lab[y:y + bh, x:x + bw] == i).astype(np.uint8)
@@ -825,13 +922,190 @@ def _judge_material(stats: dict[str, Any], hand_mask: np.ndarray | None, sil: np
             else:
                 judged_px += a
                 largest = max(largest, float(a))
+            if a >= 0.0005 * area:
+                regions.append({"kind": kind, "mm2": round(a / (ppm * ppm), 1), "pct": round(100.0 * a / area, 3),
+                                "thick_mm": round(thick_mm, 1), "judged": thick_mm > BAND_MM,
+                                "center_px": [round(float(cen[i][0]), 1), round(float(cen[i][1]), 1)],
+                                "box_px": [x, y, bw, bh]})
         out[f"{kind}_pct"] = round(100.0 * judged_px / area, 3)
         out[f"largest_{kind}_pct"] = round(100.0 * largest / area, 3)
         out[f"largest_{kind}_mm2"] = round(largest / (ppm * ppm), 1)
         out[f"band_{kind}_pct"] = round(100.0 * band_px / area, 3)
         if kind == "missing":
             out["side_wall_missing_pct"] = round(100.0 * wall_px / area, 3)
+    regions.sort(key=lambda r: -r["mm2"])
+    out["regions"] = regions[:16]
+    out["area_mm2"] = round(area / (ppm * ppm), 1)
+    out["px_per_mm"] = round(ppm, 4)
+    out["region_limits"] = {k: dict(v) for k, v in REGION_LIMITS.items()}
+    out.update(_explain(out))
     return out
+
+
+def _explain(j: dict[str, Any]) -> dict[str, Any]:
+    """Plain words for the verdict's limits at this picture's scale (lane COMPARE): what size of defect the compare can
+    see, and what it does not judge."""
+    ppm = float(j.get("px_per_mm") or 0.0)
+    area = float(j.get("area_mm2") or 0.0)
+    lim = j.get("limits") or JUDGE_LIMITS
+    if ppm <= 0 or area <= 0:
+        return {}
+    one_miss = lim["largest_missing_pct"] / 100.0 * area
+    one_extra = lim["largest_extra_pct"] / 100.0 * area
+    rl = j.get("region_limits") or REGION_LIMITS
+    rm, re_ = rl["missing"], rl["extra"]
+    can = (f"At this scale ({ppm:.2f} px/mm, {1.0 / ppm:.1f} mm per pixel) the drawing compare calls NG for: missing "
+           f"material in one place at least {rm['thick_mm']:.0f} mm across ({rm['thick_mm'] * ppm:.0f} px) and "
+           f"{rm['mm2']:.0f} mm\u00b2 (a bite of about {math.sqrt(rm['mm2'] * 2):.0f} x {math.sqrt(rm['mm2'] / 2):.0f} mm), "
+           f"or over {one_miss:.0f} mm\u00b2 in one place, or {lim['missing_pct']:g} % of the part in all; extra "
+           f"material (flash) in one place at least {re_['thick_mm']:.0f} mm out from the edge ({re_['thick_mm'] * ppm:.0f} "
+           f"px) and {re_['mm2']:.0f} mm\u00b2, or over {one_extra:.0f} mm\u00b2 in one place, or {lim['extra_pct']:g} % "
+           f"in all.")
+    nots = (f"Not judged: bands up to {BAND_MM:g} mm wide along the edge (the moulding is not the drawing to the "
+            "millimetre, and the fit is not either) and side walls seen edge-on (dark walls against a dark background "
+            "read as background). Smaller defects need a closer picture (zoom or Deep inspect) or the program's taught "
+            "good outline (Silhouette tool).")
+    return {"can_see": can, "not_judged": nots,
+            "explain": f"Judged: missing {j.get('missing_pct', 0):.1f} % (largest {j.get('largest_missing_mm2', 0):.0f} "
+                       f"mm\u00b2), extra {j.get('extra_pct', 0):.1f} % (largest {j.get('largest_extra_mm2', 0):.0f} "
+                       f"mm\u00b2) of the part's {area:.0f} mm\u00b2."}
+
+
+def _material_reasons(j: dict[str, Any]) -> list[str]:
+    """NG reasons from the judged material (empty = no short shot / flash the compare can see)."""
+    lim = j.get("limits") or JUDGE_LIMITS
+    out = []
+    if j["missing_pct"] > lim["missing_pct"]:
+        out.append(f"Short shot: {j['missing_pct']:.1f} % of the drawing area has no material (limit "
+                   f"{lim['missing_pct']:g} %).")
+    elif j["largest_missing_pct"] > lim["largest_missing_pct"]:
+        out.append(f"Short shot: one area of {j['largest_missing_mm2']:.0f} mm\u00b2 has no material (limit "
+                   f"{lim['largest_missing_pct'] / 100.0 * float(j.get('area_mm2') or 0):.0f} mm\u00b2).")
+    if j["extra_pct"] > lim["extra_pct"]:
+        out.append(f"Flash: {j['extra_pct']:.1f} % material outside the drawing (limit {lim['extra_pct']:g} %).")
+    elif j["largest_extra_pct"] > lim["largest_extra_pct"]:
+        out.append(f"Flash: one area of {j['largest_extra_mm2']:.0f} mm\u00b2 of material outside the drawing (limit "
+                   f"{lim['largest_extra_pct'] / 100.0 * float(j.get('area_mm2') or 0):.0f} mm\u00b2).")
+    rl = j.get("region_limits") or REGION_LIMITS
+    for kind, word, text in (("missing", "Short shot", "has no material"),
+                             ("extra", "Flash", "of material outside the drawing")):
+        if any(s.startswith(word) for s in out):
+            continue
+        big = [g for g in (j.get("regions") or []) if g["kind"] == kind and
+               g["thick_mm"] >= rl[kind]["thick_mm"] and g["mm2"] >= rl[kind]["mm2"]]
+        if big:
+            g = max(big, key=lambda g: g["mm2"])
+            out.append(f"{word}: one area of {g['mm2']:.0f} mm\u00b2, {g['thick_mm']:.0f} mm across, {text} near "
+                       f"({g['center_px'][0]:.0f}, {g['center_px'][1]:.0f}) px (limit: {rl[kind]['mm2']:.0f} mm\u00b2 and "
+                       f"{rl[kind]['thick_mm']:.0f} mm across).")
+    return out
+
+
+REFIT_CAP_MM = 12.0      # lane COMPARE: outline points further than this from the part are left out of the 2D refit
+REFIT_KEEP = 0.8         # ... and only the closest 80 % of the drawing's outline points line it up
+REFIT_MAX_SCALE = 0.12   # a 2D refit that changes the size by more than this (or turns more than REFIT_MAX_DEG) is
+REFIT_MAX_DEG = 5.0      # not used
+
+
+def _umeyama2d(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """2x3 similarity (scale, rotation, shift) that maps points a onto b in the least-squares sense."""
+    ma, mb = a.mean(axis=0), b.mean(axis=0)
+    da, db = a - ma, b - mb
+    cov = db.T @ da / len(a)
+    u, s, vt = np.linalg.svd(cov)
+    d = np.eye(2)
+    if np.linalg.det(u) * np.linalg.det(vt) < 0:
+        d[1, 1] = -1.0
+    rot = u @ d @ vt
+    var = float((da ** 2).sum() / len(a)) or 1.0
+    k = float(np.trace(np.diag(s) @ d)) / var
+    t = mb - k * rot @ ma
+    return np.hstack([k * rot, t[:, None]])
+
+
+def _refit_2d(poly: np.ndarray, part_outer: np.ndarray | None, ppm: float) -> dict[str, Any] | None:
+    """Lines the drawing's projected outline up with the part's outline in the picture (2D similarity, trimmed: the
+    outline points far from the part - a short shot, flash, a dark side wall - do not pull). The 3D fit maximises the
+    overlap of the whole silhouette, so it shrinks or moves the drawing into a missing corner (live picture with a
+    110 px corner cut: 7 % smaller, and the cut read as 'within the drawing'); this refit is what the material is judged
+    against. None when there is no outline or the refit would change the size / angle implausibly."""
+    if part_outer is None or len(part_outer) < 30 or len(poly) < 30:
+        return None
+    pts = resample(np.asarray(poly, np.float64), 3.0, closed=True)[0]
+    tgt = np.asarray(part_outer, np.float64)
+    tree = cKDTree(tgt)
+    cap = max(6.0, REFIT_CAP_MM * ppm)
+    a = np.hstack([np.eye(2), np.zeros((2, 1))])
+    d0, _ = tree.query(pts)
+    keep0 = d0 <= min(cap, float(np.quantile(d0, REFIT_KEEP)))
+    for _ in range(15):
+        cur = pts @ a[:, :2].T + a[:, 2]
+        d, j = tree.query(cur)
+        thr = max(1.5, min(cap, float(np.quantile(d, REFIT_KEEP))))
+        keep = d <= thr
+        if keep.sum() < 30:
+            return None
+        a_new = _umeyama2d(pts[keep], tgt[j[keep]])
+        if np.abs(a_new - a).max() < 1e-4:
+            a = a_new
+            break
+        a = a_new
+    cur = pts @ a[:, :2].T + a[:, 2]
+    d1, _ = tree.query(cur)
+    keep1 = d1 <= min(cap, float(np.quantile(d1, REFIT_KEEP)))
+    scale = float(np.sqrt(abs(np.linalg.det(a[:, :2]))))
+    ang = float(np.degrees(np.arctan2(a[1, 0], a[0, 0])))
+    before, after = float(d0[keep0].mean()) if keep0.any() else float("nan"), \
+        float(d1[keep1].mean()) if keep1.any() else float("nan")
+    if abs(scale - 1.0) > REFIT_MAX_SCALE or abs(ang) > REFIT_MAX_DEG or not after <= before + 0.25:
+        return None
+    return {"matrix": a, "scale": round(scale, 4), "angle_deg": round(ang, 2),
+            "shift_px": [round(float(a[0, 2] + (a[:, :2] @ pts.mean(axis=0))[0] - pts.mean(axis=0)[0]), 1),
+                         round(float(a[1, 2] + (a[:, :2] @ pts.mean(axis=0))[1] - pts.mean(axis=0)[1]), 1)],
+            "residual_px": [round(before, 2), round(after, 2)]}
+
+
+def _material_at(img: np.ndarray, model: CadModel, pose: CameraPose, size: tuple[int, int],
+                 user_area: np.ndarray | None, grown: np.ndarray | None, tol: float,
+                 hand_mask: np.ndarray | None, part_outer: np.ndarray | None = None) -> dict[str, Any]:
+    """The drawing's silhouette at 'pose' against the part: the station's silhouette check (short shot / flash) and
+    the judged material (_judge_material), plus how much of the drawing lies outside the drawn area."""
+    from ...tools.cad_tools import (
+        silhouette_compare,  # import only: the station's own short shot / flash logic
+    )
+    from ...tools.common import FrameImage
+    w, h = size
+    sil = silhouette_mask(model, pose, (w, h))
+    cs, _ = cv2.findContours(sil, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cs:
+        raise DrawingError("The drawing's outline is not in the picture at the registered pose.")
+    poly = max(cs, key=cv2.contourArea).reshape(-1, 2).astype(np.float64)
+    zc = float((model.vertices.mean(axis=0) @ pose.rotation().T + np.asarray(pose.tvec))[2])
+    ppm = pose.f / zc
+    walls = _side_walls(model, pose, (w, h))
+    refit = _refit_2d(poly, part_outer, ppm)
+    if refit is not None:
+        a = refit["matrix"]
+        poly = poly @ a[:, :2].T + a[:, 2]
+        sil = cv2.warpAffine(sil, a, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
+        if walls is not None:
+            walls = cv2.warpAffine(walls, a, (w, h), flags=cv2.INTER_NEAREST, borderValue=0)
+        ppm = ppm * refit["scale"]
+    sil_px = float((sil > 0).sum())
+    ignore = None
+    out_user = out_grown = drawn_px = 0.0
+    if user_area is not None and sil_px > 0:
+        out_user = float(((sil > 0) & (_area_mask(user_area, (w, h)) == 0)).sum()) / sil_px
+        if grown is not None:
+            out_grown = float(((sil > 0) & (_area_mask(grown, (w, h)) == 0)).sum()) / sil_px
+            if out_grown > 0.005:
+                ignore = [_outside_polygon(grown, (w, h))]
+        drawn_px = float((_area_mask(user_area, (w, h)) > 0).sum())
+    stats = silhouette_compare(FrameImage(img), poly, ppm, dict(SIL_PARAMS, tolerance_mm=tol), ignore)
+    judged = _judge_material(stats, hand_mask, sil, ppm, ignore, walls)
+    judged["refit_2d"] = {k: v for k, v in refit.items() if k != "matrix"} if refit is not None else None
+    return {"sil": sil, "poly": poly, "zc": zc, "ppm": ppm, "sil_px": sil_px, "ignore": ignore, "out_user": out_user,
+            "out_grown": out_grown, "drawn_px": drawn_px, "stats": stats, "judged": judged}
 
 
 class _Fit:
@@ -860,7 +1134,9 @@ def _shape_from_mask(mask: np.ndarray, info: dict[str, Any]) -> PartShape | None
                       "border": info.get("border")})
 
 
-START_MIN_IOU = 0.9      # SPEED3: a refined start pose is kept when the drawing's outline overlap is at least this
+START_MIN_IOU = 0.85     # SPEED3: a refined start pose is kept when the drawing's outline overlap is at least this
+# (lane COMPARE: was 0.9; the good black RH part on the live HD Camera fits at 0.89-0.91, so Identify's pose was dropped
+# and the full view search ran - 8 s, and on a defective part it wandered: a corner cut read 7 % smaller and OK)
 
 
 def _pose_of(v: Any) -> CameraPose | None:
@@ -899,6 +1175,135 @@ def _start_poses(given: dict[str, Any] | None, partmap: dict[str, Any] | None, s
             if pn in want and pn not in out and p is not None:
                 out[str(pn)] = (p, "the pose Identify found")
     return out
+
+
+# lane COMPARE (2026-11-26) ------------------------------------------------------------------------------------
+ASSUMED_FOCAL = 0.615      # x picture width: the focal length assumed when none is known (a ~78 deg wide lens)
+FOCAL_SWEEP = (0.8, 1.15, 1.36, 1.6, 1.9)   # x the assumed one: lenses from ~90 to ~46 deg across, tried before an NG
+FOCAL_GAIN = 0.01          # a swept focal length is kept when the outline overlap gains at least this
+START_BOX_MARGIN = 0.15    # the part is cut out in the start pose's drawing box grown by this share of its size
+START_BOX_MIN_PAD = 24     # ... and by at least this many px
+START_BOX_MIN_IOU = 0.85   # start poses that fitted worse than this do not place the cut-out (25c476: an old
+                           # Identify's wrong-hand pose at 0.83 placed a box that clipped the part, and the fit went wrong)
+# The box round a good pose found before replaces ANY drawn area, also a close one: then every area judges the same
+# cut-out (measured: with Casey's box as the cut-out the 110 px corner cut near the box's corner read only 1034 mm2 and
+# was OK; with the box round Identify's pose 2666 mm2, NG).
+LOOSE_AREA_BORDER = 0.10   # the cut-out runs along the drawn line for this share of its outline: the area holds more
+FIT_GOOD = 0.85            # ... and a fit below this overlap (or an unsure hand) is refused, not judged
+SECOND_PASS_WIDE = 1.30    # drawn area > this x the fitted drawing's box (no start pose): cut out again round the fit
+RECUT_MOVE_PX = 8.0        # the box round the fitted drawing moved more than this from the cut-out: cut out again
+SECOND_START_MIN = 0.75    # ... and the first fit is the second pass's start pose down to this overlap
+SECOND_WORSE = 0.01        # a second pass that lines the drawing up worse than the first by more than this is dropped
+
+
+def _again(t0: float, rep: dict[str, Any]) -> dict[str, Any]:
+    """A second pass's report with the first pass's time added."""
+    total = (time.perf_counter() - t0) * 1000.0
+    rep["timings_ms"]["first_pass_ms"] = round(total - float(rep["timings_ms"].get("total_ms") or 0.0), 1)
+    rep["timings_ms"]["total_ms"] = round(total, 1)
+    return rep
+
+
+def _pose_box(model: CadModel, pose: CameraPose, size: tuple[int, int]) -> tuple[float, ...] | None:
+    """(x0, y0, x1, y1, area px) of the drawing's silhouette at 'pose' (a quarter-size render), or None."""
+    w, h = size
+    k = min(1.0, 480.0 / float(max(w, h)))
+    try:
+        s = silhouette_mask(model, pose, (w, h), scale=k)
+    except Exception:  # noqa: BLE001
+        return None
+    ys, xs = np.nonzero(s)
+    if len(xs) < 50:
+        return None
+    x0, x1, y0, y1 = xs.min() / k, (xs.max() + 1) / k, ys.min() / k, (ys.max() + 1) / k
+    return (x0, y0, x1, y1, (x1 - x0) * (y1 - y0))
+
+
+def _resolve_focal(focal: float | None, starts: dict[str, tuple[CameraPose, str]], w: int) -> tuple[float, str]:
+    """(focal length px, where it came from): given > a start pose's own (Identify's first: it lines the drawing up
+    with the camera's known focal length) > assumed (ASSUMED_FOCAL x width). Live 2026-11-26: the route passed none,
+    the start pose from Identify (f 1604) was refined at the assumed 1181 and dropped, and the good part read 4.1 %
+    short (wrong perspective)."""
+    if focal is not None and float(focal) > 0:
+        return float(focal), "given"
+    found = sorted(((0 if "Identify" in str(src) else 1, float(p.f)) for p, src in starts.values()
+                    if p is not None and p.f and math.isfinite(float(p.f)) and float(p.f) > 0
+                    and "first fit" not in str(src)))
+    if found:
+        return found[0][1], "start pose"
+    return ASSUMED_FOCAL * float(w), "assumed"
+
+
+def _start_iou(given: dict[str, Any] | None, pn: str) -> float | None:
+    v = (given or {}).get(pn)
+    try:
+        return float(v["iou"]) if isinstance(v, dict) and v.get("iou") is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _start_box(starts: dict[str, tuple[CameraPose, str]], given: dict[str, Any] | None, models: list[CadModel],
+               size: tuple[int, int], region: Any) -> dict[str, Any] | None:
+    """The box the part is cut out in when a pose was found before on this picture: the drawing's box at that pose,
+    grown by START_BOX_MARGIN, kept inside the drawn area grown by AREA_MARGIN. None when there is no trustworthy start
+    pose, or it lies mostly outside the drawn area (another part)."""
+    w, h = size
+    try:
+        ra = np.asarray(region, np.float64).reshape(-1, 2)
+    except (TypeError, ValueError):
+        return None
+    if len(ra) < 3:
+        return None
+    gx0, gy0 = ra.min(axis=0)
+    gx1, gy1 = ra.max(axis=0)
+    mx, my = AREA_MARGIN * (gx1 - gx0), AREA_MARGIN * (gy1 - gy0)
+    gx0, gy0, gx1, gy1 = max(0.0, gx0 - mx), max(0.0, gy0 - my), min(w - 1.0, gx1 + mx), min(h - 1.0, gy1 + my)
+    for m in models:                      # the compared drawing first, then its twin
+        sp = starts.get(m.part_number)
+        if sp is None:
+            continue
+        pose, src = sp
+        iou = _start_iou(given, m.part_number)
+        if iou is not None and iou < START_BOX_MIN_IOU:
+            continue
+        k = min(1.0, 480.0 / float(max(w, h)))
+        try:
+            s = silhouette_mask(m, pose, (w, h), scale=k)
+        except Exception:  # noqa: BLE001, S112 - a pose that cannot be drawn places nothing
+            continue
+        ys, xs = np.nonzero(s)
+        if len(xs) < 50:
+            continue
+        x0, x1, y0, y1 = xs.min() / k, (xs.max() + 1) / k, ys.min() / k, (ys.max() + 1) / k
+        inside = float(((xs / k >= gx0) & (xs / k <= gx1) & (ys / k >= gy0) & (ys / k <= gy1)).mean())
+        if inside < 0.8:
+            continue
+        bw, bh = x1 - x0, y1 - y0
+        px, py = max(START_BOX_MIN_PAD, START_BOX_MARGIN * bw), max(START_BOX_MIN_PAD, START_BOX_MARGIN * bh)
+        bx0, by0 = max(gx0, x0 - px), max(gy0, y0 - py)
+        bx1, by1 = min(gx1, x1 + px), min(gy1, y1 + py)
+        if bx1 - bx0 < 16 or by1 - by0 < 16:
+            continue
+        drawn = float(cv2.contourArea(ra.astype(np.float32)))
+        box = [round(float(v), 1) for v in (bx0, by0, bx1, by1)]
+        return {"polygon": [[box[0], box[1]], [box[2], box[1]], [box[2], box[3]], [box[0], box[3]]], "box": box,
+                "from": str(src), "drawn_to_part": round(drawn / max(1.0, bw * bh), 2)}
+    return None
+
+
+def _focal_sweep(img: np.ndarray, model: CadModel, pose: CameraPose, box: tuple[int, int, int, int],
+                 mask: np.ndarray | None, check: Callable[[], None] | None = None) -> Any:
+    """The best outline fit of 'model' refined from 'pose' at each FOCAL_SWEEP focal length (None if none fits)."""
+    base = ASSUMED_FOCAL * float(img.shape[1])
+    best = None
+    for k in FOCAL_SWEEP:
+        try:
+            g = register(img, model, box, focal=base * k, hint=pose, mask=mask, fast=True, check=check)
+        except RegistrationError:
+            continue
+        if best is None or g.iou > best.iou:
+            best = g
+    return best
 
 
 def _mirrored(pose: CameraPose, model: CadModel, twin: CadModel) -> CameraPose | None:
