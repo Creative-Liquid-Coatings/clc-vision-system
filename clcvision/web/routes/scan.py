@@ -182,7 +182,7 @@ def scan_program(request: Request, scan_id: str, body: dict[str, Any] = Body(...
     if not 1 <= number <= 65535:
         raise ServiceError("bad-request", "'number' must be 1-65535 (the PLC program number).")
     if _revisions(ctx, number) and not body.get("new_revision"):
-        raise ServiceError("number-in-use", f"Program number {number} already exists.",
+        raise ServiceError("number-in-use", f"No.{int(number):03d} already exists.",
                            "Choose a free number, or rebuild it as a new revision (new_revision).")
     parts = body.get("part_numbers") or []
     if not isinstance(parts, list) or not all(isinstance(p, str) for p in parts):

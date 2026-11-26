@@ -97,3 +97,14 @@
 .ap-flag { font-size: .72rem; padding: 0 6px; border-radius: 10px; border: 1px solid var(--warn); color: var(--warn); white-space: nowrap; }
 .ap-why { font-size: .78rem; color: var(--warn); margin-top: 2px; }
 .ap-sug { font-size: .78rem; color: var(--muted); margin-top: 2px; }
+
+/* TIDYA h2 (QA3-A #5): every step's main action row (class ap-actions: Take the overview picture, Next: plan the sites,
+   Next: capture and teach, Capture and teach, Next: save the draft, Save draft) sticks to the bottom of the scrolling
+   panel, so it is on screen at 1366 x 768 without scrolling ("Next: save the draft" sat at y = 2394 before). */
+.ap-panel .ap-actions { position: sticky; bottom: 0; z-index: 4; background: var(--panel); padding: 8px 0;
+  border-top: 1px solid var(--line); box-shadow: var(--shadow); }
+.ap-panel > .ap-actions, #plan-body > .ap-actions { padding: 8px 12px; border: 1px solid var(--accent); border-radius: var(--radius); }
+.ap-card > .ap-actions:last-child { margin-bottom: -10px; padding-bottom: 10px; }
+/* QA3-A #14: value and tolerance stacked in their cell, one limit per line, plain names, never running into the next cell */
+.ap-review td.ap-num .ap-val { font-weight: 600; }
+.ap-review td.ap-num .ap-tol > div { white-space: normal; }

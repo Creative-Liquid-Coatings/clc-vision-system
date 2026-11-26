@@ -98,3 +98,14 @@ table.ins-reg tr.best td { color: var(--ok); font-weight: 600; }
 .ins-tile { min-width: 22px; padding: 1px 4px; border-radius: 3px; background: var(--ok); color: #fff; font-size: 11px; text-align: center; }
 .ins-tile.soft { background: var(--warn); }
 table.ins-reg .against { color: var(--warn); }
+
+/* TIDYA h2 (QA3-A #16): one row of tabs at 1366 and 1920 (short words, the full name is the tooltip); the picture title
+   in the tools bar gives way (ellipsis) so "Analyse again" stays on the row; a successful close-up read is green */
+.ins-tabs { flex-wrap: nowrap; }
+.ins-tabs button { flex: 1 1 auto; padding: 7px 4px; white-space: nowrap; min-width: 0; }
+.ins-tools { flex-wrap: nowrap; }
+.ins-tools > * { flex: 0 0 auto; }
+.ins-tools .ins-title { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.ins-tools .grow { flex: 0 0 0; }
+.ins-read { font-size: 12px; color: var(--ok); font-weight: 600; overflow-wrap: anywhere; }
+.ins-pano-q p { margin: 0 0 8px; }

@@ -23,6 +23,25 @@ const prev = (id, w) => "/api/inspect/captures/" + enc(id) + "/preview.jpg?w=" +
 const cssVar = (v, d) => getComputedStyle(document.body).getPropertyValue(v).trim() || d;
 const KIND_COL = { clip: "--ok", hole: "--fault", label: "--accent" };
 const secs = (s) => (s === null || s === undefined ? "-" : Number(s) < 60 ? fmtNum(s, 1) + " s" : Math.floor(s / 60) + " min " + Math.round(s % 60) + " s");
+// TIDYA h2 (QA3-A #14): plain names for the values a check is judged on ("missing pct", "de" before), counts and pixel
+// areas as whole numbers ("count 0.00" before), and the left-out reason without engine status words
+const VAL_NAME = { missing_pct: "Missing %", extra_pct: "Extra %", largest_missing_pct: "Largest missing %", largest_extra_pct: "Largest extra %",
+  out_of_view_pct: "Out of view %", area_pct: "Area %", defect_area_px: "Defect area (px)", score: "Match score", contrast: "Contrast",
+  de: "Colour difference (dE)", count: "Count", text: "Text", iou: "Overlap", coverage: "Coverage", diameter_mm: "Diameter (mm)",
+  diameter_px: "Diameter (px)", open_pct: "Open %", fill_pct: "Fill %", matched: "Matched", found: "Found" };
+const valName = (k) => VAL_NAME[k] || (String(k).replace(/_pct$/, " %").replace(/_mm2$/, " (mm\u00b2)").replace(/_mm$/, " (mm)").replace(/_px$/, " (px)")
+  .replace(/_deg$/, " (\u00b0)").replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase()));
+const isWhole = (k) => /(^|_)(count|n|found|matched|clips|holes|pieces)$|^n_|_count$|_px$/.test(String(k));
+const valNum = (k, x, d = 2) => (typeof x !== "number" ? String(x).slice(0, 40) : isWhole(k) || Number.isInteger(x) ? String(Math.round(x)) : fmtNum(x, d));
+function plainWhy(why) {
+  let s = String(why || "").trim();
+  s = s.replace(/\b(ERROR|ERR|NG|NOT_EVALUATED)\s+/g, "");
+  s = s.replace(/(\w[\w ]*?) out of limits: \w+ = ([\d.]+) outside <= ([\d.]+)/i, (x, what, n, hi) => +n + " found, at most " + +hi + " allowed");
+  s = s.replace(/(\w[\w ]*?) out of limits: \w+ = ([\d.]+) outside >= ([\d.]+)/i, (x, what, n, lo) => +n + " found, at least " + +lo + " needed");
+  s = s.replace(/\s+-\s+/g, ": ").replace(/ at the [a-z ]+ \(\d+, \d+ px\)/g, "");
+  if (S.cap && !S.cap.px_per_mm) s = s.replace(/(\d) ?mm(2|\u00b2)\b/g, "$1 px\u00b2").replace(/(\d) ?mm\b/g, "$1 px");
+  return s;
+}
 
 // ------------------------------------------------------------------ layout
 function layout() {
@@ -197,7 +216,7 @@ async function stepCamera() {
       el("p", { class: "ap-note" }, "Put a GOOD part in view. PTZ cameras come first: aim at the whole part (wide), then take the overview picture."),
       list),
     el("div", { class: "ap-card" }, el("h2", {}, "Aim"), ptzBox),
-    el("div", { class: "ap-card" }, el("div", { class: "ap-row" }, take,
+    el("div", { class: "ap-card" }, el("div", { class: "ap-row ap-actions" }, take,
       S.cap ? button("Use the last picture", () => go("identify")) : null)));
   if (!S.cams.length) {
     try { S.cams = await api("GET", "/api/auto/cameras"); } catch { S.cams = []; }
@@ -293,7 +312,7 @@ function showIdent(out) {
     !d.confident ? el("div", { class: "ap-warn" }, "Not sure about the hand: pick the part below if it is wrong.") : null,
     el("div", { class: "ap-row", style: "margin-top:8px" }, el("span", { class: "small" }, "Not this part?"), sel,
       button("Use it", () => { if (sel.value) identify(sel.value); else toast("Pick a part first.", "error"); }, { kind: "sm" })),
-    el("div", { class: "ap-row", style: "margin-top:8px" }, button("Next: plan the sites", () => { go("sites"); plan(); }, { kind: "primary" }))));
+    el("div", { class: "ap-row ap-actions", style: "margin-top:8px" }, button("Next: plan the sites", () => { go("sites"); plan(); }, { kind: "primary" }))));
 }
 
 // ------------------------------------------------------------------ step 3: sites
@@ -360,7 +379,7 @@ function planView() {
     el("div", { class: "ap-card" }, el("table", { class: "ap-sites" }, el("thead", {}, head), el("tbody", {}, ...rows))),
     el("div", { class: "ap-card" }, el("h2", {}, "On the overview picture"),
       el("ul", { class: "ap-ev" }, ...(p.overview_checks || []).map((c) => el("li", {}, c.name + ": " + c.check)))),
-    el("div", { class: "ap-row" }, button("Next: capture and teach", () => go("capture"), { kind: "primary" })));
+    el("div", { class: "ap-row ap-actions" }, button("Next: capture and teach", () => go("capture"), { kind: "primary" })));
 }
 
 // ------------------------------------------------------------------ step 4: capture and teach
@@ -382,7 +401,7 @@ function stepCapture() {
     el("p", { class: "ap-note" }, n ? "The camera visits " + n + " close-ups (about " + secs(S.plan.estimate_s) + " a round), focuses, takes each picture and goes back to the overview. It does this for every round on the same GOOD part, then teaches every check and sets each limit from the spread of all rounds." : "Every check is taught on the overview picture; each round takes a new overview picture of the good part."),
     el("div", { class: "ap-row" }, el("label", { class: "ap-field ap-inline" }, "Rounds", rounds), est,
       helpTip("", "3 to 20 rounds (5 by default). Keep the same good part in view and do not touch it. More rounds show more of the real spread (aim, focus, light): a limit taught on one picture can raise NG on a good part. Checks whose good values spread too much are flagged 'unstable here' in the Review step.")),
-    el("div", { class: "ap-row" }, start), box), el("div", { class: "ap-card" }, el("h2", {}, "Close-ups"), tiles));
+    el("div", { class: "ap-row ap-actions" }, start), box), el("div", { class: "ap-card" }, el("h2", {}, "Close-ups"), tiles));
   paintTiles();
   if (S.build) mount(box, el("div", { class: "small" }, "Draft built: verification " + ((S.build.verification || {}).total || "-") + ". ", button("Review", () => go("review"), { kind: "sm primary" })));
 }
@@ -416,7 +435,7 @@ async function capture(b) {
 // ------------------------------------------------------------------ step 5: review
 function lim(l) {
   if (!l) return "";
-  return Object.entries(l).map(([k, v]) => k.replaceAll("_", " ") + (v.lo !== null && v.lo !== undefined ? " >= " + fmtNum(v.lo, 2) : "") + (v.hi !== null && v.hi !== undefined ? " <= " + fmtNum(v.hi, 2) : "")).join("; ");
+  return Object.entries(l).map(([k, v]) => valName(k) + (v.lo !== null && v.lo !== undefined ? " >= " + valNum(k, v.lo) : "") + (v.hi !== null && v.hi !== undefined ? " <= " + valNum(k, v.hi) : "")).join("; ");
 }
 
 // the value the check is judged on: the limited value that fails (LIVE2: the outline check failed on 'extra' while
@@ -427,9 +446,9 @@ function val(row) {
   const out = (k) => { const x = v[k], l = L[k]; return typeof x === "number" && l && ((l.lo !== null && l.lo !== undefined && x < l.lo) || (l.hi !== null && l.hi !== undefined && x > l.hi)); };
   const keys = Object.keys(L).filter((k) => v[k] !== undefined);
   const judged = keys.find(out) || keys[0];
-  if (judged) return judged.replaceAll("_", " ") + " " + (typeof v[judged] === "number" ? fmtNum(v[judged], 2) : String(v[judged]).slice(0, 40));
+  if (judged) return valName(judged) + " " + valNum(judged, v[judged]);
   for (const k of ["text", "area_pct", "defect_area_px", "score", "missing_pct", "de", "count"]) {
-    if (v[k] !== undefined) return k.replaceAll("_", " ") + " " + (typeof v[k] === "number" ? fmtNum(v[k], 2) : String(v[k]).slice(0, 40));
+    if (v[k] !== undefined) return valName(k) + " " + valNum(k, v[k]);
   }
   return "";
 }
@@ -443,10 +462,10 @@ function stepReview() {
   const capOf = (r, rnd) => (b.round_captures && b.round_captures[String(rnd)] && b.round_captures[String(rnd)][r.shot]) || null;
   // lane TUNE: per check the spread over the rounds (min / mean / max), the limit and the margin to the nearest good value;
   // "unstable here" with the reason and a suggestion; "Use" switches a check off before saving
-  const limOf = (c) => (c.lo !== null && c.lo !== undefined ? ">= " + fmtNum(c.lo, 3) : "") + (c.hi !== null && c.hi !== undefined ? (c.lo !== null && c.lo !== undefined ? " " : "") + "<= " + fmtNum(c.hi, 3) : "");
+  const limOf = (c) => (c.lo !== null && c.lo !== undefined ? ">= " + valNum(c.value, c.lo, 3) : "") + (c.hi !== null && c.hi !== undefined ? (c.lo !== null && c.lo !== undefined ? " " : "") + "<= " + valNum(c.value, c.hi, 3) : "");
   const spread = (r) => (r.stats || []).filter((c) => c.n).map((c) => el("div", { class: "ap-spread" + (c.unstable ? " warn" : "") },
-    el("span", {}, c.value.replaceAll("_", " ") + ": " + fmtNum(c.min, 2) + " / " + fmtNum(c.mean, 2) + " / " + fmtNum(c.max, 2)),
-    el("span", { class: "muted" }, "  limit " + limOf(c) + (c.margin !== null && c.margin !== undefined ? ", margin " + fmtNum(c.margin, 2) : ""))));
+    el("span", {}, valName(c.value) + ": " + valNum(c.value, c.min) + " / " + valNum(c.value, c.mean) + " / " + valNum(c.value, c.max)),
+    el("span", { class: "muted" }, "  limit " + limOf(c) + (c.margin !== null && c.margin !== undefined ? ", margin " + valNum(c.value, c.margin) : ""))));
   // each check: its row (close-up, check, value, result, Use) and - after a multi-round build - a full-width row under it
   // with min / mean / max over the rounds, the limit, the margin, and why it is unstable here
   const rows = (b.rows || []).flatMap((r) => {
@@ -458,7 +477,7 @@ function stepReview() {
     const tr = el("tr", { class: cls + (tune && (r.stats || []).length ? " ap-has-sub" : "") },
       el("td", {}, r.capture_id ? el("img", { src: prev(r.capture_id, 240), alt: "Close-up of " + r.name, loading: "lazy" }) : el("span", { class: "muted small" }, "overview")),
       el("td", {}, el("div", {}, r.name), el("div", { class: "muted" }, r.check), r.unstable ? el("div", {}, el("span", { class: "ap-flag" }, "unstable here")) : null),
-      el("td", { class: "ap-num" }, el("div", {}, val(r)), !tune && r.limits ? el("div", { class: "small muted ap-tol" }, lim(r.limits)) : null),
+      el("td", { class: "ap-num" }, el("div", { class: "ap-val" }, val(r)), !tune && r.limits ? el("div", { class: "small muted ap-tol" }, ...lim(r.limits).split("; ").filter(Boolean).map((t) => el("div", {}, t))) : null),
       el("td", {}, el("span", { class: "ap-st " + (r.status === "left out" ? "left" : r.status) }, r.status || "-")),
       tune ? el("td", {}, use) : null);
     const sub = tune && ((r.stats || []).length || (r.reasons || []).length) ? el("tr", { class: "ap-sub " + cls },
@@ -481,9 +500,9 @@ function stepReview() {
       b.capture && b.capture.elapsed_s ? el("div", { class: "small muted" }, (tune ? "Pictures" : "Close-ups") + " took " + secs(b.capture.elapsed_s) + " (plan " + secs(b.estimate_s) + (tune ? " a round" : "") + ").") : null),
     el("div", { class: "ap-card" }, el("table", { class: "ap-review" + (tune ? " tuned" : "") }, el("colgroup", {}, el("col", { class: "c-img" }), el("col", {}), el("col", { class: "c-val" }), el("col", { class: "c-st" }), tune ? el("col", { class: "c-use" }) : null),
       el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, tune ? "Value" : "Value / tolerance"), el("th", { "aria-label": "Result" }, ""), tune ? el("th", {}, "Use") : null)), el("tbody", {}, ...rows))),
-    (b.dropped || []).length ? el("div", { class: "ap-card" }, el("h2", {}, "Left out"), el("ul", { class: "ap-ev" }, ...b.dropped.map((d) => el("li", {}, (d.name || d.id) + ": " + d.why)))) : null,
+    (b.dropped || []).length ? el("div", { class: "ap-card" }, el("h2", {}, "Left out"), el("ul", { class: "ap-ev" }, ...b.dropped.map((d) => el("li", { title: String(d.why || "") }, (d.name || d.id) + ": " + plainWhy(d.why))))) : null,
     (b.notes || []).length ? el("div", { class: "ap-card" }, el("ul", { class: "ap-ev" }, ...b.notes.map((n) => el("li", {}, n)))) : null,
-    el("div", { class: "ap-row" }, button("Next: save the draft", () => go("save"), { kind: "primary" })));
+    el("div", { class: "ap-row ap-actions" }, button("Next: save the draft", () => go("save"), { kind: "primary" })));
 }
 
 // ------------------------------------------------------------------ step 6: save
@@ -496,7 +515,7 @@ function stepSave() {
   mount(panel, el("div", { class: "ap-card" }, el("h2", {}, "6  Save draft"),
     el("p", { class: "ap-note" }, "Saved as a DRAFT: nothing is approved or activated. Open it in Program Studio, or try it once now in Test mode."),
     el("label", { class: "ap-field" }, "Name", name), el("label", { class: "ap-field" }, "Number", num),
-    el("div", { class: "ap-row", style: "margin-top:8px" }, save)), out);
+    el("div", { class: "ap-row ap-actions", style: "margin-top:8px" }, save)), out);
   if (S.saved) savedView();
 }
 
