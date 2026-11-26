@@ -104,6 +104,7 @@ class SimMotion:
     tilt_speed: float = 30.0
     zoom_speed: float = 4200.0          # units/s (zoom 2000 -> 14000 took 2.9 s on the ValueHD)
     focus_speed: float = 9000.0
+    focus_latency: float = 0.02         # s before a focus command starts the lens (the real HD Camera: see real_like)
     latency: float = 0.15               # s before a commanded move starts
     wobble: float = 0.03                # deg, landing oscillation amplitude (ValueHD lands within 0.03 deg)
     wobble_tau: float = 0.08            # s
@@ -410,7 +411,7 @@ class SimCamera:
         self.tilt = _Axis(float(home[1]), m.tilt_speed, m.latency)
         self.zoom = _Axis(float(home[2]), m.zoom_speed, m.latency)
         f0 = self.optics.sharp_focus(home[2])
-        self.focus = _Axis(round(f0), m.focus_speed, 0.02)
+        self.focus = _Axis(round(f0), m.focus_speed, m.focus_latency)
         self.autofocus = True
         self._af_t = now
         self.frames = 0

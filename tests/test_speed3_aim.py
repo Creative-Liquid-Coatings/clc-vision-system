@@ -52,8 +52,11 @@ def focus_writes(applied: list[dict[str, Any]]) -> list[int]:
 # ------------------------------------------------------------------ the options
 def test_the_new_options_are_off_unless_the_program_says_true_and_each_has_one_help_line():
     p = ptz_program()
-    for name, fn in ((opts.FOCUS_WITH_MOVE, aimmod.focus_with_move), (opts.HOME_AHEAD, aimmod.home_ahead),
-                     (opts.CLOSEUP_OVERLAP, aimmod.closeup_overlap)):
+    # lane AIMLIVE (2026-11-25): home_ahead is the default now (the live station waited up to 5.5 s for the return
+    # home); a program switches it off with options["home_ahead"] = False
+    assert aimmod.home_ahead(p) is True and aimmod.home_ahead(None) is False
+    assert aimmod.home_ahead(p.model_copy(update={"resources": {"options": {opts.HOME_AHEAD: False}}})) is False
+    for name, fn in ((opts.FOCUS_WITH_MOVE, aimmod.focus_with_move), (opts.CLOSEUP_OVERLAP, aimmod.closeup_overlap)):
         assert fn(p) is False and fn(None) is False
         assert fn(with_options(p, name)) is True
         assert fn(p.model_copy(update={"resources": {"options": {name: "yes"}}})) is False
@@ -161,7 +164,9 @@ def test_home_ahead_confirms_again_when_the_program_view_was_edited_meanwhile(ma
 
 
 def test_home_ahead_off_leaves_the_confirmation_to_the_next_trigger(make_station):
-    rig = make_station(world(), ptz_program(focus_overshoot=300))
+    prog = ptz_program(focus_overshoot=300)
+    prog = prog.model_copy(update={"resources": {**(prog.resources or {}), "options": {opts.HOME_AHEAD: False}}})
+    rig = make_station(world(), prog)
     rig.station.trigger(user="alice")
     assert rig.station._aim._ahead == {}
     assert rig.fleet.applied[-1] == {**{k: v for k, v in HOME.items() if k != "Width"}, "Focus": HOME["Focus"] + 300}

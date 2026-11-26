@@ -1098,10 +1098,19 @@ class StationServiceImpl:
                     homed.add(aim.camera_role)
                 run.timings[f"aim_{role}"] = float(shot.total_ms)
                 run.timings[f"aim_{role}_settle"] = float(shot.settle_ms or 0.0)
+                if shot.lens_ms:
+                    run.timings[f"aim_{role}_lens"] = float(shot.lens_ms)
                 if shot.home_error:
                     self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
                     log.warning("role %s did not return cleanly after the aimed shot: %s", aim.camera_role,
                                 shot.home_error)
+                if frame is None and shot.error.startswith("close-up not sharp"):
+                    # never judged: a blurred close-up made false NGs (holes, lane AIMLIVE); it was retaken once
+                    problems.append(reason(2004, NR_CAMERA, f"Close-up '{role}' not sharp: {shot.error}",
+                                           "Check that the part sits in its place and nothing blocks or fogs the "
+                                           "camera, then trigger again; if it keeps happening, re-teach this "
+                                           "close-up's focus", role))
+                    continue
                 if frame is None:
                     problems.append(reason(2004, NR_CAMERA, f"No aimed image for role '{role}': {shot.error}",
                                            "Check the camera's aim settings in the program and that nothing blocks "

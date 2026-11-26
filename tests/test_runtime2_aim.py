@@ -297,6 +297,9 @@ def test_the_wait_for_a_still_picture_covers_the_measured_command_delay():
     assert s.motion_delay_ms("main") == pytest.approx(800.0)
     cam, home = _roles()
     frame, shot = s.shoot(cam, home, LABEL_AT, (OV_H, OV_W))
-    assert frame is not None and slept and slept[0] == pytest.approx(0.8)    # not the AimSpec's 0.5 s
+    # lane AIMLIVE: the delay is no longer slept through; the picture is watched from the command on and a picture
+    # that never visibly moved counts only once the measured delay has passed (not the AimSpec's 0.5 s)
+    assert frame is not None and 0.8 not in slept and shot.settle_ms is not None
+    # (tests/test_aimlive_settle.py: a picture that never moves is not taken before the delay)
     uncal = PtzModel.from_dict({**m.to_dict(), "calibrated": None})            # an assumed delay is not used
     assert aimmod.AimShooter(PtzFleet(world()), "station-1", models=lambda r: uncal).motion_delay_ms("main") == 0.0

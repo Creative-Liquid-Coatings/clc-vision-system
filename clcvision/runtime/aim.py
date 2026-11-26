@@ -53,8 +53,26 @@ POSITION_TOLERANCE = {"Pan": 1.0, "Tilt": 1.0, "Zoom": 200.0}   # a PTZ webcam r
 
 
 QUICK_FOCUS_RATIO = 0.9      # quick focus: the learned focus alone is kept when it is this sharp vs the recent best
+QUICK_LEARN = 0.75           # quick focus learns a shot's focus only when it is this sharp vs the reference
 AF_STABLE_PAIRS = 2          # autofocus settled: this many frame pairs in a row agree in sharpness (and focus read-back)
 AF_SETTLE_MS = 4000.0        # longest wait for the autofocus after an aimed move
+
+# Lane AIMLIVE (2026-11-25), measured on the real HD Camera of the live station (lane-aimlive/NOTES.md, phys1):
+# the Zoom and Focus read-backs are live (they travel), Pan/Tilt echo the command; the camera moves the focus itself
+# while the zoom changes (zoom tracking), so the focus sent with a move is not where the lens is when the head stops;
+# an 80-280 unit focus step takes 0.26-0.41 s (read-back), 3000 units ~1.9 s; frames grabbed before that were the
+# blurred "first samples" that made quick focus fail and the full bracket run (26 of 90 shots).
+LENS_TOLERANCE = 40.0        # focus read-back within this many units of the command: the lens is there
+LENS_STEADY = 3.0            # two focus read-backs this close: the lens has stopped
+LENS_WAIT_MS = 3000.0        # longest wait for the lens after a focus write (then the picture decides, as before)
+ZOOM_ARRIVE_MS = 3000.0      # a still picture with the zoom read-back short of the target: wait this long for it
+NOISE_MARGIN = 2.0           # still = frame change below this many times the camera's change at rest ...
+NOISE_LEVEL_MAX = 1.5        # ... but never above this (grey levels): a noisy or flickering picture still settles
+MOVE_SEEN = 2.0              # change against the picture at the command (grey levels): the head has started moving
+FLICKER_MS = 1500.0          # this long after the camera must have stopped, a low, flat change is flicker, not motion
+FLICKER_PAIRS = 6            # ... judged on this many frame pairs
+FLICKER_MAX = 3.0            # ... and only up to this frame change (grey levels); more is motion
+CLOSEUP_FLAT = 1.5           # a bracket whose sharpest step is less than this times its blurriest: nothing in focus
 
 
 def quick_focus(program: Program | None) -> bool:
@@ -89,7 +107,13 @@ def focus_with_move(program: Program | None) -> bool:
 
 
 def home_ahead(program: Program | None) -> bool:
-    return aim_option(program, HOME_AHEAD)
+    """The return home after the last close-up is confirmed in the background while the result is worked out (lane
+    AIMLIVE, 2026-11-25: the default now; a program can still switch it off with options["home_ahead"] = False). On the
+    live station the next trigger waited for it: home 0.27-5.5 s of each cycle."""
+    if program is None:
+        return False
+    opts = (program.resources or {}).get("options")
+    return not (isinstance(opts, dict) and opts.get(HOME_AHEAD) is False)
 
 
 def closeup_overlap(program: Program | None) -> bool:
@@ -253,6 +277,20 @@ def change(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.mean(np.abs(a - b)))
 
 
+def still_change(a: np.ndarray, b: np.ndarray) -> float:
+    """Frame change for the stillness test: what is left of b - a once a uniform brightness and contrast change is
+    taken out (least squares b ~ g * a + o). The camera's auto exposure settling after a zoom (a white label fills the
+    view) changes every pixel a little; that is not motion. Grey levels, like change()."""
+    x = a.astype(np.float64).ravel()
+    y = b.astype(np.float64).ravel()
+    xm, ym = x.mean(), y.mean()
+    xc = x - xm
+    var = float(np.dot(xc, xc))
+    g = float(np.dot(xc, y - ym)) / var if var > 1e-9 else 1.0
+    g = min(max(g, 0.8), 1.25)         # exposure steps are small; a scene change is not explained away
+    return float(np.mean(np.abs((y - ym) - g * xc)))
+
+
 def sharpness(image: np.ndarray) -> float:
     """Tenengrad (mean squared Sobel gradient) of the central part of the image."""
     g = gray8(image)
@@ -296,6 +334,8 @@ class AimShot:
     af_settled: bool | None = None       # the autofocus settled (sharpness and focus read-back steady) in time
     quick: bool = False          # quick focus: the learned focus alone was sharp enough (no bracket)
     focus_moved: bool = False    # focus_with_move: the first focus went with the move (no separate focus write)
+    lens_ms: float | None = None # waited for the lens to finish its focus moves (live focus read-back), all writes
+    still_note: str = ""         # how the wait for a still picture ended when not plainly (flicker taken as still)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -321,6 +361,8 @@ class AimShooter:
         self._tour_focus: dict[str, tuple[int, bool]] = {}
         # camera role -> (thread, outcome) of a return home finished in the background (home_ahead)
         self._ahead: dict[str, tuple[threading.Thread, dict[str, Any]]] = {}
+        self._noise: dict[str, float] = {}      # camera role -> its frame change at rest (learned from still pictures)
+        self._still_why: dict[str, str] = {}    # camera role -> why its last wait for a still picture ended as it did
 
     # ------------------------------------------------------------------ public
     def homing(self) -> list[str]:
@@ -453,14 +495,21 @@ class AimShooter:
         try:
             self._apply(aim.camera_role, cam, features)
             moved = True
-            min_ms = max(float(aim.settle_ms), self.motion_delay_ms(aim.camera_role))
-            frame, waited = self._wait_still(aim.camera_role, min_ms, aim.max_settle_ms)
+            # the command delay is no longer slept through: the picture is watched from the command on and counts once
+            # it has visibly moved (or once the calibrated delay has passed without that; lane AIMLIVE)
+            min_ms = float(aim.settle_ms)
+            ready_ms = self.motion_delay_ms(aim.camera_role)
+            frame, waited = self._wait_still(aim.camera_role, min_ms, aim.max_settle_ms, ready_ms)
             shot.settle_ms = round(waited, 1)
+            shot.still_note = self._still_why.get(aim.camera_role, "")
             if frame is None:
-                shot.error = f"image still moving {waited:.0f} ms after turning to the target"
+                shot.error = f"image still moving {waited:.0f} ms after turning to the target ({shot.still_note})"
                 return None, shot
             applied = self._apply(aim.camera_role, cam, features)     # same values: confirms where it stopped
             missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
+            if set(missed) == {"Zoom"} and self._zoom_arrives(aim.camera_role, features["Zoom"]):
+                missed = {}                     # the zoom was finishing its last bit: wait for it, do not resend
+                frame = self._fresh(aim.camera_role) or frame
             if missed:
                 # a command over the USB controls sometimes never arrives (the zoom reads 0; lane PTZ2): send the
                 # move once more and wait for the picture again before giving up
@@ -468,16 +517,22 @@ class AimShooter:
                 log.warning("aimed shot %s: the camera did not reach %s; sending the move again", cam.role,
                             _describe(missed))
                 self._apply(aim.camera_role, cam, features)
-                frame, waited2 = self._wait_still(aim.camera_role, min_ms, aim.max_settle_ms)
+                frame, waited2 = self._wait_still(aim.camera_role, min_ms, aim.max_settle_ms, ready_ms)
                 shot.settle_ms = round(waited + waited2, 1)
+                shot.still_note = self._still_why.get(aim.camera_role, "")
                 if frame is None:
-                    shot.error = f"image still moving {waited2:.0f} ms after sending the move again"
+                    shot.error = (f"image still moving {waited2:.0f} ms after sending the move again "
+                                  f"({shot.still_note})")
                     return None, shot
                 applied = self._apply(aim.camera_role, cam, features)
                 missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
                 if missed:
                     shot.error = "the camera did not reach " + _describe(missed) + " (move sent twice)"
                     return None, shot
+            if steps and early is None:
+                # the confirming write sent the focus above the bracket again AFTER the zoom stopped (the camera moves
+                # the focus itself while zooming): let the lens get there before any focus is judged
+                self._lens_wait(aim.camera_role, features.get("Focus"), shot)
             if not steps:
                 # no focus bracket: the camera's autofocus (or its fixed focus) decides. A picture can be still while
                 # the autofocus is still hunting (a blurred close-up, lane AUTO): wait until it has settled
@@ -500,15 +555,23 @@ class AimShooter:
                 shot.error = "no image after setting the focus"
                 return None, shot
             if steps:
-                if ref and best_s < FOCUS_RETRY_RATIO * ref:
-                    # the whole bracket was blurred: the focus drive missed or had not finished a move
+                if not self._sharp_enough(best_s, ref, shot.bracket):
+                    # the whole bracket was blurred: the focus drive missed or had not finished a move. Retake once.
                     shot.retried = True
-                    self._apply(aim.camera_role, cam, {"Focus": steps[0] + aim.focus_overshoot})
+                    self._focus_to(aim.camera_role, cam, steps[0] + aim.focus_overshoot, shot)
                     best, best_s = self._sweep(aim, cam, steps, shot, None, best, best_s)
-                    if best_s < FOCUS_RETRY_RATIO * ref:
-                        ref = best_s                  # no sharper image there: this target is softer, adopt it
+                    if not self._sharp_enough(best_s, ref, shot.bracket):
+                        if not _clear_peak(shot.bracket[-len(steps):]):
+                            # never judge a blurred close-up (lane AIMLIVE: 9 of 30 live results NG on blurred holes)
+                            usual = f", this close-up is usually {ref:.0f}" if ref else ""
+                            shot.error = (f"close-up not sharp (sharpness {best_s:.0f}{usual}; focus bracket "
+                                          f"{_bracket_text(shot.bracket)})")
+                            return None, shot
+                        ref = best_s    # a clear focus peak, only lower: this target is softer now, adopt it
                 self._sharp_ref[key] = max(best_s, (ref or 0.0) * FOCUS_REF_DECAY)
-                if shot.focus is not None:
+                if shot.focus is not None and (not ref or best_s >= QUICK_LEARN * ref):
+                    # only a really sharp shot teaches quick focus: live, a soft 12182 learned once made every later
+                    # quick try accept ~1200 against ~5000 (holes NG on blurred close-ups, lane AIMLIVE)
                     self._best_focus[key] = int(shot.focus)
                     self._last_sharp[key] = float(best_s)
             if aim.average > 1:
@@ -536,9 +599,9 @@ class AimShooter:
         frames read 6 of 12 times, 4-frame means 3 of 3."""
         role = aim.camera_role
         if steps and shot.focus is not None and shot.focus != steps[-1]:
-            self._apply(role, cam, {"Focus": max(steps[0], shot.focus + aim.focus_overshoot)})
+            self._focus_to(role, cam, max(steps[0], shot.focus + aim.focus_overshoot), shot)
             self._fresh(role)
-            self._apply(role, cam, {"Focus": shot.focus})
+            self._focus_to(role, cam, shot.focus, shot)
         first = self._fresh(role)
         frames = [first] if first is not None else []
         while len(frames) < aim.average:
@@ -592,7 +655,7 @@ class AimShooter:
             shot.quick = True
             shot.focus, shot.sharpness = early, round(s, 1)
             return frame, s
-        self._apply(aim.camera_role, cam, {"Focus": steps[0] + aim.focus_overshoot})
+        self._focus_to(aim.camera_role, cam, steps[0] + aim.focus_overshoot, shot)
         return self._sweep(aim, cam, steps, shot, None)
 
     def _steady(self, role: str, frame: Frame) -> tuple[Frame, float]:
@@ -621,6 +684,28 @@ class AimShooter:
                 self._tour_focus.pop(role, None)
         return self._fleet.apply_profile(self._station, role, profile)
 
+    def _focus_to(self, role: str, cam: CameraRole, value: int, shot: AimShot | None = None) -> Any:
+        """A focus-only write, then the wait for the lens to finish it (_lens)."""
+        applied = self._apply(role, cam, {"Focus": value})
+        self._lens_wait(role, value, shot)
+        return applied
+
+    def _lens_wait(self, role: str, value: Any, shot: AimShot | None) -> None:
+        ms = self._lens(role, value)
+        if ms is not None and shot is not None:
+            shot.lens_ms = round((shot.lens_ms or 0.0) + ms, 1)
+
+    def _sharp_enough(self, s: float, ref: float | None, bracket: list[tuple[int, float]]) -> bool:
+        """The sharpness gate of a close-up: at least FOCUS_RETRY_RATIO of this target's sharp reference; without one
+        (the first shot since the start) a bracket of 3+ steps must not be flat (sharpest < CLOSEUP_FLAT x blurriest:
+        nothing was in focus)."""
+        if ref:
+            return s >= FOCUS_RETRY_RATIO * ref
+        vals = [v for _, v in bracket]
+        if len(vals) >= 3 and max(vals) < CLOSEUP_FLAT * max(min(vals), 1e-6):
+            return False
+        return True
+
     def _grab(self, role: str) -> Frame | None:
         frame = self._fleet.grab(self._station, role, timeout_ms=GRAB_TIMEOUT_MS)
         if frame.image is None or int(frame.status) not in (int(FrameStatus.OK), int(FrameStatus.NON_PRODUCTION)):
@@ -637,7 +722,7 @@ class AimShooter:
                 frame, s = first, sharpness(first.image)
             else:
                 if value is not None:
-                    self._apply(role, cam, {"Focus": value})
+                    self._focus_to(role, cam, value, shot)
                 frame, s = self._focused(role)
                 if frame is None:
                     continue
@@ -732,7 +817,7 @@ class AimShooter:
         steps = focus_steps(aim)
         if not (min(steps) <= focus <= max(steps)):
             focus = aim.focus
-        self._apply(role, cam, {"Focus": focus})
+        self._focus_to(role, cam, focus, shot)
         frame, s = self._focused(role)
         if frame is not None:
             shot.bracket.append((focus, round(s, 1)))
@@ -741,29 +826,172 @@ class AimShooter:
                 shot.focus, shot.sharpness = focus, round(s, 1)
                 return frame, s
         steps = focus_steps(aim)
-        self._apply(role, cam, {"Focus": steps[0] + aim.focus_overshoot})
+        self._focus_to(role, cam, steps[0] + aim.focus_overshoot, shot)
         return None, -1.0
 
-    def _wait_still(self, role: str, min_ms: float, max_ms: float) -> tuple[Frame | None, float]:
+    def _still_level(self, role: str, floor: float | None = None) -> float:
+        """Frame change below which two frames count as still: STILL_LEVEL, raised for a camera whose picture changes
+        more than that at rest (NOISE_MARGIN x its learned rest change, or the quietest pairs before the head moved),
+        never above NOISE_LEVEL_MAX. A fixed 0.6 sat inside the real HD Camera's rest noise (0.2-0.67, lane AIMLIVE)."""
+        noise = max(self._noise.get(role, 0.0), floor or 0.0)
+        return min(NOISE_LEVEL_MAX, max(STILL_LEVEL, NOISE_MARGIN * noise))
+
+    def _wait_still(self, role: str, min_ms: float, max_ms: float,
+                    ready_ms: float = 0.0) -> tuple[Frame | None, float]:
+        """A still picture: STILL_FRAMES frame pairs in a row change less than _still_level (brightness drift taken out,
+        still_change). (None, waited) after max_ms; self._still_why[role] then says why in plain words.
+
+        ready_ms > 0: a move was just sent and the camera's command delay is known (calibrated). Frames are watched
+        from the start; pairs count once the picture has visibly moved away from the first frame (MOVE_SEEN), or once
+        ready_ms has passed without that (a move too small to see) - never before min_ms. Without it the wait sleeps
+        min_ms first, as before. A picture whose change stays low and flat FLICKER_MS after it should have stopped is
+        flicker (light, MJPEG): still, with a note - never a 10 s wait for a camera that is already still (#804)."""
         t0 = self._clock()
-        if min_ms > 0:
+        watch = ready_ms > 0
+        if min_ms > 0 and not watch:
             self._sleep(min_ms / 1000.0)
+        first: np.ndarray | None = None
         prev: np.ndarray | None = None
+        moved = not watch
         still = 0
+        quiet: list[float] = []          # pair changes before the head moved: the noise floor of this picture
+        recent: list[float] = []         # pair changes once eligible
+        thumbs: list[np.ndarray] = []    # the last FLICKER_PAIRS + 1 thumbnails (flicker vs slow motion)
+        run: list[np.ndarray] = []       # the thumbnails of the current run of still pairs
         while True:
             frame = self._grab(role)
             waited = (self._clock() - t0) * 1000.0
             if frame is not None:
                 thumb = thumbnail(frame.image)
+                floor = sorted(quiet)[len(quiet) // 2] if len(quiet) >= 2 else None
+                if first is None:
+                    first = thumb
+                elif not moved and still_change(first, thumb) > max(MOVE_SEEN, 2.0 * self._still_level(role, floor)):
+                    moved = True
+                eligible = waited >= min_ms and (moved or waited >= ready_ms)
                 if prev is not None:
-                    still = still + 1 if change(thumb, prev) < STILL_LEVEL else 0
+                    c = still_change(prev, thumb)
+                    if not eligible:
+                        if not moved:
+                            quiet.append(c)
+                    else:
+                        level = self._still_level(role, floor)
+                        if c < level:
+                            still += 1
+                            run = (run or [prev]) + [thumb]
+                            # a slow creep (a zoom slowing down at its end) changes little from frame to frame, but
+                            # the changes add up across the run: then it is not still yet
+                            while still > 0 and still_change(run[0], thumb) >= level:
+                                run, still = run[1:], still - 1
+                        else:
+                            still, run = 0, []
+                        recent = (recent + [c])[-FLICKER_PAIRS:]
+                        thumbs = (thumbs + [thumb])[-(FLICKER_PAIRS + 1):]
+                        if still >= STILL_FRAMES:
+                            self._learn_noise(role, recent[-STILL_FRAMES:])
+                            self._still_why[role] = ""
+                            return frame, waited
+                        if (waited >= max(min_ms, ready_ms) + FLICKER_MS and len(recent) >= FLICKER_PAIRS
+                                and max(recent) <= FLICKER_MAX
+                                and max(recent) <= 2.5 * max(min(recent), 0.1)
+                                and len(thumbs) > FLICKER_PAIRS
+                                # flicker does not add up; motion does: frames FLICKER_PAIRS apart differ no more
+                                # than neighbours do
+                                and still_change(thumbs[0], thumbs[-1]) <= 1.5 * sorted(recent)[len(recent) // 2]):
+                            self._still_why[role] = (f"the picture kept changing a little (frame change "
+                                                     f"{min(recent):.2f}-{max(recent):.2f}, still is below {level:.2f}) "
+                                                     f"after the camera must have stopped: taken as flicker")
+                            log.info("role %s: %s", role, self._still_why[role])
+                            return frame, waited
                 prev = thumb
-                if still >= STILL_FRAMES:
-                    return frame, waited
             else:
-                still, prev = 0, None
+                still, prev, run = 0, None, []
             if waited > max_ms:
+                self._still_why[role] = self._unsettled_reason(role, recent, moved, watch, waited)
                 return None, waited
+
+    def _learn_noise(self, role: str, pairs: list[float]) -> None:
+        if not pairs:
+            return
+        c = sorted(pairs)[len(pairs) // 2]
+        old = self._noise.get(role)
+        self._noise[role] = c if old is None else 0.7 * old + 0.3 * c
+
+    def _unsettled_reason(self, role: str, recent: list[float], moved: bool, watch: bool, waited: float) -> str:
+        if not recent:
+            return f"no usable picture for {waited / 1000.0:.0f} s"
+        med = sorted(recent)[len(recent) // 2]
+        level = self._still_level(role)
+        if med > 4.0 * NOISE_LEVEL_MAX:
+            what = "the camera kept moving or something large moves in view"
+        else:
+            what = "something in view moves, the light flickers, or the camera creeps"
+        seen = "" if (moved or not watch) else "; the picture never moved away from where it was when the move was sent"
+        return (f"the picture kept changing for {waited / 1000.0:.1f} s (frame change about {med:.1f} grey levels, "
+                f"still is below {level:.2f}): {what}{seen}")
+
+    def _readback(self, role: str, key: str) -> float | None:
+        """A control's value as the camera reports it now (read only; Zoom and Focus are live on a PTZ webcam), or
+        None when the fleet cannot read it."""
+        read = getattr(self._fleet, "controls", None)
+        binding = getattr(self._fleet, "binding", None)
+        if not callable(read) or not callable(binding):
+            return None
+        try:
+            b = binding(self._station, role)
+            if b is None:
+                return None
+            value = (((read(b.serial) or {}).get("controls") or {}).get(key) or {}).get("value")
+            return None if value is None or isinstance(value, bool) else float(value)
+        except Exception:  # noqa: BLE001 - only a hint; the picture decides on its own
+            return None
+
+    def _lens(self, role: str, value: Any) -> float | None:
+        """Wait for the lens to finish a focus move: the live focus read-back within LENS_TOLERANCE of value and the
+        same twice in a row (at most LENS_WAIT_MS). Frames grabbed afterwards are newer than the move. Returns the
+        ms waited, None when the camera's focus cannot be read (the picture alone decides, as before)."""
+        try:
+            want = float(value)
+        except (TypeError, ValueError):
+            return None
+        t0 = self._clock()
+        prev = self._readback(role, "Focus")
+        if prev is None:
+            return None
+        while True:
+            waited = (self._clock() - t0) * 1000.0
+            if waited > LENS_WAIT_MS:
+                log.info("role %s: the focus read-back is %.0f %.0f ms after sending %.0f", role, prev, waited, want)
+                return waited
+            now = self._readback(role, "Focus")
+            if now is None:
+                return waited
+            if abs(now - want) <= LENS_TOLERANCE and abs(now - prev) <= LENS_STEADY:
+                return (self._clock() - t0) * 1000.0
+            prev = now
+
+    def _zoom_arrives(self, role: str, want: Any) -> bool:
+        """A still picture but the live zoom read-back short of the target: the zoom drive slows down at the end and
+        a blurred thumbnail barely changes (live: 'it reports 9246' for 9530). Watch the read-back up to
+        ZOOM_ARRIVE_MS; True when it gets there, False when it stops elsewhere or cannot be read."""
+        try:
+            target = float(want)
+        except (TypeError, ValueError):
+            return False
+        t0 = self._clock()
+        prev = self._readback(role, "Zoom")
+        same = 0
+        while prev is not None and prev != 0 and (self._clock() - t0) * 1000.0 <= ZOOM_ARRIVE_MS:
+            if abs(prev - target) <= POSITION_TOLERANCE["Zoom"]:
+                return True
+            now = self._readback(role, "Zoom")
+            if now is None:
+                return False
+            same = same + 1 if now == prev else 0
+            if same >= 2:                       # three equal reads: the zoom has stopped there
+                return abs(now - target) <= POSITION_TOLERANCE["Zoom"]
+            prev = now
+        return False
 
     def _start_homing(self, role: str, home: CameraRole, aim: AimSpec, ahead: bool = False) -> str:
         self._tour_focus.pop(role, None)
@@ -790,6 +1018,20 @@ class AimShooter:
             self._ahead[role] = (thread, outcome)
             thread.start()
         return ""
+
+
+def _clear_peak(bracket: list[tuple[int, float]]) -> bool:
+    """A focus bracket whose sharpest step lies inside it (not at either end) and is at least twice its blurriest:
+    the lens went through focus, the target is simply less sharp than it used to be."""
+    if len(bracket) < 3:
+        return False
+    vals = [s for _, s in bracket]
+    i = vals.index(max(vals))
+    return 0 < i < len(vals) - 1 and vals[i] >= 2.0 * max(min(vals), 1e-6)
+
+
+def _bracket_text(bracket: list[tuple[int, float]]) -> str:
+    return ", ".join(f"{f}: {s:.0f}" for f, s in bracket[-8:])
 
 
 def _describe(missed: dict[str, tuple[Any, Any]]) -> str:
