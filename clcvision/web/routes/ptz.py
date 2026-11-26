@@ -68,8 +68,8 @@ def _meta(request: Request, cid: str) -> dict[str, Any]:
         raise not_found("That picture was not found.") from None
 
 
-JOB_LABELS = {"ptz-calibrate": "calibration", "ptz-panorama": "panorama", "scour": "deep inspection (scour)",
-              "ptz-link-test": "link test"}
+JOB_LABELS = {"ptz-calibrate": "calibration", "ptz-panorama": "panorama", "scour": "deep inspection",
+              "ptz-link-test": "link test", "zoom-read": "close-up read", "auto-build": "program build"}
 
 
 def job_label(kind: str) -> str:

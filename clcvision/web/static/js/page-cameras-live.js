@@ -45,11 +45,21 @@ function numText(name, v, c) {
 function valueText(name, v, c) { return isLog2(name, c) ? exposureText(v) : numText(name, v, c); }
 function rangeText(name, c) { return isLog2(name, c) ? exposureShort(c.min) + " .. " + exposureShort(c.max) : numText(name, c.min, c) + " .. " + numText(name, c.max, c); }
 const VERDICT = { ok: ["s-ok", "OK"], warn: ["s-warn", "Check"], bad: ["s-ng", "Problem"], unknown: ["", "Unknown"] };
+// TIDYA h1 (QA3-B #22): driver texts can carry a Python class name ("ConnectionError: the RTSP stream did not open") or a
+// socket wrapper ("<urlopen error [WinError 10061] No connection could be made ...>"): the user reads the plain sentence.
+export function plainText(s) {
+  let t = String(s || "").replace(/\b[A-Z][A-Za-z]*(Error|Exception|Timeout): /g, "");
+  if (/WinError 10061|actively refused|Connection refused/i.test(t)) return "Nothing answers at that address and port (the connection was refused).";
+  if (/WinError 10060|timed out/i.test(t) && /urlopen|WinError/i.test(t)) return "The camera did not answer in time.";
+  if (/getaddrinfo|WinError 11001|Name or service not known/i.test(t)) return "That host name is not known on this network.";
+  t = t.replace(/<urlopen error (.*)>/, "$1").replace(/\[(WinError|Errno) -?\d+\]\s*/g, "");
+  return t.trim();
+}
 
 function checksView(d) {
   return el("div", { class: "diag-list" }, (d.checks || []).map((c) => {
     const [cls, text] = VERDICT[c.verdict] || VERDICT.unknown;
-    return el("div", { class: "diag-row v-" + c.verdict }, el("span", { class: "badge " + cls }, text), el("strong", {}, c.label), el("span", { class: "diag-text" }, c.text));
+    return el("div", { class: "diag-row v-" + c.verdict }, el("span", { class: "badge " + cls }, text), el("strong", {}, c.label), el("span", { class: "diag-text" }, plainText(c.text)));
   }));
 }
 
@@ -66,7 +76,7 @@ export async function openDiagnostics(serial, title) {
           ["Open now", d.open ? "yes" : "no"], ["Used by", (d.bindings || []).map((b) => b.station + "/" + b.role + " " + b.state).join(", ") || "-"]]),
         checksView(d),
         Object.keys(raw).length ? el("details", {}, el("summary", {}, "Raw counters"), el("pre", { class: "small mono diag-raw" }, JSON.stringify(raw, null, 1))) : null);
-    } catch (err) { box.replaceChildren(el("div", { class: "banner ng" }, el("strong", {}, err.message || String(err)), err.action ? el("div", {}, err.action) : null)); }
+    } catch (err) { box.replaceChildren(el("div", { class: "banner ng" }, el("strong", {}, plainText(err.message || String(err))), err.action ? el("div", {}, err.action) : null)); }
   }
   dialog("Diagnostics - " + (title || serial), box, [again]);
   run();
@@ -88,14 +98,32 @@ export function addNetworkCamera(onDone) {
       "the identity is the URL, so it can never release production parts."),
     el("label", { class: "f" }, "URL", url), el("label", { class: "f" }, "Name", name),
     el("label", { class: "f" }, "Frames per second (snapshot URLs)", fps));
+  // TIDYA h1 (QA1 #13): "Add and test" on an address that does not answer kept only a short popup and closed the
+  // dialog. The dialog now stays open with the reason, what to check, and Remove for the entry it just added.
+  const result = el("div", { role: "status", "aria-live": "polite" });
   const add = button("Add and test", async (e, b) => {
     const r = await act(b, () => api("POST", "/api/cameras/network", { url: url.value, name: name.value, fps: Number(fps.value) || 5 }));
     if (!r) return;
-    toast(r.reachable ? "Camera added: " + (r.details && r.details.max_resolution ? r.details.max_resolution : "image received")
-      : "Camera added, but no image yet: " + ((r.details && r.details.error) || "check the URL"), r.reachable ? "ok" : "warn");
-    dlg.close();
     if (onDone) onDone(r);
+    if (r.reachable) {
+      toast("Camera added: " + (r.details && r.details.max_resolution ? r.details.max_resolution : "image received"), "ok");
+      dlg.close();
+      return;
+    }
+    const why = plainText((r.details && r.details.error) || "") || "The camera did not send a picture.";
+    const remove = r.serial ? button("Remove it from the list", async (e2, b2) => {
+      if (!(await act(b2, () => api("DELETE", "/api/cameras/network/" + encodeURIComponent(r.serial)), "Removed from the camera list"))) return;
+      dlg.close();
+      if (onDone) onDone(null);
+    }, { disabled: !can("technician"), why: needRole("technician") }) : null;
+    result.replaceChildren(el("div", { class: "banner warn add-dead", role: "alert", style: { display: "block" } },
+      el("strong", {}, "Added, but no picture yet"), el("div", {}, why),
+      el("ul", { class: "add-dead-list" }, el("li", {}, "Open the address in a web browser on this PC: it must show a picture."),
+        el("li", {}, "Check the port and the path (for example /snapshot.jpg), and that the camera has power and network.")),
+      el("div", { class: "small muted" }, "It is in the camera list. Correct the URL and press Add and test again, or remove it."),
+      remove ? el("div", { class: "row gap-s", style: { marginTop: "6px" } }, remove) : null));
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
+  body.appendChild(result);
   const dlg = dialog("Add network camera", body, [add]);
   url.focus();
 }
@@ -119,6 +147,10 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
   const problem = el("div");
   const panel = el("div", { class: "stack" }, el("div", { class: "muted" }, "Reading camera settings..."));
   let stop = false, paused = false, shown = 0, t0 = performance.now(), lastUrl = null, frameSize = null;
+  // TIDYA h1 (QA1 #15): a camera that sends no picture is asked again after 2 s, 4 s, 8 s, then every 15 s (it was every
+  // 2 s with one red console line each, plus the focus helper every 0.35 s). A refusal for this role stops the loop.
+  let fails = 0, liveTimer = null, halted = false;
+  const retryIn = () => Math.min(15000, 2000 * 2 ** Math.min(fails - 1, 3));
 
   // ------------------------------------------------------------------ overlay: grid, focus box, fill guide
   function draw() {
@@ -184,20 +216,27 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     const shownW = (stage.clientWidth || 960) * (window.devicePixelRatio || 1);
     return Math.max(320, Math.min(1600, Math.ceil(shownW / 160) * 160));
   }
+  function tryAgainNow() { if (stop) return; clearTimeout(liveTimer); halted = false; fails = 0; tick(); }
   async function tick() {
     if (stop) return;
-    if (paused) { setTimeout(tick, 300); return; }
+    if (paused) { liveTimer = setTimeout(tick, 300); return; }
     const started = performance.now();
     try {
       const res = await fetch("/api/cameras/live/" + enc + ".jpg?w=" + wantWidth() + "&q=72&t=" + Date.now(), { cache: "no-store" });
       if (!res.ok) {
         const b = await res.json().catch(() => ({}));
-        problem.replaceChildren(el("div", { class: "banner ng" }, el("div", {}, el("strong", {}, b.message || ("No image (HTTP " + res.status + ")")),
-          b.action ? el("div", {}, b.action) : null)));
-        info.textContent = "No image - retrying every 2 s";
-        setTimeout(tick, 2000);
+        fails += 1;
+        // 403 / forbidden: this role may not watch it; 404: the station does not know the camera - asking again will not help
+        halted = res.status === 403 || b.error === "forbidden" || res.status === 404;
+        const again = button("Try again now", () => tryAgainNow());
+        problem.replaceChildren(el("div", { class: "banner ng" }, el("div", {}, el("strong", {}, plainText(b.message) || ("No image (HTTP " + res.status + ")")),
+          b.action ? el("div", {}, b.action) : null, res.status === 403 || b.error === "forbidden" ? null : el("div", { class: "row gap-s", style: { marginTop: "6px" } }, again))));
+        if (halted) { info.textContent = "No image - live view stopped."; return; }
+        info.textContent = "No image - next try in " + Math.round(retryIn() / 1000) + " s";
+        liveTimer = setTimeout(tick, retryIn());
         return;
       }
+      fails = 0;
       const url = URL.createObjectURL(await res.blob());
       img.onload = () => { if (lastUrl) URL.revokeObjectURL(lastUrl); lastUrl = url; draw(); };
       img.src = url;
@@ -210,8 +249,13 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
       const fr = document.querySelector(".lv-frames");                        // the panel shows the count at open: keep it live
       if (fr && res.headers.get("X-Frame-Id")) fr.textContent = res.headers.get("X-Frame-Id");
       if (dt > 5) { t0 = performance.now(); shown = 0; }
-    } catch (err) { info.textContent = "Live view error: " + err; }
-    setTimeout(tick, Math.max(15, 1000 / VIEW_FPS - (performance.now() - started)));
+    } catch (err) {
+      fails += 1;
+      info.textContent = "Live view error: " + plainText(err && err.message ? err.message : String(err)) + " - next try in " + Math.round(retryIn() / 1000) + " s";
+      liveTimer = setTimeout(tick, retryIn());
+      return;
+    }
+    liveTimer = setTimeout(tick, Math.max(15, 1000 / VIEW_FPS - (performance.now() - started)));
   }
 
   // ------------------------------------------------------------------ setup helpers (focus meter, exposure)
@@ -223,11 +267,13 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
   const clips = el("div", { class: "clip-row" });
   const hint = el("div", { class: "helper-hint" });
   const resetPeak = button("Reset peak", () => { H.peak = 0; measure(); });
+  const meterBar = el("div", { class: "meter-bar" });
+  const focusNote = el("div", { class: "small muted focus-note" });
   const focusCard = el("div", { class: "helper" },
     el("div", { class: "helper-head" }, el("strong", {}, "Focus"), el("div", { class: "row gap-s" }, peakText, resetPeak,
       helpTip("", "Sharpness of the orange focus box, measured on the full camera image. Turn the lens ring slowly: the number rises, peaks, then falls. ",
         "Stop where the bar turns green (within 5 % of the peak). Drag on the image to move the box onto the label or edge that must be sharp."))),
-    focusNum, el("div", { class: "meter-bar" }, fill, peakMark));
+    focusNum, (meterBar.append(fill, peakMark), meterBar), focusNote);
   const exposureCard = el("div", { class: "helper" },
     el("div", { class: "helper-head" }, el("strong", {}, "Exposure"), helpTip("", "Brightness histogram of the whole image: dark on the left, bright on the right. ",
       "Clipped highs (pure white) hide white paint and labels; clipped lows (pure black) hide black parts. Keep both near 0 %.")),
@@ -250,14 +296,28 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     try {
       const b = H.box;
       const r = await api("GET", "/api/cameras/" + enc + "/assist?x=" + b.x.toFixed(4) + "&y=" + b.y.toFixed(4) + "&w=" + b.w.toFixed(4) + "&h=" + b.h.toFixed(4), undefined, { quiet: true });
-      H.peak = Math.max(H.peak, r.focus);
+      // TIDYA h1 (QA3-B #25): a black picture (lens cap, no light) has no detail to focus on; its tiny sharpness number
+      // filled a green bar. Grey, empty bar and the reason instead; the peak is not moved by it.
+      const dark = r.mean !== null && r.mean !== undefined && Number(r.mean) < 5;
+      meterBar.classList.toggle("dark", dark);
+      focusNote.textContent = dark ? "No detail: picture too dark. Light the part or open the lens, then focus." : "";
+      if (dark) {
+        focusNum.textContent = "No detail";
+        focusNum.classList.remove("good");
+        fill.style.width = "0%";
+        fill.classList.remove("good");
+      }
+      if (!dark) H.peak = Math.max(H.peak, r.focus);
       const scale = Math.max(H.peak * 1.1, r.focus, 1e-9);
       const good = H.peak > 0 && r.focus >= 0.95 * H.peak;
-      focusNum.textContent = fmtNum(r.focus, r.focus >= 100 ? 0 : 1);
-      focusNum.classList.toggle("good", good);
-      fill.style.width = (100 * r.focus / scale).toFixed(1) + "%";
-      fill.classList.toggle("good", good);
+      if (!dark) {
+        focusNum.textContent = fmtNum(r.focus, r.focus >= 100 ? 0 : 1);
+        focusNum.classList.toggle("good", good);
+        fill.style.width = (100 * r.focus / scale).toFixed(1) + "%";
+        fill.classList.toggle("good", good);
+      }
       peakMark.style.left = (100 * H.peak / scale).toFixed(1) + "%";
+      peakMark.hidden = !H.peak;
       peakText.textContent = "Peak " + fmtNum(H.peak, H.peak >= 100 ? 0 : 1);
       drawHist(r.histogram || []);
       clips.replaceChildren(
@@ -268,7 +328,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     } catch (err) { hint.textContent = "Helpers paused: " + (err.message || err); }
     finally { measuring = false; }
   }
-  const helperTimer = setInterval(() => { if (!paused) measure(); }, 350);
+  const helperTimer = setInterval(() => { if (!paused && !fails) measure(); }, 350);    // no picture: helpers wait
 
   // ------------------------------------------------------------------ toolbar
   const gridBox = el("input", { type: "checkbox" }); gridBox.checked = H.grid;
@@ -408,7 +468,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
     catch (err) { panel.replaceChildren(el("div", { class: "banner ng" }, el("div", {}, el("strong", {}, err.message || String(err)), err.action ? el("div", {}, err.action) : null))); }
   }
   const statsTimer = setInterval(async () => {
-    if (paused || stop) return;
+    if (paused || stop || fails) return;
     try { statsText(await api("GET", "/api/cameras/" + enc + "/controls", undefined, { quiet: true })); } catch (err) { /* shown by the image loop */ }
   }, 5000);
 
@@ -494,6 +554,7 @@ export function openLive(cam, { bindings = [], onChange = () => {} } = {}) {
   dlg.classList.add("wide");
   dlg.addEventListener("close", () => {
     stop = true;
+    clearTimeout(liveTimer);
     clearInterval(helperTimer);
     clearInterval(statsTimer);
     window.removeEventListener("resize", draw);

@@ -326,7 +326,7 @@ function driversCard() {
 }
 
 function render() {
-  mount(root, el("div", { class: "stack" }, addHost, bindingsCard(), camerasCard(), el("div", { class: "grid-2 collapse-md" }, healthCard(), driversCard())));
+  mount(root, el("div", { class: "stack" }, addHost, bindingsCard(), camerasCard(), el("div", { class: "grid-2 collapse-md cam-lower" }, healthCard(), driversCard())));
 }
 
 async function load() {

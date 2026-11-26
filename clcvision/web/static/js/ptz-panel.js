@@ -46,7 +46,14 @@ export function mountPtzPanel(root, serial, opts = {}) {
   let live = null;
 
   const say = (text, kind = "") => { status.textContent = text || ""; status.className = "ptz-status small " + (kind ? kind + "-text" : "muted"); };
-  const fail = (err) => { say((err && (err.message || err.code)) || String(err), "ng"); };
+  // TIDYA h1 (QA2 #13): a refusal because a job runs ("A calibration is running on camera X") describes a state; it is
+  // cleared by render() once that job is gone, like the busy line, instead of staying after "Calibration finished."
+  const BUSY_CODES = ["ptz-job-running", "camera-busy", "station-busy"];
+  const fail = (err) => {
+    const text = (err && (err.message || err.code)) || String(err);
+    say(text, "ng");
+    if (err && BUSY_CODES.includes(err.code || err.error)) S.stateMsg = text;
+  };
 
   async function post(path, body) {
     return api("POST", "/api/ptz/" + enc + path, body || {}, { quiet: true });
@@ -277,7 +284,14 @@ export function mountPtzPanel(root, serial, opts = {}) {
         S.job = null; jobBox.hidden = true; refresh();
         return;
       }
-    } catch (err) { /* keep polling: a dropped request is not a failed job */ }
+    } catch (err) {
+      // a dropped request is not a failed job: keep polling. A job the station no longer knows (restart) stops here.
+      if (err && err.status === 404) {
+        say(S.job.label + ": the station no longer knows this job (it may have restarted).", "warn");
+        S.job = null; jobBox.hidden = true; refresh();
+        return;
+      }
+    }
     setTimeout(pollJob, 700);
   }
   const cancelBtn = button("Cancel", async () => {
@@ -353,14 +367,16 @@ export function mountPtzPanel(root, serial, opts = {}) {
           helpTip("PTZ", el("p", {}, "Hold an arrow to keep moving; the arrow keys work too. Home returns to the camera's home position."),
             el("p", {}, "The map shows everything the camera can reach (a panorama once built) and the current field of view. Click it to aim there; double-click the live picture to centre a point."),
             el("p", {}, "Calibrate measures the field of view at several zooms, the pan/tilt scale, backlash and settle time, so aiming, panoramas and Inspect deeply know exactly where each pixel is. The station puts its own program position back before every inspection."))),
+        // TIDYA h1 (QA2 #7): the job bar with Cancel and the status line sit at the top of the panel (the bottom was
+        // below the fold of the Live view dialog at 1366x768); in a dialog the job bar also stays in view when scrolled
+        jobBox, status,
         live, map, mapNote,
         el("div", { class: "ptz-controls" }, pad,
           el("div", { class: "stack-s ptz-sliders" },
             zr ? el("label", { class: "ptz-row" }, el("span", { class: "small" }, "Zoom"), zoomOut, zoom, zoomIn, zoomText) : null,
             fr ? el("label", { class: "ptz-row" }, el("span", { class: "small" }, "Focus"), af, el("span", { class: "small" }, "auto"), focus) : null,
             poseLine)),
-        el("div", { class: "row gap-s wrap" }, calBtn, panoBtn, panoArea, snapBtn),
-        jobBox, status].filter(Boolean));   // DOM replaceChildren would print "null"
+        el("div", { class: "row gap-s wrap" }, calBtn, panoBtn, panoArea, snapBtn)].filter(Boolean));   // DOM replaceChildren would print "null"
     }
     const why = d.can_move === false ? (d.why_not || (d.error && d.error.message) || "") : "";
     calBtn.disabled = !!S.job || !!why || !ENG();
@@ -378,7 +394,7 @@ export function mountPtzPanel(root, serial, opts = {}) {
       S.panoImg.onload = drawMap;
       S.panoImg.src = "/api/inspect/captures/" + encodeURIComponent(S.panoId) + "/preview.jpg?w=1024";
     }
-    if (d.job && !S.job) watchJob(d.job.id, d.job.kind === "ptz-calibrate" ? "Calibration" : d.job.kind === "ptz-panorama" ? "Panorama" : "Deep inspection");
+    if (d.job && !S.job) watchJob(d.job.id, jobLabel(d.job));
     drawMap();
   }
 
@@ -387,14 +403,20 @@ export function mountPtzPanel(root, serial, opts = {}) {
     if (!root.isConnected && S.desc) { destroy(); return; }
     try {
       S.desc = await api("GET", "/api/ptz/" + enc, undefined, { quiet: true });
+      S.fails = 0;
       render();
     } catch (err) {
+      // TIDYA h1 (QA1 #15): a camera the station does not know (404) is not asked again every 1.5 s (one red console
+      // line per poll); other failures are asked less often (1.5 s, 3 s ... up to 12 s)
+      S.fails = (S.fails || 0) + 1;
+      if (err && err.status === 404) S.gone = true;
       if (!S.desc) { root.hidden = true; root.replaceChildren(); }
     }
   }
   function loop() {
-    if (S.dead) return;
-    S.timer = setTimeout(async () => { if (!S.holding && !S.sliderActive && document.visibilityState !== "hidden") await refresh(); loop(); }, POLL_MS);
+    if (S.dead || S.gone) return;
+    const wait = S.fails ? Math.min(12000, POLL_MS * 2 ** S.fails) : POLL_MS;
+    S.timer = setTimeout(async () => { if (!S.holding && !S.sliderActive && document.visibilityState !== "hidden") await refresh(); loop(); }, wait);
   }
   function destroy() {
     S.dead = true;
@@ -407,6 +429,16 @@ export function mountPtzPanel(root, serial, opts = {}) {
   if (opts.liveImage) aimOnDblClick(opts.liveImage.parentElement || opts.liveImage, opts.liveImage);
   refresh().then(loop);
   return { el: root, refresh, destroy };
+}
+
+// A job kind in words for the job bar ("Calibration: picture 3 of 20"); the server sends its own label for other kinds.
+const JOB_LABELS = { "ptz-calibrate": "Calibration", "ptz-panorama": "Panorama", scour: "Deep inspection", "zoom-read": "Close-up read",
+  "auto-build": "Program build", "ptz-link-test": "Link test" };
+export function jobLabel(job) {
+  const k = (job && job.kind) || "";
+  if (JOB_LABELS[k]) return JOB_LABELS[k];
+  const t = String((job && job.label) || k.replace(/^ptz-/, "").replace(/[-_]/g, " ") || "Camera job");
+  return t[0].toUpperCase() + t.slice(1);
 }
 
 // ---------------------------------------------------------------------------------------------- split link dialog
