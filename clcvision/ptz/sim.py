@@ -127,6 +127,8 @@ class SimMotion:
     runaway_latency: float = 0.05       # s from the focus write to the zoom running off (live: climbing at the 1st read)
     lens_runaway_writes: tuple[int, ...] = ()  # these focus-only writes send the FOCUS up instead (zoom steady, live
     lens_runaway_speed: float = 1700.0  # 21:12:19: +1700 units/s, as an autofocus search) until the next focus write
+    runaway_moves: tuple[int, ...] = ()  # these commands carrying a zoom (1 = the first) drive it to the wide end
+                                         # instead (live 21:17:47 / 21:18:49 / 21:19:20, while the move settled)
 
 
 @dataclass
@@ -437,6 +439,7 @@ class SimCamera:
         self._af_t = now
         self._fbase_t = now                   # zoom_tracking: when the focus was last set
         self.focus_writes = 0                 # focus-only writes received (test-only fault counters)
+        self.zoom_writes = 0                  # commands carrying a zoom (runaway_moves counts these)
         self.dropped_focus = 0
         self.runaways = 0
         self._fault_rng = np.random.default_rng(seed + 100)
@@ -475,7 +478,15 @@ class SimCamera:
             if tilt is not None:
                 self.tilt.command(float(min(max(round(tilt), o.tilt_range[0]), o.tilt_range[1])), t)
             if zoom is not None:
-                self.zoom.command(float(min(max(round(zoom), 0), o.zoom_max)), t)
+                self.zoom_writes += 1
+                if self.zoom_writes in self.motion.runaway_moves:
+                    self.runaways += 1                     # test-only: this move's zoom drives off to the wide end
+                    z = self.zoom
+                    z.speed = self.motion.runaway_speed
+                    z.command(0.0, t)
+                    z.speed = self.motion.zoom_speed
+                else:
+                    self.zoom.command(float(min(max(round(zoom), 0), o.zoom_max)), t)
             if autofocus is not None:
                 if self.autofocus and not autofocus and self.motion.zoom_tracking:
                     self._rebase_focus(t, self.focus.at(t))

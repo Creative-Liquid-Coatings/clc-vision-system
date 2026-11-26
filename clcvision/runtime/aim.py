@@ -384,6 +384,8 @@ class AimShooter:
         self._move: dict[str, tuple[dict[str, Any], AimShot, CameraRole]] = {}
         self._zoom_rest: dict[str, float] = {}  # camera role -> where its zoom came to rest for this shot
         self.lens_again = LENS_AGAIN             # manual focus sent again at most this often per focus write
+        self._settle_ran_off: dict[str, float] = {}  # camera role -> zoom read-back when it ran off while settling
+        self.zoom_watch = True                   # the settle's read-backs end the wait when the zoom runs off
 
     # ------------------------------------------------------------------ public
     def homing(self) -> list[str]:
@@ -530,7 +532,10 @@ class AimShooter:
                 return None, shot
             applied = self._apply(aim.camera_role, cam, features)     # same values: confirms where it stopped
             missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
-            if set(missed) == {"Zoom"} and self._zoom_arrives(aim.camera_role, features["Zoom"]):
+            ran_off = self._settle_ran_off.pop(aim.camera_role, None)   # the zoom left: no waiting for it (LENS)
+            if ran_off is not None and not missed:
+                missed = {"Zoom": (features["Zoom"], ran_off)}
+            if set(missed) == {"Zoom"} and ran_off is None and self._zoom_arrives(aim.camera_role, features["Zoom"]):
                 missed = {}                     # the zoom was finishing its last bit: wait for it, do not resend
                 frame = self._fresh(aim.camera_role) or frame
             if missed:
@@ -911,6 +916,8 @@ class AimShooter:
         thumbs: list[np.ndarray] = []    # the last FLICKER_PAIRS + 1 thumbnails (flicker vs slow motion)
         run: list[np.ndarray] = []       # the thumbnails of the current run of still pairs
         last_rb: tuple[float, float, float] | None = None    # (clock, zoom, focus) of the last read-back check
+        zoom_gap: float | None = None    # the zoom read-back's closest approach to zoom_target so far (lane LENS)
+        self._settle_ran_off.pop(role, None)
         while True:
             frame = self._grab(role)
             waited = (self._clock() - t0) * 1000.0
@@ -958,6 +965,18 @@ class AimShooter:
                         if low and zoom_target is not None and (last_rb is None or self._clock() - last_rb[0] >= 0.5):
                             z, f = self._readback(role, "Zoom"), self._readback(role, "Focus")
                             if z is not None and f is not None:
+                                gap = abs(z - float(zoom_target))
+                                if (self.zoom_watch and zoom_gap is not None and gap > ZOOM_LEFT
+                                        and gap > zoom_gap + ZOOM_LEFT):
+                                    # the zoom moves AWAY from its target (live: on to the wide end, ~1000 units/s,
+                                    # 10-14 s until the picture was still there): no use waiting - shoot() sends the
+                                    # move again at once (lane LENS)
+                                    self._settle_ran_off[role] = z
+                                    self._still_why[role] = (f"the zoom ran off its target while settling (it reports "
+                                                             f"{z:.0f} for {float(zoom_target):.0f})")
+                                    log.info("role %s: %s", role, self._still_why[role])
+                                    return frame, waited
+                                zoom_gap = gap if zoom_gap is None else min(zoom_gap, gap)
                                 if (last_rb is not None and abs(z - last_rb[1]) <= 3 and abs(f - last_rb[2]) <= 3
                                         and abs(z - float(zoom_target)) <= POSITION_TOLERANCE["Zoom"]):
                                     self._still_why[role] = (

@@ -12,13 +12,15 @@ camera faults as test-only options (SimMotion.zoom_tracking, runaway_writes / ru
 - without these faults the camera gets exactly the same commands as before.
 
 "before" = the a0a65fa sequencing: the zoom is not looked at while focusing and a lens running away is not sent manual
-focus again (_zoom_ready / _ran_off / lens_again switched off).
+focus again (_zoom_ready / _ran_off / lens_again / zoom_watch switched off).
 """
 from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
 
+import cv2
+import numpy as np
 import pytest
 
 from clcvision.acquisition.base import AppliedSettings, Frame, FrameStatus
@@ -77,6 +79,7 @@ def rig(*, before: bool = False, **faults: Any) -> tuple[aimmod.AimShooter, SimF
         s._zoom_ready = lambda role, first: None
         s._ran_off = lambda role, zoom: False
         s.lens_again = 0
+        s.zoom_watch = False
     best = round(optics.sharp_focus(ZOOM))
     aim = AimSpec(target_tool="find", zoom=ZOOM, focus=best, focus_span=80, focus_step=80, focus_overshoot=200,
                   settle_ms=300, max_settle_ms=10000, pan_px_per_deg=10.0, tilt_px_per_deg=-10.0)
@@ -165,6 +168,72 @@ def test_a_zoom_that_keeps_running_off_fails_quickly_with_a_plain_reason():
     old, _, _, cam2, home2 = rig(runaway_rate=1.0, before=True)
     frame2, shot2 = shoot(old, cam2, home2)
     assert frame2 is None and shot2.error.startswith("close-up not sharp") and shot2.total_ms > shot.total_ms
+
+
+# ------------------------------------------------------------------ a zoom that runs off while the move settles
+class Drift:
+    """Live 21:17:47 / 21:18:49 / 21:19:20: the move's zoom went on past its target to the wide end at ~1000 units/s; the
+    picture crept (small frame changes that add up, so neither still nor flicker) for 10-14 s, then 'did not reach
+    Zoom (it reports 0); sending the move again'. Virtual clock: 33 ms a frame."""
+
+    def __init__(self, z0: float = 9369.0, speed: float = -1000.0) -> None:
+        rng = np.random.default_rng(3)
+        base = cv2.GaussianBlur((rng.random((400, 700)) * 255).astype(np.float32), (0, 0), 4)
+        self.base = cv2.normalize(base, None, 0, 255, cv2.NORM_MINMAX)
+        self.t, self.k, self.z0, self.v = 0.0, 0, z0, speed
+        self.b = Binding("station-1", "main", "S", BindingState.VERIFIED, updated_at="2026-11-25T21:00:00+00:00")
+
+    def binding(self, station: str, role: str) -> Binding:
+        return self.b
+
+    def grab(self, station: str, role: str, timeout_ms: int = 1000) -> Frame:
+        self.t += 0.033
+        self.k += 1
+        m = np.float32([[1, 0, -self.k * 0.4], [0, 1, 0]])
+        img = np.clip(cv2.warpAffine(self.base, m, (640, 360)), 0, 255).astype(np.uint8)
+        return Frame(cv2.cvtColor(img, cv2.COLOR_GRAY2BGR), self.k, int(self.t * 1e9), "S", FrameStatus.OK,
+                     settings_hash="h")
+
+    def zoom(self) -> float:
+        return max(0.0, self.z0 + self.v * self.t)
+
+    def controls(self, serial: str) -> dict[str, Any]:
+        return {"controls": {"Zoom": {"value": round(self.zoom())},
+                             "Focus": {"value": round(9000 + 1.6 * (self.z0 - self.zoom()))}}}
+
+
+@pytest.mark.parametrize("watch", [True, False])
+def test_a_zoom_running_off_while_the_move_settles_ends_the_wait_at_once(watch):
+    w = Drift()
+    s = aimmod.AimShooter(w, "station-1", sleep=lambda d: setattr(w, "t", w.t + d), clock=lambda: w.t)
+    s.zoom_watch = watch
+    frame, waited = s._wait_still("main", 300, 14000, 350, 7994)
+    if watch:   # seen on the settle's own read-backs: shoot() sends the move again now (its confirm path)
+        assert frame is not None and waited < 4000, waited
+        assert "ran off its target while settling" in s._still_why["main"]
+        assert s._settle_ran_off["main"] < 7994 - aimmod.ZOOM_LEFT
+    else:       # before: the wait runs on while the zoom drives to the wide end
+        assert frame is None and waited > 13000 and w.zoom() == 0.0
+        assert "main" not in s._settle_ran_off
+
+
+def test_shoot_sends_the_move_again_at_once_when_the_settle_saw_the_zoom_run_off():
+    s, fleet, sim, cam, home = rig()
+    real = s._wait_still
+    calls: list[int] = []
+
+    def wait(role: str, *a: Any, **k: Any) -> Any:
+        out = real(role, *a, **k)
+        calls.append(1)
+        if len(calls) == 1:                  # as if the first settle had seen the zoom leave (Drift above)
+            s._settle_ran_off[role] = 3000.0
+        return out
+    s._wait_still = wait
+    s._zoom_arrives = lambda role, want: pytest.fail("a zoom that ran off is not waited for")
+    frame, shot = shoot(s, cam, home)
+    assert frame is not None and shot.move_retries == 1 and len(calls) == 2
+    moves = [a for a in fleet.applied if a.get("Zoom") == ZOOM]
+    assert len(moves) == 4                    # the move, its confirm, the move sent again, its confirm
 
 
 # ------------------------------------------------------------------ a lens that runs away from the focus sent
