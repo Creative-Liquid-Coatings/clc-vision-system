@@ -581,6 +581,22 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
                                    "The camera is reopened and its settings are written again on the next trigger.")                     from exc
         return applied
 
+    def settle_imaging(self, station: str, role: str, budget_s: float | None = None) -> dict[str, Any] | None:
+        """Lane PIN2: after a write that changed a picture setting of the role's camera, wait until its frames are made
+        with it (the handle's settle_imaging: frames newer than the write + exposure + 2 frame periods, level steady
+        and moved as the new exposure moves it, bounded). None when nothing changed since the last settled picture or
+        the driver needs no wait: GigE Vision / GenTL / pylon handles write with acquisition stopped and grab with a
+        software trigger, so every picture is exposed after the write. Never holds the camera's lock (it only waits
+        for frames)."""
+        binding = self._require_binding(station, role)
+        with self._lock:
+            handle = self._handles.get(binding.serial)
+        fn = getattr(handle, "settle_imaging", None) if handle is not None else None
+        if not callable(fn) or getattr(handle, "closed", False):
+            return None
+        got = fn() if budget_s is None else fn(float(budget_s))
+        return dict(got) if isinstance(got, dict) else None
+
     def close_all(self) -> None:
         with self._lock:
             handles = list(self._handles.items())

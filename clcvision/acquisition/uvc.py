@@ -12,6 +12,15 @@ the image was exposed after the trigger, never a stale buffer; each grab records
 (frame.meta trigger_to_frame_ms, fresh, frames_waited; timing() for the Cameras page). The live view reads the
 newest frame without waiting.
 
+Pictures after a settings write (lane PIN2, live 2026-11-25 23:05, result #972): a USB camera applies a new exposure a
+few frames after the control write, and frames already on their way still show the old one - the station restored the
+exposure and then judged a picture 4x too dark. The handle notes every control write that changed a picture setting
+(exposure, gain, white balance, brightness, ...: the values before come from the read dshow.set_controls does anyway)
+and the reader keeps each frame's mean level (a 1-in-~200 pixel sample). settle_imaging() then waits for frames that
+arrived later than the write + the new exposure + two frame periods, whose level is steady (two in a row within 4 %)
+and - when the exposure changed by a known factor - has moved the way that exposure moves it; at most SETTLE_BUDGET_S.
+No change written: no wait at all.
+
 Video mode (night 2): a camera opens in its best useful mode, choose_mode(): the highest resolution offered as MJPG
 at >= 5 fps, else the highest-resolution YUY2 mode; a mode chosen on the Cameras page (set_preferred_mode) wins.
 A fixed camera: features it does not have (Pan/Tilt/Zoom/Iris on a fixed lens, Focus without a motor, a video mode
@@ -78,6 +87,11 @@ _AUTO_FOR = {"ExposureTime": "ExposureAuto", "WhiteBalanceTemperature": "Balance
 _AUTO = frozenset(_AUTO_FOR.values())
 _FOURCC_ALIASES = {"YUV422_8": "YUY2", "YUYV": "YUY2"}
 DISCOVERY_BUDGET_S = 3.0
+SETTLE_KEYS = frozenset({"ExposureAuto", "ExposureTime", "GainAuto", "Gain", "BalanceWhiteAuto", "WhiteBalanceTemperature",
+                         "Brightness", "Contrast", "Gamma", "Saturation", "Hue", "BacklightCompensation"})
+"""Controls whose change shows in the picture's level or colour: the station waits for a picture made with them."""
+SETTLE_BUDGET_S = 1.5           # the longest wait for a settled picture after a settings write
+SETTLE_TOLERANCE = 0.04         # two frames in a row within 4 % (at least 1 grey level) = settled
 
 
 log = logging.getLogger(__name__)
@@ -359,6 +373,9 @@ class UVCStreamHandle:
         self._ctl_cache: dict[str, dict[str, Any]] | None = None
         self._stream_t0 = time.monotonic()           # when the stream last (re)started, and the frame count then
         self._stream_seq0 = 0
+        self._levels: list[tuple[int, float]] = []   # (arrival time_ns, mean level) of the last frames (lane PIN2)
+        self._level_max = 255.0
+        self._pending: dict[str, Any] | None = None  # a picture-changing write not yet seen settled in the frames
         self._start_reader()
 
     @property
@@ -388,8 +405,13 @@ class UVCStreamHandle:
                 ok, image = False, None
                 self._error = f"{type(exc).__name__}: {exc}"
             if ok and image is not None and getattr(image, "size", 0):
+                level = _level(image)
                 with self._cond:
                     self._img, self._img_ns, self._seq = image, time.time_ns(), self._seq + 1
+                    self._levels.append((self._img_ns, level))
+                    del self._levels[:-120]
+                    if getattr(image, "dtype", None) is not None and image.dtype.itemsize > 1:
+                        self._level_max = 65535.0
                     self._arrivals.append(time.monotonic())
                     del self._arrivals[:-30]
                     self._fails = 0
@@ -449,7 +471,7 @@ class UVCStreamHandle:
         self._error = ""
         if self._ctl_features:
             try:
-                dshow.set_controls(self._path, dict(self._ctl_features))
+                self._write_controls(dict(self._ctl_features))
             except Exception as exc:  # noqa: BLE001
                 log.warning("USB camera %s: settings not restored after reconnect: %s", self._name, exc)
         log.warning("USB camera %s (%s) reconnected at index %s after %d attempt(s)", self._name,
@@ -667,7 +689,7 @@ class UVCStreamHandle:
             if ctl:
                 self._remember_controls(ctl)
                 try:
-                    controls = dshow.set_controls(self._path, ctl)
+                    controls = self._write_controls(ctl)
                 except Exception as exc:  # noqa: BLE001 - report every requested control as not applied
                     controls = {}
                     log_error = f"{type(exc).__name__}: {exc}"
@@ -727,7 +749,7 @@ class UVCStreamHandle:
                 raise RuntimeError(f"camera handle {self.identity.serial} is closed")
             if ctl:
                 self._remember_controls(ctl)
-                controls = dshow.set_controls(self._path, ctl)
+                controls = self._write_controls(ctl)
             else:
                 controls = dshow.get_controls(self._path) or {}
             feats = dshow.features_from_controls(controls)
@@ -747,6 +769,101 @@ class UVCStreamHandle:
         return AppliedSettings(requested=requested, read_back=read_back, mismatches=mismatches,
                                settings_sha256=settings_digest(read_back))
 
+    # ------------------------------------------------------------------ a picture made WITH the settings (lane PIN2)
+    def _write_controls(self, ctl: Mapping[str, Any]) -> dict[str, Any]:
+        """dshow.set_controls, noting a write that changed the picture (settle_imaging waits for it)."""
+        pop = getattr(dshow, "pop_before", None)
+        if callable(pop):
+            pop(self._path)                          # an older snapshot (another caller) is not this write's
+        t0_ns = time.time_ns()
+        controls = dshow.set_controls(self._path, dict(ctl))
+        before = pop(self._path) if callable(pop) else None
+        try:
+            self._note_write(t0_ns, time.time_ns(), dict(ctl), before, controls)
+        except Exception:  # noqa: BLE001 - never fails a write; the read-back checks still run
+            log.debug("USB camera %s: settings write not noted", self._name, exc_info=True)
+        return controls
+
+    def _note_write(self, t0_ns: int, t1_ns: int, ctl: dict[str, Any], before: dict[str, Any] | None,
+                    after: dict[str, Any] | None) -> None:
+        keys = [k for k in ctl if k in SETTLE_KEYS]
+        if not keys:
+            return
+        old = dshow.features_from_controls(before) if before else None
+        new = dshow.features_from_controls(after) if after else {}
+        # a control the camera does not have is not written (dshow ignores it): not a change
+        changed = {k: (old.get(k) if old else None, new.get(k, ctl[k])) for k in keys
+                   if old is None or (k in old and not _control_matches(k, ctl[k], old.get(k), before or {}))}
+        if not changed:
+            return                                   # the camera had these values already: nothing to wait for
+        with self._cond:
+            pend = self._pending
+            if pend is None:
+                prior = [lv for ts, lv in self._levels if ts <= t0_ns]
+                pend = self._pending = {"t0_ns": t0_ns, "level_before": prior[-1] if prior else None, "changes": {},
+                                        "exposure_before": None}
+            if "ExposureTime" in changed and "ExposureTime" not in pend["changes"] and old \
+                    and str(old.get("ExposureAuto", "Off")) == "Off" and old.get("ExposureTime"):
+                pend["exposure_before"] = float(old["ExposureTime"])     # the exposure the old frames were made with
+            for k, (was, now) in changed.items():
+                prev = pend["changes"].get(k)
+                pend["changes"][k] = [prev[0] if prev else was, now, prev[2] if prev else t0_ns]
+            pend["t_ns"] = t1_ns
+            auto = str(new.get("ExposureAuto", ctl.get("ExposureAuto", "Off"))) != "Off"
+            exp = new.get("ExposureTime", ctl.get("ExposureTime"))
+            pend["exposure_us"] = float(exp) if exp is not None else pend.get("exposure_us")
+            pend["exposure_manual"] = not auto
+            pend["expect"] = True        # ask for the move a new exposure makes (settle_imaging decides if it can)
+
+    def settle_imaging(self, budget_s: float = SETTLE_BUDGET_S) -> dict[str, Any] | None:
+        """After a write that changed the picture: wait until the frames are made with it. None when nothing was
+        written since the last settled picture (no wait at all). Otherwise {"settled", "waited_ms", "frames",
+        "levels", "level_before", "changes": {key: [before, after, write time_ns]}, "why"}; not settled within
+        budget_s (longer only while the stream itself is still starting) -> settled False with the reason."""
+        with self._cond:
+            pend = self._pending
+        if pend is None:
+            return None
+        t0 = time.monotonic()
+        fps = self.measured_fps() or 30.0
+        period_ns = int(1e9 / max(1.0, float(fps)))
+        not_before = int(pend["t_ns"]) + int(float(pend.get("exposure_us") or 0.0) * 1000.0) + 2 * period_ns
+        deadline = t0 + float(budget_s)
+        exp_after = pend.get("exposure_us") if pend.get("exposure_manual") else None
+        since = int(pend["t0_ns"]) - 500_000_000
+        ref: float | None = None
+        with self._cond:
+            if self._seq - self._stream_seq0 < self.FRESH_FRAMES and t0 < self._stream_t0 + self.STARTING_WAIT_S:
+                deadline = max(deadline, self._stream_t0 + self.STARTING_WAIT_S)   # a stream (re)starting: grab's rule
+            while True:
+                fresh = [lv for ts, lv in self._levels if ts >= not_before]
+                expect = None
+                if pend.get("expect") and pend.get("exposure_before") and exp_after:
+                    # the old picture's level: the darkest (brighter exposure) or brightest frame from just before the
+                    # write on, without the two being judged - an outside change that reached the frames only after
+                    # the station's write is seen too
+                    around = [lv for ts, lv in self._levels if ts >= since and lv == lv][:-2]
+                    if around:
+                        up = float(exp_after) > float(pend["exposure_before"])
+                        ref = min(around) if up else max(around)
+                    else:
+                        ref = pend.get("level_before")
+                    expect = _expected_move(ref, pend["exposure_before"], exp_after, self._level_max)
+                ok, why = _settled(fresh, expect, ref)
+                left = deadline - time.monotonic()
+                if ok or left <= 0 or self._closed:
+                    break
+                self._cond.wait(min(left, 0.25))
+            if ok and self._pending is pend:
+                self._pending = None
+            elif not ok:
+                pend["expect"] = None      # the next trigger asks only for steady frames (never stuck on a guess)
+        return {"settled": ok, "waited_ms": round((time.monotonic() - t0) * 1000.0, 1), "frames": len(fresh),
+                "levels": [round(v, 1) for v in fresh[-4:]],
+                "level_before": round(ref if ref is not None else (pend.get("level_before") or 0.0), 1),
+                "changes": {k: list(v) for k, v in pend["changes"].items()}, "why": why,
+                "exposure_us": pend.get("exposure_us")}
+
     def close(self) -> None:
         with self._lock:
             if self._closed:
@@ -758,6 +875,54 @@ class UVCStreamHandle:
         except Exception:  # noqa: BLE001
             pass
         self._forget_device()
+
+
+def _level(image: Any) -> float:
+    """Mean level of a frame from about 10 000 sampled pixels (~30 us for 1920x1080)."""
+    try:
+        h, w = image.shape[:2]
+        step = max(1, int(math.sqrt(h * w / 10000.0)))
+        return float(image[::step, ::step].mean())
+    except Exception:  # noqa: BLE001 - an odd frame: no level, never a reader failure
+        return float("nan")
+
+
+def _expected_move(level_before: float | None, exp_before: float | None, exp_after: float | None,
+                   level_max: float) -> float | None:
+    """The least log2 change of the picture level a new exposure must show (signed), or None when it cannot be told:
+    no level or exposure before, an automatic exposure, less than one step, or a picture already clipped that way.
+    A picture follows exposure roughly as exposure^0.45 (gamma); 0.15 x the exposure step is asked, and at most half
+    of the room left before clipping."""
+    if not level_before or not exp_before or not exp_after or level_before != level_before:
+        return None
+    f = math.log2(float(exp_after) / float(exp_before))
+    if abs(f) < 0.9:
+        return None
+    if f > 0:                                    # brighter: room left below clipping
+        room = math.log2(0.98 * level_max / max(level_before, 1e-6))
+    else:                                        # darker: room left above black
+        room = math.log2(max(level_before, 1e-6) / max(0.02 * level_max, 1.0))
+    if room < 0.3:
+        return None
+    need = min(0.15 * abs(f), 0.5 * room)
+    return need if f > 0 else -need
+
+
+def _settled(levels: list[float], expect: float | None, level_before: float | None) -> tuple[bool, str]:
+    """Two frames in a row within SETTLE_TOLERANCE (at least 1 level apart allowed), moved as expected."""
+    if len(levels) < 2:
+        return False, "no picture made after the write yet"
+    a, b = levels[-2], levels[-1]
+    if a != a or b != b:
+        return False, "picture level unknown"
+    if abs(a - b) > max(1.0, SETTLE_TOLERANCE * max(a, b)):
+        return False, f"brightness still changing ({a:.0f} -> {b:.0f})"
+    if expect is not None and level_before:
+        moved = math.log2(max(b, 1e-6) / float(level_before))
+        if (expect > 0 and moved < expect) or (expect < 0 and moved > expect):
+            return False, (f"brightness {b:.0f} has not moved from {float(level_before):.0f} the way the new "
+                           "exposure moves it")
+    return True, ""
 
 
 def _control_matches(name: str, requested: Any, actual: Any, controls: dict[str, Any]) -> bool:

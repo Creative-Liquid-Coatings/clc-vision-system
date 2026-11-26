@@ -55,6 +55,7 @@ KV_TRIAL = "station.trial_program"   # setup / trial: {number, revision, user, t
 KV_EVIDENCE_AFTER = "station.evidence_after"   # "Save pictures after the result" (lane SPEED2), default off
 FAULT_PICTURE_NOT_SAVED = 5004
 KV_IMAGING_PIN = "station.imaging_pin"   # lane PIN: serial -> imaging settings the station last left on that camera
+PIN_CLEARED = "_cleared"                 # lane PIN2: in that memory: settings were changed by hand on the Cameras page
 PIN_RETRY_S = 5.0                        # a camera that did not take its settings: retried this often (status poll)
 MODES = ("production", "test")
 MODE_ALIASES = {"run": "production", "setup": "test", "simulation": "test", "trial": "test"}
@@ -950,6 +951,7 @@ class StationServiceImpl:
     def _acquire_and_execute(self, run: _Run, program: Program, purpose: str, mode: str) -> InspectionResult:
         aims = aimed_roles(program)
         roles = [c.role for c in program.cameras if c.role not in aims]   # aimed roles come after phase 1
+        self.__dict__["_trigger_ns"] = time.time_ns()     # lane PIN2: writes from here on belong to this inspection
         t_home = time.perf_counter()
         home_problems = self._wait_home(aims, program)
         home_ms = _ms(t_home)
@@ -964,10 +966,12 @@ class StationServiceImpl:
             run.timings["settings"] = settings_ms
         if self.__dict__.get("_pin_checked"):            # lane PIN: the camera's imaging read back and compared
             run.timings["camera_check"] = round(float(self.__dict__.get("_pin_ms", 0.0)), 2)
+        # lane PIN2: a picture made WITH the settings just written (live #972 judged one made before the restore)
+        settle_problems = [] if settings_problems else self._settle_pictures(run, program, roles)
         t_grab = time.perf_counter()
         grabs = self._grab_all(roles, timeout_ms=max(500, int(program.max_cycle_ms)))
         run.timings["grab"] = _ms(t_grab)
-        problems: list[Reason] = list(settings_problems)
+        problems: list[Reason] = list(settings_problems) + settle_problems
         images: dict[str, np.ndarray] = {}
         for role in roles:
             got = grabs[role]
@@ -1195,6 +1199,7 @@ class StationServiceImpl:
         keys: dict[str, tuple[Any, ...]] = self.__dict__.setdefault("_profile_keys", {})
         problems: list[Reason] = []
         self.__dict__["_pin_events"] = {}
+        self.__dict__["_pin_full"] = set()               # lane PIN2: roles written in full by this call
         self.__dict__["_pin_ms"] = 0.0
         self.__dict__["_pin_checked"] = False
         for cam in program.cameras:
@@ -1220,7 +1225,8 @@ class StationServiceImpl:
                     continue
                 keys.pop(cam.role, None)   # moved since: power cycle, another program or a change on the Cameras page
             if outside is None:
-                outside = self._pin_before_write(b.serial)
+                outside = self._pin_before_write(b.serial, cam)
+            self.__dict__["_pin_full"].add(cam.role)
             profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
                                     strobe=dict(cam.strobe))
             epoch = self.__dict__.get("_settings_epoch", 0)
@@ -1344,7 +1350,8 @@ class StationServiceImpl:
                 return []
             keys.pop(cam.role, None)
         if outside is None:
-            outside = self._pin_before_write(b.serial) if program is not None else {}
+            outside = self._pin_before_write(b.serial, cam) if program is not None else {}
+        self.__dict__.setdefault("_pin_full", set()).add(cam.role)
         epoch = self.__dict__.get("_settings_epoch", 0)
         try:
             applied = self._fleet.apply_profile(self._station_id, cam.role, profile)
@@ -1422,11 +1429,20 @@ class StationServiceImpl:
         except Exception:  # noqa: BLE001 - memory only: the next restart cannot tell what changed meanwhile
             log.warning("imaging settings of camera %s not stored", serial, exc_info=True)
 
-    def _pin_before_write(self, serial: str) -> dict[str, tuple[Any, Any]]:
+    def _pin_before_write(self, serial: str, cam: Any = None) -> dict[str, tuple[Any, Any]]:
         """Before a full write: what differs on the camera from the imaging settings the station last left on it
-        (another program on this PC while the station restarted, a driver default after a reopen)."""
-        last = self._pin_memory().get(serial) or {}
+        (another program on this PC while the station restarted, a driver default after a reopen).
+
+        Lane PIN2 (live 23:03, result #961: exposure changed from outside after the restart that deployed lane PIN,
+        restored by the full write but never named): with nothing remembered for this camera yet (first start of this
+        version, a camera newly bound), the reference is the camera's station default - its own state when the station
+        first opened it, stored in the fleet - for the settings this role takes from that default. Not after a change
+        by hand on the Cameras page (forget_camera_settings): that is the station's own change."""
+        mem = self._pin_memory()
+        last = mem.get(serial) or {}
         want = dict(last.get("want") or {})
+        if not want and cam is not None and not mem.get(PIN_CLEARED):
+            want = self._default_reference(cam)
         if not want:
             return {}
         t0 = time.perf_counter()
@@ -1438,6 +1454,85 @@ class StationServiceImpl:
             return pin.differences(want, now["features"], now.get("controls"))
         finally:
             self.__dict__["_pin_ms"] = self.__dict__.get("_pin_ms", 0.0) + _ms(t0)
+
+    def _default_reference(self, cam: Any) -> dict[str, Any]:
+        """The imaging part of the role camera's station default that this role leaves to the default (lane PIN2)."""
+        fn = getattr(self._fleet, "station_default_profile", None)
+        if not callable(fn):
+            return {}
+        try:
+            profile = fn(self._station_id, cam.role)
+        except Exception:  # noqa: BLE001 - no default: nothing to compare with
+            return {}
+        if profile is None:
+            return {}
+        from ..fleet import imaging as pin
+        feats = {k: v for k, v in dict(profile.features).items() if k not in _DEFAULT_NEVER}
+        if cam.features:
+            feats = default_part(dict(cam.features), feats)
+        moving = any(k in (cam.features or {}) for k in ("Pan", "Tilt", "Zoom"))
+        return pin.imaging_part(feats, moving)
+
+    def _settle_pictures(self, run: _Run, program: Program, roles: list[str]) -> list[Reason]:
+        """Lane PIN2 (live 2026-11-25 23:05, result #972: the exposure was restored 19 ms before the grab and the judged
+        picture was still the dark one, paint NG dE00 16.09). After any write that changed a picture setting of a
+        role's camera - the per-trigger restore, a full write after a reopen, a program or role profile switch, the
+        return home - the driver waits for frames made with it (uvc.settle_imaging: newer than the write + exposure +
+        two frame periods, level steady and moved as the new exposure moves it, at most 1.5 s). Never settled: NOT
+        EVALUATED with the reason, never a judged wrong picture. Nothing written: no call costs more than a lock, and no
+        timing key. The wait is timings_ms.settings_settle."""
+        fn = getattr(self._fleet, "settle_imaging", None)
+        if not callable(fn):
+            return []
+        t0 = time.perf_counter()
+        waited = False
+        problems: list[Reason] = []
+        for role in roles:
+            try:
+                got = fn(self._station_id, role)
+            except Exception:  # noqa: BLE001 - the grab reports a camera that cannot be used
+                log.debug("settle of role %s failed", role, exc_info=True)
+                continue
+            if not isinstance(got, dict):
+                continue
+            waited = True
+            self._pin_name_overwritten(program, role, got)
+            changed = ", ".join(sorted(got.get("changes") or {}))
+            if got.get("settled"):
+                log.info("role %s: picture settled %.0f ms after the settings write (%s; level %s -> %s)", role,
+                         float(got.get("waited_ms") or 0.0), changed, _short(got.get("level_before")), got.get("levels"))
+                continue
+            log.warning("role %s: picture not settled after the settings write: %s", role, got)
+            problems.append(reason(2002, NR_SETTINGS, f"The camera of role '{role}' had not applied its new settings "
+                                   f"({changed}) to the picture {float(got.get('waited_ms') or 0.0):.0f} ms after they "
+                                   f"were written ({got.get('why') or 'picture not steady'}): not judged",
+                                   "Trigger again. If it repeats, check the camera on Cameras > Live view (another "
+                                   "program may be changing it).", role))
+        if waited:
+            run.timings["settings_settle"] = _ms(t0)
+        return problems
+
+    def _pin_name_overwritten(self, program: Program, role: str, got: dict[str, Any]) -> None:
+        """A write in this inspection that the station's check did not make (the return home of a pinned role writes
+        the overview's imaging before the check runs) can put back a setting someone else had changed. The driver
+        knows what the camera had before that write: name it like any other outside change (lane PIN2)."""
+        state = (self.__dict__.get("_pin") or {}).get(role)
+        if not state or not state.get("want") or role in (self.__dict__.get("_pin_full") or set()):
+            return                       # a full write names what it found itself (_pin_before_write)
+        from ..fleet import imaging as pin
+        since = int(self.__dict__.get("_trigger_ns") or 0)
+        want = dict(state["want"])
+        own = self._aim_keys(program, role)
+        named = set(((self.__dict__.get("_pin_events") or {}).get(role) or {}).get("changes") or {})
+        found: dict[str, tuple[Any, Any]] = {}
+        for k, change in (got.get("changes") or {}).items():
+            was = change[0] if len(change) > 0 else None
+            at = int(change[2]) if len(change) > 2 and change[2] is not None else 0
+            if k in want and k not in own and k not in named and at >= since and was is not None \
+                    and not pin.matches(k, want[k], was):
+                found[k] = (want[k], was)
+        if found:
+            self._pin_report(role, str(state.get("serial") or ""), found, {})
 
     def _keep_image(self, cam: Any, serial: str, program: Program) -> tuple[bool, dict[str, tuple[Any, Any]]]:
         """Before every inspection whose settings are already on the camera: are its imaging controls still the role's
@@ -1664,12 +1759,13 @@ class StationServiceImpl:
         self.__dict__.setdefault("_profile_keys", {}).clear()
         # lane PIN: settings changed by hand on the station's own Cameras page are not "changed outside the station"
         self.__dict__["_pin"] = {}
-        self.__dict__["_pin_mem"] = {}
+        cleared = {PIN_CLEARED: iso(self._clock()) if callable(self.__dict__.get("_clock")) else True}
+        self.__dict__["_pin_mem"] = dict(cleared)       # lane PIN2: no station-default reference after a hand change
         store = self.__dict__.get("_store")
         if store is not None:
             try:
                 with store.transaction():
-                    store.kv_set(KV_IMAGING_PIN, {})
+                    store.kv_set(KV_IMAGING_PIN, cleared)
             except Exception:  # noqa: BLE001
                 log.debug("imaging memory not cleared", exc_info=True)
 

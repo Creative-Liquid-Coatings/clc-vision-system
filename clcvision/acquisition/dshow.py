@@ -396,6 +396,17 @@ def _acquire(path: str, stale: _Device | None = None) -> tuple[_Device | None, d
 _bind_lock = threading.Lock()
 
 
+_before: dict[str, dict[str, dict[str, Any]]] = {}
+
+
+def pop_before(path: str) -> dict[str, dict[str, Any]] | None:
+    """The controls as they were just before the last set_controls on this device path (once; None: no write since
+    the last call). Read by set_controls anyway before it writes, so it costs no camera call (lane PIN2: the UVC
+    handle tells from it whether a write changed the picture, and from which values)."""
+    with _devices_lock:
+        return _before.pop((path or "").lower(), None)
+
+
 def _stale(dev: _Device) -> None:
     with _devices_lock:
         stats["stale"] += 1
@@ -463,6 +474,9 @@ def _write(dev: _Device, current: dict[str, dict[str, Any]] | None, names: list[
     with dev.lock:
         if current is None:
             current = dev.read()
+        if start == 0:                              # lane PIN2: the state before this write (pop_before)
+            with _devices_lock:
+                _before[dev.path.lower()] = {k: dict(v) for k, v in current.items()}
         written = False
         i = start
         try:
