@@ -13,7 +13,7 @@
 //   200 / 1000 results; fetched once per new result and only while a statistics tab is shown; charts are plain SVG).
 // - "Hold NG": a new NG freezes the main view on it until Release (Space); counters and the image history keep
 //   updating. Image history filter All / NG only. Keys: F5 trigger, Space release, Left / Right step through history.
-import { el, svgEl, api, fmtNum, fmtTime, badge, statusClass, triggerCount } from "/static/js/common.js";
+import { el, svgEl, api, fmtNum, fmtTime, badge, statusClass, triggerCount, whyLabel } from "/static/js/common.js";
 import { can, needRole, errorBox, mount, cardHead, button, act, onLive, fmtAge, lockButton, helpTip, helpTipRight, signIn, confirmBox, limitsText, vbar } from "/static/js/ui.js";
 import { zoomViewer, toolNo } from "/static/js/overlay.js";
 import "/static/js/run-extras.js";   // automatic trigger and part identification (lead), mounted into #rb-extras
@@ -1006,7 +1006,7 @@ function programPicker(st, busy) {
     sel.addEventListener("change", () => switchProgram(sel));
   }
   pickNode = el("div", { class: "rb-progrow" }, el("label", { class: "rb-plabel", for: "rb-program" }, "Program"), sel,
-    why && !(eng && busy) ? el("span", { class: "rb-pickwhy" + (eng ? "" : " lock"), title: why }, eng ? (st.mode !== "test" && !switching ? "by PLC" : why) : "Engineer") : null);
+    why && !(eng && busy) ? el("span", { class: "rb-pickwhy" + (eng ? (st.mode !== "test" && !switching ? " short" : "") : " lock"), title: why }, eng ? (st.mode !== "test" && !switching ? "by PLC" : why) : "Engineer") : null);
   pickKey = key;
   return pickNode;
 }
@@ -1139,7 +1139,7 @@ function updateViewBar(st, r) {
   ], view === "hist" ? "last" : view, "Image source"));
   tools.push(el("span", { class: "rv-zoom tnum", id: "rv-zoom", title: "Zoom: mouse wheel; double-click fits" }, zoomText),
     button("Fit", () => viewer.fit(), { kind: "sm", title: "Fit the image (double-click)" }));
-  if (r && view !== "live" && r.total_name !== "OK") tools.push(el("a", { class: "btn sm", href: "/why/" + r.id }, "Why it failed"));
+  if (r && view !== "live" && r.total_name !== "OK") tools.push(el("a", { class: "btn sm", href: "/why/" + r.id }, whyLabel(r.total_name)));
   mount($("rv-tools"), tools);
 }
 

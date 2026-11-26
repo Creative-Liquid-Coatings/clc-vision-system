@@ -30,6 +30,11 @@
 .meter-bar > .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); transition: width .12s linear; }
 .meter-bar > .fill.good { background: var(--ok); }
 .meter-bar > .peak { position: absolute; top: 0; bottom: 0; width: 3px; margin-left: -1px; background: var(--warn); }
+/* TIDYA h1 (QA3-B #25): a black picture has no detail: grey, empty bar and the reason under it */
+.meter-bar.dark { background: var(--idle-bg); border-color: var(--idle); }
+.meter-bar.dark > .peak { display: none; }
+.focus-note { color: var(--muted); }
+.focus-note:empty { display: none; }
 .hist { width: 100%; height: 72px; display: block; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
 .clip-row { display: flex; flex-wrap: wrap; gap: 6px 14px; font-variant-numeric: tabular-nums; font-size: 13px; margin-top: 6px; }
 .clip-row .bad { color: var(--ng); font-weight: 700; }
@@ -92,4 +97,8 @@
 .diag-raw { max-height: 240px; overflow: auto; background: var(--bg); padding: 8px; border-radius: 6px; }
 .ctl-enum select { min-width: 0; max-width: 100%; }
 @media (max-width: 700px) { .find-grid { grid-template-columns: 1fr; } .diag-row { grid-template-columns: 72px 1fr; } .diag-text { grid-column: 1 / -1; } }
+/* TIDYA h1 (QA1 #17): Imaging health and Drivers side by side were cramped below 1700 px (Drivers notes one word per
+   line at 1366): one under the other there, side by side on wide screens */
+.grid-2.cam-lower { grid-template-columns: 1fr; }
+@media (min-width: 1700px) { .grid-2.cam-lower { grid-template-columns: 1fr 1fr; } }
 .test-shot img { max-height: 50vh; width: auto; max-width: 100%; object-fit: contain; display: block; margin: 0 auto; }

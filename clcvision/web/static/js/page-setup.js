@@ -144,9 +144,14 @@ async function tickLive() {
       const b = await res.json().catch(() => ({}));
       info.textContent = "";
       livePlaceholder(b.message || ("No picture from camera " + serial + " (HTTP " + res.status + ")."));
-      setTimeout(tickLive, 2000);
+      // TIDYA (QA1 #15 on New part): a camera that sends no picture (lost, held by another program) is asked less
+      // often - 2, 4, 8, then every 15 s - instead of a red console line every 2 s; a role refusal stops the loop
+      if (res.status === 403) { S.live.running = false; return; }
+      S.live.fails = (S.live.fails || 0) + 1;
+      setTimeout(tickLive, [2000, 4000, 8000, 15000][Math.min(3, S.live.fails - 1)]);
       return;
     }
+    S.live.fails = 0;
     const url = URL.createObjectURL(await res.blob());
     img.onload = () => { if (S.live.url) URL.revokeObjectURL(S.live.url); S.live.url = url; };
     img.src = url;

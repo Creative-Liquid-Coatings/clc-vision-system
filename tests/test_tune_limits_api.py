@@ -120,7 +120,7 @@ def test_accept_picks_values_and_nothing_to_change_is_refused(env):
     good = [i for i in range(841, 861) if i not in (852, 855)]
     _as(c, "engineer")
     r = c.post("/api/limits/save", json={"number": NUM, "revision": 1, "result_ids": good, "accept": []})
-    assert r.status_code in (400, 409) and "No limit would change" in r.text
+    assert r.status_code in (400, 422) and "No limit would change" in r.text
     r = c.post("/api/limits/save", json={"number": NUM, "revision": 1, "result_ids": good, "accept": ["hole/area_pct"]})
     assert r.status_code == 200, r.text
     new = ctx.programs.get(NUM, r.json()["revision"])
@@ -128,7 +128,7 @@ def test_accept_picks_values_and_nothing_to_change_is_refused(env):
     assert new.tool("locator").limits == ctx.programs.get(NUM, 1).tool("locator").limits
 
 
-@pytest.mark.parametrize("role,code", [("operator", 409), ("technician", 409), ("engineer", 200), ("quality", 200),
+@pytest.mark.parametrize("role,code", [("operator", 403), ("technician", 403), ("engineer", 200), ("quality", 200),
                                        ("admin", 200)])
 def test_engineer_and_above_only(env, role, code):
     ctx, c = env

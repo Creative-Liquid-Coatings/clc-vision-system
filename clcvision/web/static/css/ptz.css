@@ -20,6 +20,9 @@
 .ptz-pose { color: var(--muted); white-space: pre-wrap; }
 .ptz-job { display: flex; flex-direction: column; gap: 6px; }
 .ptz-job[hidden] { display: none; }
+/* TIDYA h1 (QA2 #7): the running job (progress + Cancel) at the top of the panel, kept in view inside a scrolling dialog */
+.ptz-job { padding: 8px 10px; border: 1px solid var(--accent); border-radius: calc(var(--radius) - 2px); background: var(--info-bg); }
+dialog .ptz-job { position: sticky; top: 0; z-index: 3; box-shadow: var(--shadow); }
 .ptz-bar { height: 8px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; }
 .ptz-bar > span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
 .ptz-status:empty { display: none; }

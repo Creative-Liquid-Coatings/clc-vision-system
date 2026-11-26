@@ -370,7 +370,8 @@ def make_program_route(body: MakeProgramBody, request: Request) -> dict[str, Any
                                     number=number, part_numbers=body.part_numbers, author=user["name"],
                                     capture_id=body.capture_id, imaging=imaging, imaging_camera=cam_serial)
     except AutoProgramError as exc:
-        raise ServiceError("nothing-to-build", str(exc), "Accept at least one feature, then try again.") from exc
+        # TIDYA h2: a selection that builds nothing is bad input (422), not a state conflict
+        raise ServiceError("bad-selection", str(exc), "Accept at least one feature, then try again.") from exc
     errors, warnings = program_problems(prog)
     if errors:
         raise ServiceError("program-invalid", "; ".join(errors), "Report this: the generated draft is not valid.")

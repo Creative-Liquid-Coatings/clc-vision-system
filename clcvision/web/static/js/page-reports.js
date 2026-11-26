@@ -470,7 +470,7 @@ async function init() {
   }
   renderActions();
   try { state.cfg = await api("GET", "/api/reports/config", undefined, { quiet: true }); }
-  catch (err) { mount(root, err.status === 409 || err.status === 403 ? empty("Reports need the technician role or higher.", err.action || "Switch user (top right).") : errorBox(err, init)); return; }
+  catch (err) { mount(root, err.status === 403 || err.code === "forbidden" ? empty("Reports need the technician role or higher.", err.action || "Switch user (top right).") : errorBox(err, init)); return; }
   await load();
 }
 

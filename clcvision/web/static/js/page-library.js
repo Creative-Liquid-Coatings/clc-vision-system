@@ -1,6 +1,6 @@
 // Image library: collections, lazy thumbnail grid, upload, OK/NG labels, "Use in Studio".
 import { el, api, badge, toast, fmtTime } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, button, act, loading, dialog } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, button, act, loading, dialog, confirmBox } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 let cols = [];
@@ -17,8 +17,22 @@ async function setLabel(item, label, btn) {
   if (r) { item.label = r.label; loadImages(); }
 }
 
+// Lane TIDYA (QA3-A #7): a wrong upload can be deleted (engineer and above, confirm, audited). The server refuses a
+// picture a program still uses (and names the programs) and the read-only collections (legacy import, evidence, challenge).
+const READ_ONLY = new Set(["legacy", "evidence", "challenge"]);
+async function deleteImage(item, btn) {
+  const name = item.filename || item.id;
+  if (!(await confirmBox("Delete picture", "Delete '" + name + "' from the Library? Programs that use it are checked first. " +
+    "The file is kept in the Library's _deleted folder on the station PC, so IT can bring it back.", "Delete"))) return;
+  const r = await act(btn, () => api("DELETE", "/api/library/images/" + encodeURIComponent(item.id)), "Deleted " + name);
+  if (r) { await loadCollections(); loadImages(); }
+}
+
 function thumb(item) {
   const tech = can("technician");
+  const kind = (cols.find((c) => c.id === item.collection) || {}).kind || "upload";
+  const del = READ_ONLY.has(kind) ? null : button("Delete", (e, b) => deleteImage(item, b),
+    { kind: "danger", disabled: !can("engineer"), why: needRole("engineer"), title: "Delete this picture from the Library" });
   const lb = (text, label) => button(text, (e, b) => setLabel(item, label, b), { disabled: !tech || item.label === label, why: !tech ? needRole("technician") : "Already " + (label || "unlabelled") });
   const studio = activeProgram !== null && can("engineer")
     ? el("a", { class: "btn", href: "/programs/" + activeProgram + "/studio?image=" + encodeURIComponent(item.id), title: "Open program " + activeProgram + " in Studio with this image" }, "Use in Studio")
@@ -29,7 +43,7 @@ function thumb(item) {
     el("div", { class: "tmeta" },
       el("div", { class: "row gap-s" }, labelBadge(item.label), el("span", { class: "fn", title: item.filename }, item.filename || item.id)),
       el("div", { class: "small muted" }, item.width + " x " + item.height + (item.notes ? " - " + item.notes : "")),
-      el("div", { class: "tact" }, lb("OK", "ok"), lb("NG", "ng"), lb("Clear", ""), studio)));
+      el("div", { class: "tact" }, lb("OK", "ok"), lb("NG", "ng"), lb("Clear", ""), studio, del)));
 }
 
 async function loadImages() {
@@ -55,7 +69,8 @@ function renderCollections() {
 
 function uploadForm(close) {
   const tech = can("technician");
-  const files = el("input", { type: "file", name: "files", multiple: true, accept: "image/png,image/bmp,image/tiff,image/jpeg", required: true });
+  // no "required": the browser's own bubble did not show in every browser, so "Upload" seemed to do nothing (QA3-A #17)
+  const files = el("input", { type: "file", name: "files", multiple: true, accept: "image/png,image/bmp,image/tiff,image/jpeg" });
   const col = el("select", { name: "collection" }, ["uploads"].concat(cols.map((c) => c.id).filter((x) => x !== "uploads")).map((c) => el("option", { value: c }, c)));
   const label = el("select", { name: "label" }, el("option", { value: "" }, "no label"), el("option", { value: "ok" }, "OK"), el("option", { value: "ng" }, "NG"));
   const submit = el("button", { class: "btn primary", type: "submit", disabled: tech ? null : true, title: tech ? null : needRole("technician") }, "Upload");

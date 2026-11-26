@@ -117,7 +117,7 @@ def inspect(program: Program, seq: int, defect: str | None, *, cut_after: str | 
     located = defect != "dark"
     cut = False
     for spec in program.tools:
-        t0 = round(r.uniform(2.0, 9.0) + (16.0 if spec.type in ("locate.shape", "code.read") else 0.0), 2)
+        t0 = round(r.uniform(2.0, 9.0) + (16.0 if spec.type in ("locate.pattern", "code.read") else 0.0), 2)
         if cut or (spec.fixture == "locator" and not located):
             msg = "Not run: time budget exceeded" if cut else "Not run: fixture 'locator' did not pass"
             out.append(ToolResult(spec.id, ToolStatus.NOT_EXECUTED, message=msg, gating=spec.gating))
@@ -190,7 +190,9 @@ def judge(program: Program, tools: list[ToolResult]) -> tuple[TotalStatus, str |
 def demo_program(number: int = 117, revision: int = 12, **update: Any) -> Program:
     """Program 117: DTNA rocker LH long, two cameras, seven tools (locator, clips, edge, colour, label, brightness)."""
     tools = [
-        ToolSpec(id="locator", type="locate.shape", name="Part locator", fixture=None,
+        # TIDYA (QA2 #8): real engine tool types, so Studio on the fake station (real engine) does not say "unknown tool
+        # type"; the colour tool keeps its demo type (its delta_e value feeds the insights / reports demos)
+        ToolSpec(id="locator", type="locate.pattern", name="Part locator", fixture=None,
                  roi=ROISpec(cx=80, cy=60, w=150, h=110), limits={"score": Limits(lo=0.7)},
                  reasons=[Reason(code=1, text="Part not found", action="Check that the part is seated in the nest."),
                           Reason(code=2, text="Image too dark to locate the part",
@@ -210,7 +212,7 @@ def demo_program(number: int = 117, revision: int = 12, **update: Any) -> Progra
         ToolSpec(id="label", type="code.read", name="Part label", camera_role="side", fixture=None,
                  roi=ROISpec(cx=107.5, cy=84, w=40, h=18), cp_char="CP-117-09",
                  reasons=[Reason(code=1, text="Label unreadable", action="Check the label printer; re-label the part.")]),
-        ToolSpec(id="brightness", type="quality.brightness", name="Image brightness", fixture=None, gating=False,
+        ToolSpec(id="brightness", type="quality.image", name="Image brightness", fixture=None, gating=False,
                  roi=ROISpec(cx=80, cy=60, w=152, h=112), limits={"mean": Limits(lo=60, hi=190, unit="DN")}),
     ]
     p = Program(number=number, revision=revision, name="DTNA rocker LH long", part_numbers=["A18-71234-000", "A18-71234-001"],
@@ -645,6 +647,19 @@ class FakeLibrary:
             self._items[image_id]["label"] = label
             return dict(self._items[image_id])
 
+    def delete(self, image_id: str, user: str) -> dict[str, Any]:
+        """Same contract as library.service.ImageLibraryImpl.delete (read-only kinds refused)."""
+        with self._lock:
+            item = self.get(image_id)
+            label, kind = self._cols.get(item["collection"], (item["collection"], "upload"))
+            if kind in ("legacy", "evidence", "challenge"):
+                raise ServiceError("read-only", f"'{label}' is a read-only collection: its pictures cannot be deleted.",
+                                   "Leave the picture as it is; clear its label if it should not be used.")
+            self._items.pop(image_id)
+            self._arrays.pop(image_id, None)
+            self._render.pop(image_id, None)
+            return {"id": image_id, "collection": item["collection"], "filename": item["filename"], "kept_at": ""}
+
 
 # ------------------------------------------------------------------ station
 class FakeStation:
@@ -982,9 +997,13 @@ class FakeChallenges:
                    "mismatches": mism, "inspection_id": r.inspection_id}
             self._records.append(rec)
             if passed:
-                self._passed.add(spec.id)
-                if self._passed >= {c.id for c in prog.challenge_parts}:
+                due = self.required()[0]
+                self._passed = (self._passed | {spec.id}) if due else set()   # passes count only inside a due window
+                # QA3-B #20: like runtime/challenge.py _check_window, a full pass is stamped only while a challenge is
+                # due; re-running one good part afterwards does not restart the 8 h window
+                if due and self._passed >= {c.id for c in prog.challenge_parts}:
                     self._why, self._last_pass, self._window = None, (at, user), (prog.number, prog.revision)
+                    self._passed = set()
             else:
                 self._why, self._passed = f"Challenge part {spec.id} failed at {at.astimezone().strftime('%H:%M')}.", set()
         if not passed:

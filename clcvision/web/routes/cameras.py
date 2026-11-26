@@ -13,7 +13,7 @@ from ...fleet import usbbusy
 from ...model.camera import Binding, BindingState, CameraProfile
 from ...runtime.services import AppContext, ServiceError
 from ..deps import get_ctx
-from ._common import active_program_key, clean_text, log, require_at_least, station_id
+from ._common import active_program_key, clean_text, log, refuse, require_at_least, station_id
 from ._imaging import encode_jpeg
 from ._views import jsonable
 
@@ -156,8 +156,13 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
         details = c.get("details") or {}
         relay = isinstance(details.get("url"), str) and bool(usbbusy.relay_host(details["url"]))
         lost = _lost_text(ctx, serial) if b else None
+        # TIDYA h1 (QA3-B #12): an added network camera stays "present" (its address is configured) even when nothing
+        # answers there; the driver's last error says so - the chip / menu show it as not answering, not green "ready"
+        dead = bool(details.get("error")) and not c.get("open") and details.get("reachable") is not True
         if not present:
             status, text = "absent", "not connected"
+        elif dead and not lost and not held:      # a camera held by another program stays "held" (TIDYA review)
+            status, text = "offline", "not answering" + (f" (used for {b.get('role')})" if b else "")
         elif lost:
             status, text = "lost", f"used for {b.get('role')}; {lost}"
         elif held and not c.get("open"):
@@ -170,10 +175,10 @@ def _device_rows(ctx: Any) -> list[dict[str, Any]]:
                      "model": idn.get("model"), "vendor": idn.get("vendor"), "driver": idn.get("driver_id"),
                      "kind": "ip" if relay else _KIND.get(str(idn.get("driver_id")), "camera"),
                      "relay": relay, "present": present, "open": bool(c.get("open")), "status": status,
-                     "status_text": ("relay of a camera on this PC; " + text) if relay else text,
+                     "status_text": ("relay of a camera on this PC; " + text) if relay and status != "offline" else text,
                      "role": b.get("role") if b else None, "size": c.get("last_size") or details.get("max_resolution"),
                      "strength": idn.get("strength")})
-    order = {"bound": 0, "lost": 0, "ready": 0, "held": 1, "absent": 2}
+    order = {"bound": 0, "lost": 0, "ready": 0, "held": 1, "offline": 2, "absent": 2}
     rows.sort(key=lambda r: (order.get(r["status"], 3), r["relay"], str(r["name"]).lower()))
     return rows
 
@@ -561,8 +566,9 @@ def save_to_program(serial: str, body: SaveSettingsBody, request: Request) -> di
             features.pop(value)
     program = ctx.programs.get(int(body.program_number))
     if not any(c.role == role for c in program.cameras):
-        raise ServiceError("role_not_in_program", f"No.{int(program.number):03d} has no camera role '{role}'.",
-                           "Add the role in Program Studio or pick another program.")
+        # TIDYA h1: the program number / role typed in Live view is wrong input (422), not a state conflict (409)
+        raise refuse("role_not_in_program", f"No.{int(program.number):03d} has no camera role '{role}'.",
+                     "Add the role in Program Studio or pick another program.", status=422)
     cams = [c.model_copy(update={"features": dict(features)}) if c.role == role else c for c in program.cameras]
     # lane PIN: the imaging part also goes to the role's aimed close-up roles (same camera), and the role is pinned
     draft = pin_program(program.model_copy(update={"cameras": cams}), role, imaging_from_info(info),

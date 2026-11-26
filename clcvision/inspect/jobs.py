@@ -82,7 +82,7 @@ class Job:
 KIND_WORDS = {"drawing-compare": "a drawing compare", "auto-identify": "Identify (one-click program)",
               "auto-build": "a one-click program build", "partmap": "an Analyse", "identify": "an Identify",
               "zoom-read": "a zoom read", "ptz-calibrate": "a camera calibration", "ptz-panorama": "a panorama",
-              "scour": "a scour"}
+              "scour": "a deep inspection", "ptz-link-test": "a camera link test"}   # "scour" is an internal word (QA3-A #20)
 
 
 def job_words(job: "Job") -> str:

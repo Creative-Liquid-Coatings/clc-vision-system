@@ -1,6 +1,6 @@
 // Challenge (red-rabbit) parts: status, catalogue for the active program, live or image-based runs, records.
 import { el, api, badge, fmtTime, fmtSig, statusClass, toast, progRev } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, button, act, onLive, fmtAge, helpTipRight } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, cardHead, table, kv, button, act, onLive, fmtAge, helpTipRight, confirmBox } from "/static/js/ui.js";
 
 // The runtime reports expected_checks as {check_id: "NG"} and the last run as p.last {ts, outcome};
 // accept that shape as well as the list form this page was first written against.
@@ -61,7 +61,7 @@ function statusCard(s, prog) {
 
 async function run(part, imageId, btn) {
   const label = imageId ? "image " + imageId : "the part in the nest";
-  if (!confirm("Run challenge part " + part.id + " (" + part.description + ") on " + label + "?")) return;
+  if (!(await confirmBox("Run challenge part", "Run challenge part " + part.id + " (" + part.description + ") on " + label + "?", "Run"))) return;   // TIDYA: app confirm box
   let r = await act(btn, () => api("POST", "/api/challenge/run", { part_id: part.id, image_id: imageId || null }));
   if (!r) return;
   const rec = recordView(r.record || r || {});

@@ -129,6 +129,10 @@ dialog .dlg-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 
 .bits { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 4px 12px; }
 .bit { display: flex; gap: 8px; align-items: center; font-size: 13px; padding: 3px 0; }
 .bit .addr { color: var(--faint); font-family: var(--mono); font-size: 11px; margin-left: auto; }
+/* TIDYA: on the PLC page a wide words table (live station program, 39 checks) pushed the Outputs card 216 px past the
+   window at 1366: the two cards share the width and a wide table scrolls inside its card */
+.page-plc .grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.page-plc .grid-2 > .card { min-width: 0; overflow-x: auto; }
 .vpanel { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
 .vpanel fieldset { border: 1px solid var(--line-2); border-radius: var(--radius); padding: 8px 10px; display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; margin: 0; }
 .vpanel legend { font-size: 12px; color: var(--muted); padding: 0 4px; }
@@ -231,6 +235,8 @@ details.help .help-body ul, details.help .help-body ol { margin: 4px 0 0; paddin
 .run-bar select.rb-pick:disabled { opacity: .6; cursor: not-allowed; }
 .run-bar .rb-pickwhy { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .run-bar .rb-pickwhy.lock::before { content: "\1F512  "; font-size: .9em; }
+/* TIDYA (QA1 #19): the short lock word ("Engineer") stays whole; the program select gives way instead */
+.run-bar .rb-pickwhy.lock, .run-bar .rb-pickwhy.short { flex: none; overflow: visible; }
 .banner.compact { padding: 7px 12px; align-items: center; }
 .banner.compact .b-title { font-weight: 600; }
 

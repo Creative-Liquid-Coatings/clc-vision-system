@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from clcvision.runtime.services import ServiceError
 from clcvision.web.app import create_app
+from clcvision.web.routes._common import refusal_status
 from clcvision.web.fakes import build_fake_context
 from tests.test_runtime_fakes import Rig
 
@@ -34,11 +36,12 @@ def as_user(client: TestClient, name: str, role: str) -> TestClient:
 
 
 def forbidden(r) -> None:
-    assert r.status_code == 409 and r.json()["error"] == "forbidden", r.text
+    assert r.status_code == 403 and r.json()["error"] == "forbidden", r.text
 
 
 def refused(r, code: str) -> dict:
-    assert r.status_code == 409, r.text
+    # TIDYA: 403 role / 422 input / 404 missing / 409 state (routes/_common.refusal_status)
+    assert r.status_code == refusal_status(ServiceError(code, "")), r.text
     body = r.json()
     assert body["error"] == code and body["message"]
     return body
@@ -97,7 +100,8 @@ def test_baselines_cycle_times_and_program_report(client):
     rep = client.get("/api/ai/program-report?number=117").json()
     assert rep["program"]["number"] == 117 and rep["checks"] and "how_to_apply" in rep
     assert isinstance(rep["findings"], list) and isinstance(rep["suggested_changes"], list)
-    assert rep["identification"]["locator"] is None          # the fake's demo locator type is not a real tool
+    # TIDYA (QA2 #8): the fake's demo locator is now a real tool type (locate.pattern), so it is identified
+    assert (rep["identification"]["locator"] or {}).get("type") == "locate.pattern"
     assert client.get("/api/ai/program-report?number=4242").status_code == 404
 
 

@@ -315,7 +315,7 @@ def test_api_session_test_fix_and_save(api):
     assert r.status_code == 200, r.text
     assert abs(r.json()["boxes"]["part_colour"]["x"] - (box["x"] + 20)) < 2
     bad = client.post(f"/api/quick-setup/{sid}/tool/clip_1", json={"limits": {"count": {"lo": 3, "hi": 1}}})
-    assert bad.status_code in (400, 409) and "low limit" in bad.text
+    assert bad.status_code in (400, 422) and "low limit" in bad.text
     off = client.post(f"/api/quick-setup/{sid}/tool/clip_2", json={"enabled": False}).json()
     assert next(t for t in off["program"]["tools"] if t["id"] == "clip_2")["enabled"] is False
     client.post(f"/api/quick-setup/{sid}/tool/clip_2", json={"enabled": True})
@@ -335,9 +335,9 @@ def test_api_session_test_fix_and_save(api):
 
 def test_api_refusals(api):
     ctx, client, ids, d = api
-    assert client.post("/api/quick-setup", json={"image_ids": []}).status_code in (400, 409)
+    assert client.post("/api/quick-setup", json={"image_ids": []}).status_code in (400, 422)
     r = client.post("/api/quick-setup", json={"image_ids": [ids["m1"]], "paint": "purple"})
-    assert r.status_code in (400, 409) and "unknown paint" in r.text
+    assert r.status_code in (400, 422) and "unknown paint" in r.text
     assert client.get("/api/quick-setup/zzzzzzzzzzzz").status_code == 404
     assert client.get("/api/quick-setup/0123456789ab").status_code == 404
     tech = _client(ctx, role="technician", name="t.ech")

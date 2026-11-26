@@ -44,7 +44,7 @@ def wait_job(client, job_id, timeout=60.0):
 def test_empty_file_is_named_not_no_file_received(app_ctx):
     client, _ctx = app_ctx
     r = upload(client, [("empty.svg", b"")])
-    assert r.status_code == 409
+    assert r.status_code == 422
     body = r.json()
     assert "empty.svg" in body["message"] and "empty" in body["message"] and body["action"]
     assert "No file received" not in body["message"]
@@ -53,7 +53,7 @@ def test_empty_file_is_named_not_no_file_received(app_ctx):
 def test_lone_cad_json_explains_the_npz(app_ctx):
     client, _ctx = app_ctx
     r = upload(client, [("PT01356769.json", b'{"part_number": "PT01356769"}')])
-    assert r.status_code == 409
+    assert r.status_code == 422
     body = r.json()
     assert "3D CAD" in body["message"] and ".npz" in body["action"]
 
@@ -61,7 +61,7 @@ def test_lone_cad_json_explains_the_npz(app_ctx):
 def test_garbage_dxf_in_plain_words(app_ctx):
     client, _ctx = app_ctx
     r = upload(client, [("x.dxf", b"this is not a drawing\nat all\n")])
-    assert r.status_code == 409
+    assert r.status_code == 422
     msg = r.json()["message"]
     assert "not a readable DXF" in msg and "group code" not in msg
 

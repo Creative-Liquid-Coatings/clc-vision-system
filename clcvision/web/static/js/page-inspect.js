@@ -3,7 +3,7 @@
 // Right: Look for | Deep inspect | Results | Identify | Drawing | Make program. Long work runs as jobs (progress, Cancel).
 // Deep link: /inspect?capture=<id>&tab=results|identify|program|look|deep|drawing
 import { el, api, toast, fmtNum, progNo } from "/static/js/common.js";
-import { can, needRole, button, act, mount } from "/static/js/ui.js";
+import { can, needRole, button, act, mount, dialog } from "/static/js/ui.js";
 import { devicePicker } from "/static/js/device-picker.js";
 
 // the picture source as the same device chip as the Run screen (lane FIX item 11): present cameras first, live status
@@ -11,8 +11,36 @@ let srcPicker = null;
 
 const KINDS = [["codes", "Codes"], ["labels", "Labels"], ["text", "Text"], ["outline", "Outline, tabs"], ["holes", "Holes, slots"],
   ["clips", "Clips, fasteners"], ["colors", "Colours"], ["edges", "Straight edges"], ["defects", "Surface marks"]];
-const TABS = [["look", "Look for"], ["deep", "Deep inspect"], ["results", "Results"], ["identify", "Identify"], ["drawing", "Drawing"],
-  ["program", "Make program"]];
+// TIDYA h2: short tab words so the six tabs fit one row at 1366 and 1920 ("Make program" sat alone on a second row);
+// the full name is the tooltip
+const TABS = [["look", "Look for"], ["deep", "Deep", "Deep inspect"], ["results", "Results"], ["identify", "Identify"], ["drawing", "Drawing"],
+  ["program", "Program", "Make program"]];
+// TIDYA h2 (QA3-A #16): plain words for the tool types of the Make program list (the raw type is not shown)
+const TOOL_WORD = { "quality.image": "Image quality gate", "locate.pattern": "Pattern locator", "code.find": "Code / label check",
+  "presence.pattern_count": "Pattern count", "presence.area": "Area check", "color.id": "Colour check", "color.delta_e": "Colour check",
+  "compare.template": "Template compare", "measure.edge": "Edge measure", "ocr.read": "Text check" };
+const toolWord = (t) => TOOL_WORD[t] || (String(t || "").startsWith("surface.") ? "Surface check" : "Check");
+// TIDYA h2 (QA2 #22): a left-out check named in plain words, with a readable reason (no engine status words); on a
+// picture without a scale the engine's "mm" values are pixels
+const DROP_NAME = { clip_model: "Clip template", clip_count: "Clip count", outline: "Outline compare", surface: "Surface defects",
+  locator: "Locator", quality: "Image quality gate" };
+function dropName(d) {
+  if (d.name) return d.name;
+  const id = String(d.id || "");
+  const m = id.match(/^hole_(\d+)_dia$/);
+  if (m) return "Hole " + m[1] + " diameter";
+  return DROP_NAME[id] || (id ? id[0].toUpperCase() + id.slice(1).replace(/_/g, " ") : "A check");
+}
+function plainWhy(why, scaled) {
+  let s = String(why || "").trim();
+  s = s.replace(/^did not pass on the source picture:\s*/i, "failed on its own picture: ");
+  s = s.replace(/\b(ERROR|ERR|NG|NOT_EVALUATED)\s+/g, "");
+  s = s.replace(/(\w[\w ]*?) out of limits: \w+ = ([\d.]+) outside <= ([\d.]+)/i, (x, what, n, hi) => +n + " found, at most " + +hi + " allowed");
+  s = s.replace(/(\w[\w ]*?) out of limits: \w+ = ([\d.]+) outside >= ([\d.]+)/i, (x, what, n, lo) => +n + " found, at least " + +lo + " needed");
+  s = s.replace(/\s+-\s+/g, ": ").replace(/ at the [a-z ]+ \(\d+, \d+ px\)/g, "");
+  if (!scaled) s = s.replace(/(\d) ?mm(2|\u00b2)\b/g, "$1 px\u00b2").replace(/(\d) ?mm\b/g, "$1 px");
+  return s.length > 160 ? s.slice(0, 159) + "..." : s;
+}
 const TYPE_VAR = { code: "--accent", label: "--text", text: "--muted", clip: "--ok", tab: "--info", fastener: "--warn", hole: "--fault",
   slot: "--fault", edge: "--link", color: "--faint", scratch: "--ng", spot: "--ng", dent: "--ng", stain: "--ng", mark: "--idle", other: "--idle",
   possible: "--idle" };
@@ -77,10 +105,7 @@ function renderLeft() {
     await openCapture(m.id || m.capture_id || (m.capture && m.capture.id)); loadSources();
   }), { kind: "primary", disabled: !S.cameras.length || !can("technician") });
   const ptzCams = (S.ptz || []).filter((c) => c.ptz);
-  const pano = ptzCams.length ? button("PTZ panorama", (e) => act(e.currentTarget, async () => {
-    const r = await api("POST", "/api/ptz/" + encodeURIComponent(ptzCams[0].serial) + "/panorama", {});
-    watchJob(r.job_id || (r.job && r.job.id), "Panorama", async (res) => { if (res && res.capture_id) { await openCapture(res.capture_id); loadSources(); } });
-  }), { disabled: !can("technician") }) : null;
+  const pano = ptzCams.length ? button("PTZ panorama", (e) => panorama(e.currentTarget, ptzCams[0].serial), { disabled: !can("technician") || !!S.job }) : null;
   const file = el("input", { type: "file", accept: "image/*", id: "up", hidden: true, onchange: async (e) => {
     const f = e.target.files[0]; if (!f) return;
     const fd = new FormData(); fd.append("file", f); fd.append("title", f.name);
@@ -107,11 +132,57 @@ function renderLeft() {
     el("div", { class: "ins-sec ins-hist" }, el("h3", {}, "From the image history"), hist.length ? hist : el("div", { class: "ins-note" }, "No inspections yet.")));
 }
 
+// TIDYA h2 (QA3-A #21): "PTZ panorama" always swept the whole range (70 pictures, 2-3 min) without a word. It now asks
+// first: around the current view (about 3 x 3 pictures, the default) or the full range; the job line then says how many
+// pictures and about how long (about 2 s a picture on this station).
+const PANO_S = 2;
+const aboutTime = (s) => (s < 90 ? "about " + Math.round(s) + " s" : "about " + Math.round(s / 60) + " min");
+function panoramaChoice(n = {}) {
+  // TIDYA: exact counts from POST .../panorama {plan_only} when the camera answers; typical counts otherwise
+  const aroundText = n.around ? n.around + " pictures centred on where the camera looks now, " + aboutTime(n.around * PANO_S) + "."
+    : "about 9 pictures centred on where the camera looks now, " + aboutTime(9 * PANO_S) + ".";
+  const fullText = n.full ? "everything the camera can reach, " + n.full + " pictures, " + aboutTime(n.full * PANO_S) + "."
+    : "everything the camera can reach, often 60 to 90 pictures, about 2 to 3 min.";
+  return new Promise((resolve) => {
+    let pick = null;
+    const around = el("button", { class: "btn primary", type: "button" }, "Around the current view");
+    const full = el("button", { class: "btn", type: "button" }, "Full range");
+    const no = el("button", { class: "btn", type: "button" }, "Cancel");
+    const body = el("div", { class: "ins-pano-q" },
+      el("p", {}, el("strong", {}, "Around the current view: "), aroundText),
+      el("p", {}, el("strong", {}, "Full range: "), fullText),
+      el("p", { class: "small muted" }, "The camera moves while it runs. Cancel stops it and the camera goes back to where it started."));
+    const dlg = dialog("PTZ panorama", body, [no, full, around]);
+    dlg.classList.add("confirm");
+    around.addEventListener("click", () => { pick = "around"; dlg.close(); });
+    full.addEventListener("click", () => { pick = "full"; dlg.close(); });
+    no.addEventListener("click", () => dlg.close());
+    dlg.addEventListener("close", () => resolve(pick));
+    around.focus();
+  });
+}
+async function panoramaCounts(serial) {
+  const url = "/api/ptz/" + encodeURIComponent(serial) + "/panorama";
+  const one = (body) => api("POST", url, { ...body, plan_only: true }, { quiet: true }).then((r) => Number(r.pictures) || 0).catch(() => 0);
+  const [around, full] = await Promise.all([one({ around: true }), one({})]);
+  return { around, full };
+}
+async function panorama(btn, serial) {
+  const pick = await panoramaChoice(await panoramaCounts(serial));
+  if (!pick) return;
+  await act(btn, async () => {
+    const r = await api("POST", "/api/ptz/" + encodeURIComponent(serial) + "/panorama", pick === "around" ? { around: true } : {});
+    const n = Number(r.pictures) || 0;
+    const label = "Panorama" + (n ? " (" + n + " pictures, " + aboutTime(n * PANO_S) + ")" : "");
+    watchJob(r.job_id || (r.job && r.job.id), label, async (res) => { if (res && res.capture_id) { await openCapture(res.capture_id); loadSources(); } });
+  });
+}
+
 // ------------------------------------------------------------------ open a capture
 async function openCapture(id) {
   if (!id) return;
   const meta = await api("GET", "/api/inspect/captures/" + encodeURIComponent(id));
-  S.cap = meta; S.pm = null; S.sel = null; S.ident = null; S.plan = null; S.made = null; S.compare = null; S.poly = []; S.closed = false;
+  S.cap = meta; S.pm = null; S.sel = null; S.ident = null; S.plan = null; S.made = null; S.compare = null; S.compareFor = null; S.poly = []; S.closed = false;
   S.deep.est = null; S.tiles = []; S.tilePlan = []; S.zoomAdvice = null;
   const w = Math.min(meta.width, 2600);
   const img = new Image();
@@ -246,7 +317,8 @@ function renderTools() {
     button("Whole picture", () => { S.poly = []; S.closed = false; setMode("pan"); draw(); }, { kind: "sm" }),
     button("Fit", () => { fit(); draw(); }, { kind: "sm" }),
     el("span", { class: "grow" }),
-    el("span", { class: "muted small" }, capTitle(S.cap) + " - " + S.cap.width + " x " + S.cap.height + (S.cap.px_per_mm ? " - " + fmtNum(S.cap.px_per_mm, 2) + " px/mm" : "")),
+    // TIDYA h2 (QA3-A #16): the title gives way (ellipsis, full text as tooltip) so "Analyse again" stays on the row at 1366
+    el("span", { class: "muted small ins-title", title: capTitle(S.cap) + " - " + S.cap.width + " x " + S.cap.height }, capTitle(S.cap) + " - " + S.cap.width + " x " + S.cap.height + (S.cap.px_per_mm ? " - " + fmtNum(S.cap.px_per_mm, 2) + " px/mm" : "")),
     button(S.pm ? "Analyse again" : "Analyse", (e) => analyse(e.currentTarget), { kind: "primary", disabled: !can("technician") || !!S.job, title: can("technician") ? "" : needRole("technician") }));
 }
 
@@ -295,8 +367,8 @@ async function analyse(btn) {
 // ------------------------------------------------------------------ right tabs
 function tabEnabled(t) { if (t === "program") return can("engineer"); return true; }
 function renderTabs() {
-  mount($("tabs"), TABS.map(([k, label]) => el("button", { class: S.tab === k ? "on" : "", disabled: !tabEnabled(k),
-    title: tabEnabled(k) ? "" : needRole("engineer"), onclick: () => { S.tab = k; renderTabs(); renderTab();
+  mount($("tabs"), TABS.map(([k, label, full]) => el("button", { class: S.tab === k ? "on" : "", disabled: !tabEnabled(k),
+    title: tabEnabled(k) ? (full || "") : needRole("engineer"), "aria-label": full || null, onclick: () => { S.tab = k; renderTabs(); renderTab();
       if (S.cap) history.replaceState(null, "", "/inspect?capture=" + encodeURIComponent(S.cap.id) + "&tab=" + k); } }, label)));
 }
 function renderTab() {
@@ -306,7 +378,9 @@ function renderTab() {
   if (S.tab === "deep") return mount(body, deepTab());
   if (S.tab === "results") return mount(body, resultsTab());
   if (S.tab === "identify") return mount(body, identifyTab());
-  if (S.tab === "drawing") { mount(body, drawingTab()); if (S.drawings === undefined) loadDrawings(); return; }
+  // TIDYA h2: the compare of THIS picture is looked up whenever the picture changed (a deep link to the Drawing tab, or a
+  // new picture with the tab open, showed no result although the picture had one)
+  if (S.tab === "drawing") { mount(body, drawingTab()); if (S.drawings === undefined || (S.cap && S.compareFor !== S.cap.id)) loadDrawings(); return; }
   if (S.tab === "program") { mount(body, programTab()); if (S.cap && S.pm && !S.plan) loadPlan(); return; }
 }
 
@@ -342,8 +416,11 @@ function deepTab() {
   if (S.ptz === null) why = "Deep inspect is not available in this build.";
   else if (!S.cap) why = "Pick a picture of a PTZ camera first.";
   else if (S.cap.kind === "mosaic") why = "This is already a deep-inspect picture (a stitched mosaic): press Analyse to map it.";
-  else if (!(ptzFrame || (S.cap.kind === "panorama")) || !ptzCam) why = "This picture is from a fixed camera: Deep inspect needs a PTZ camera. Analyse uses the full-resolution picture.";
-  else if (!(S.closed && S.poly.length >= 3)) why = "Draw the area to scour first.";
+  // TIDYA h2 (QA3-A #16): an uploaded picture is not "from a fixed camera"
+  else if (!(ptzFrame || (S.cap.kind === "panorama")) || !ptzCam) why = S.cap.kind === "upload" || !serial
+    ? "This picture was not taken with a PTZ camera: Deep inspect needs one. Analyse uses the full-resolution picture."
+    : "This picture is from a fixed camera: Deep inspect needs a PTZ camera. Analyse uses the full-resolution picture.";
+  else if (!(S.closed && S.poly.length >= 3)) why = "Draw the area to inspect first.";
   const detail = el("select", { onchange: (e) => { S.deep.detail = e.target.value; } },
     [["fine", "Fine (faster)"], ["finest", "Finest (slower)"]].map(([v, l]) => el("option", { value: v, selected: S.deep.detail === v }, l)));
   out.push(el("div", { class: "ins-sec" }, el("h3", {}, "Detail"), el("div", { class: "ins-row" }, detail),
@@ -425,6 +502,7 @@ function toggle(k, hide) { if (hide) S.hidden.add(k); else S.hidden.delete(k); d
 
 // ------------------------------------------------------------------ smart zoom: "Zoom in and read"
 const READABLE = ["code", "label", "text"];
+const NO_READ = "The close-up did not read either. Open the close-up to check it is a code; if it is, try Deep inspect (Finest) over the label.";
 function unreadable(f) {
   const d = f.details || {};
   return !f.content || (d.module_px && d.module_px < 3) || (d.text_note && /too small/.test(d.text_note));
@@ -445,7 +523,8 @@ function zoomBlock(f) {
     if (r.job_id) watchJob(r.job_id, "Zoom in and read", async (res) => {
       S.pm = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/partmap");
       S.zoomAdvice = { id: f.id, ...r, result: res }; renderTab(); draw();
-      toast(res && res.reading && res.reading.read ? "Read: " + res.reading.text : "The close-up did not read either.", res && res.reading && res.reading.read ? "ok" : "error");
+      // TIDYA h2 (QA3-A #19): a failed read says what to do next
+      toast(res && res.reading && res.reading.read ? "Read: " + res.reading.text : NO_READ, res && res.reading && res.reading.read ? "ok" : "error");
     });
   }), { kind: unreadable(f) ? "primary" : "sm", disabled: !S.cap || !can("technician") || !!S.job,
     title: canPtz ? "Aims the PTZ camera at it, zooms to about 4 px per module / letter stroke, takes a picture and reads it" : "This picture is from a fixed camera: says how much closer, or which lens" });
@@ -453,10 +532,12 @@ function zoomBlock(f) {
   if (adv && adv.need) lines.push("Now " + adv.need.why + "; reading needs about " + adv.need.target_px + " px - " + fmtNum(adv.need.factor, 1) + "x closer.");
   if (adv && adv.plan) lines.push("PTZ: zoom " + Math.round(adv.plan.zoom) + " gives " + fmtNum(adv.plan.factor, 1) + "x" + (adv.plan.enough ? "." : " (" + (adv.plan.limited_by || "limited") + ")."));
   if (adv && adv.advice) lines.push(adv.advice);
-  if (z) lines.push("Close-up " + z.capture_id + " (" + fmtNum(z.factor, 1) + "x): " + (z.reading && z.reading.read ? "read " + z.reading.text : "not readable"));
+  if (z) lines.push("Close-up " + z.capture_id + " (" + fmtNum(z.factor, 1) + "x).");
+  const read = z && z.reading && z.reading.read;
   return el("div", { class: "ins-sec ins-zoom" }, el("h3", {}, f.id + " - " + (TYPE_WORD[f.type] || f.type).replace(/s$/, "") + (f.content ? ": " + short(f.content, 40) : " (not read)")),
     el("div", { class: "ins-row" }, go, z ? el("a", { href: "/inspect?capture=" + encodeURIComponent(z.capture_id) + "&tab=results", class: "small" }, "Open the close-up") : null),
-    lines.map((t) => el("div", { class: "ins-note" }, t)));
+    lines.map((t) => el("div", { class: "ins-note" }, t)),
+    z ? el("div", { class: read ? "ins-read" : "ins-warn", role: "status" }, read ? "Read: " + z.reading.text : NO_READ) : null);
 }
 
 function identifyTab() {
@@ -510,9 +591,10 @@ async function loadDrawings() {
     const hit = pn && S.drawings.find((x) => (x.part_number || x.title || "").includes(pn));
     if (hit) S.drawSel = hit.id;
   }
-  if (S.cap && !S.compare) {
+  if (S.cap && (!S.compare || S.compareFor !== S.cap.id)) {
     // QA3: ask only when the picture has a compare (a 404 in the console on every Drawing tab before)
     const has = JSON.stringify(S.cap.artifacts || []).includes("drawing-compare.json");
+    S.compareFor = S.cap.id;
     try { S.compare = has ? await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-compare.json", undefined, { quiet: true }) : null; } catch { S.compare = null; }
   }
   if (S.tab === "drawing") renderTab();
@@ -537,7 +619,7 @@ function drawingTab() {
   const dw = S.drawings.find((d) => d.id === S.drawSel);
   const viewer = S.cap && S.drawSel ? "/drawings?capture=" + encodeURIComponent(S.cap.id) + "&drawing=" + encodeURIComponent(S.drawSel) + (areaParam() ? "&area=" + encodeURIComponent(areaParam()) : "") : null;
   const out = [el("div", { class: "ins-sec" }, el("h3", {}, "Engineering drawing"), el("div", { class: "ins-row" }, sel),
-    dw && dw.format === "cad3d" ? el("div", { class: "ins-note" }, "3D CAD drawing: the compare lines the part up in 3D and checks the hand. Run Identify first: the compare then starts from the part's pose Identify found (a few seconds instead of 15-20 s).") : null,
+    dw && dw.format === "cad3d" ? el("div", { class: "ins-note" }, "3D CAD drawing: the compare lines the part up in 3D and checks the hand. Run Identify first: the compare then starts from the part's pose Identify found and takes a few seconds; without it the full 3D search takes about 30-60 s.") : null,
     el("div", { class: "ins-row" },
       button("Compare", (e) => act(e.currentTarget, async () => {
         if (!S.cap) throw new Error("Pick a picture first.");
@@ -545,7 +627,7 @@ function drawingTab() {
         const r = await api("POST", "/api/inspect/compare", { capture_id: S.cap.id, drawing_id: S.drawSel, polygon: S.closed && S.poly.length >= 3 ? S.poly : null, check_hand: true });
         watchJob(r.job_id || (r.job && r.job.id), "Drawing compare", async () => {
           try { S.compare = await api("GET", "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-compare.json", undefined, { quiet: true }); } catch { S.compare = null; }
-          S.compareStamp = Date.now(); renderTab();
+          S.compareFor = S.cap.id; S.compareStamp = Date.now(); renderTab();
         });
       }), { kind: "primary", disabled: !S.cap || !S.drawSel || !can("technician") || !!S.job }),
       viewer ? el("a", { href: viewer, class: "btn sm", title: "The Drawings page compare viewer: drawing over the picture, every dimension" }, "Open in the compare viewer") : null)),
@@ -562,7 +644,7 @@ function drawingTab() {
       el("div", { class: ok ? "ins-summary" : "ins-warn" }, (rep.verdict || "") + (rep.reasons && rep.reasons.length ? ": " + rep.reasons.join(" ") : "")),
       hand ? el("div", { class: "ins-note" }, hand) : null,
       rep.kind === "cad3d" && rep.transform ? el("div", { class: "ins-timing" }, (rep.transform.start ? "Lined up from " + rep.transform.start : "Lined up by a full 3D search (no Identify pose for this picture)") + " - " + Math.round((rep.timings_ms || {}).total_ms || 0) + " ms") : null,
-      rep.summary ? el("div", { class: "ins-note" }, Object.entries(rep.summary).filter(([, v]) => typeof v !== "object").map(([k, v]) => k.replace(/_/g, " ") + " " + v).join(" - ")) : null,
+      rep.summary ? el("div", { class: "ins-note", title: Object.entries(rep.summary).filter(([, v]) => typeof v !== "object").map(([k, v]) => k + " " + v).join(", ") }, compareFacts(rep)) : null,
       el("img", { src: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/artifact/drawing-overlay.png?t=" + (S.compareStamp || 0), class: "ins-cmp-img", alt: "The drawing over the picture" })));
   }
   if (S.cap) {
@@ -573,6 +655,23 @@ function drawingTab() {
         el("a", { href: "/api/inspect/captures/" + encodeURIComponent(S.cap.id) + "/measured.svg" + q, class: "btn sm", target: "_blank" }, "Open SVG"))));
   }
   return out;
+}
+
+// TIDYA h2 (QA3-A #16): the compare summary as a sentence (it listed raw keys: "edges out 20 - max dev 36.862 ...")
+function compareFacts(rep) {
+  const s = rep.summary || {}; const u = rep.unit || "mm"; const tol = rep.tolerance;
+  const n = (v) => Number(v) || 0;
+  const out = [];
+  if (n(s.edges)) out.push("Edges outside " + (tol != null ? "\u00b1" + fmtNum(tol, tol < 1 ? 2 : 1).replace(/\.0+$/, "") + " " + u : "the tolerance") + ": " + n(s.edges_out) + " of " + n(s.edges) +
+    (s.max_dev != null ? " (worst " + fmtNum(s.max_dev, 1) + " " + u + ", mean " + fmtNum(s.mean_dev, 1) + " " + u + ")" : ""));
+  if (n(s.features)) {
+    const extra = [[s.missing, "missing"], [s.moved, "moved"], [s.wrong_size, "wrong size"], [s.not_seen, "not seen"], [s.out_of_view, "out of view"]]
+      .filter(([v]) => n(v)).map(([v, w]) => n(v) + " " + w);
+    out.push("holes and sites found " + n(s.found) + " of " + n(s.features) + (extra.length ? " (" + extra.join(", ") + ")" : ""));
+  }
+  if (n(s.extra)) out.push(n(s.extra) + " extra opening" + (n(s.extra) > 1 ? "s" : ""));
+  const t = out.join("; ");
+  return t ? t[0].toUpperCase() + t.slice(1) + "." : "";
 }
 
 async function loadPlan() {
@@ -591,7 +690,8 @@ function programTab() {
   const num = el("input", { type: "number", id: "pnum", min: 1, placeholder: "next free" });
   const rows = S.plan.map((r) => el("label", {}, el("input", { type: "checkbox", checked: r.fixed || (r.feature_id && S.planSel.has(r.feature_id)), disabled: r.fixed,
     onchange: (e) => { if (e.target.checked) S.planSel.add(r.feature_id); else S.planSel.delete(r.feature_id); } }),
-    el("span", {}, r.title, " ", el("span", { class: "k" }, (r.feature_id && r.feature_id.startsWith("F") ? r.feature_id + " - " : "") + r.tool_type))));
+    // TIDYA h2 (QA3-A #16): the raw tool type (quality.image, code.find ...) is not shown; a plain word is the tooltip
+    el("span", { title: toolWord(r.tool_type) }, r.title, r.feature_id && r.feature_id.startsWith("F") ? el("span", { class: "k" }, " " + r.feature_id) : null)));
   const out = [el("div", { class: "ins-sec" }, el("h3", {}, "Draft program from this part map"),
     best ? el("div", { class: "ins-warn" }, "This looks like " + (best.number != null ? progNo(best.number) + " " : "") + (best.name || "") + ": check it is not already programmed.") : null,
     el("div", { class: "ins-row" }, name), el("div", { class: "ins-row" }, el("span", { class: "small" }, "Number"), num),
@@ -608,9 +708,11 @@ function programTab() {
     const sr = S.made.report.source_run;
     out.push(el("div", { class: "ins-made" }, "Draft " + progNo(S.made.number) + " rev " + S.made.revision + " saved. On its own picture (" + (S.cap ? S.cap.id : "") + "): " + sr.total + ". ",
       el("a", { href: S.made.url }, "Open in Studio"),
-      el("div", { class: "ins-note" }, "Studio opens on the station camera's picture, not this one: take a picture of this part there before judging the tool positions."),
+      // lane CAM2 opens the draft on its source picture (source_image_id); the old warning stays only when that copy failed
+      S.made.source_image_id ? el("div", { class: "ins-note" }, "Studio opens on this picture.")
+        : el("div", { class: "ins-note" }, "Studio opens on the station camera's picture, not this one: take a picture of this part there before judging the tool positions."),
       S.cap && !S.cap.px_per_mm ? el("div", { class: "ins-warn" }, "No scale on this picture: the draft measures in pixels, so its 'mm' values are pixels until the camera role's scale is set.") : null,
-      S.made.report.dropped.length ? el("ul", { class: "ins-hints" }, S.made.report.dropped.map((d) => el("li", {}, (d.name || d.id) + " left out: " + String(d.why || "").replace(/^(ERROR|NG|ERR)\s*/i, "").slice(0, 120)))) : null));
+      S.made.report.dropped.length ? el("ul", { class: "ins-hints" }, S.made.report.dropped.map((d) => el("li", { title: String(d.why || "") }, dropName(d) + " left out: " + plainWhy(d.why, S.cap && S.cap.px_per_mm)))) : null));
   }
   return out;
 }

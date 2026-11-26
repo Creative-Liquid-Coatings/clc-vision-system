@@ -8,7 +8,8 @@ POST /api/ptz/{serial}/home           {wait?}
 POST /api/ptz/{serial}/aim            {capture_id, x, y, zoom?, wait?}  or {fx, fy, zoom?} (fractions of the live view)
 POST /api/ptz/{serial}/capture        {title?} -> capture kind "frame" that records its pose (extra.ptz_pose)
 POST /api/ptz/{serial}/calibrate      {levels?} -> job (engineer and above, audited)
-POST /api/ptz/{serial}/panorama       {zoom?, pan_range?, tilt_range?, overlap?} -> job -> {capture_id}
+POST /api/ptz/{serial}/panorama       {zoom?, pan_range?, tilt_range?, overlap?, around?, plan_only?} -> job -> {capture_id}
+                                      (plan_only: {pictures} without moving, for the "N pictures, about M s" question)
 POST /api/inspect/scour               {serial, capture_id, polygon, detail, overlap, focus} -> {job_id, estimate}
 POST /api/inspect/scour/plan          same body -> the plan and estimate, nothing moves
 Moving (move, home, aim, capture, panorama, scour): technician and above. Calibrations and scours are audited.
@@ -68,8 +69,8 @@ def _meta(request: Request, cid: str) -> dict[str, Any]:
         raise not_found("That picture was not found.") from None
 
 
-JOB_LABELS = {"ptz-calibrate": "calibration", "ptz-panorama": "panorama", "scour": "deep inspection (scour)",
-              "ptz-link-test": "link test"}
+JOB_LABELS = {"ptz-calibrate": "calibration", "ptz-panorama": "panorama", "scour": "deep inspection",
+              "ptz-link-test": "link test", "zoom-read": "close-up read", "auto-build": "program build"}
 
 
 def job_label(kind: str) -> str:
@@ -362,6 +363,7 @@ class PanoramaBody(BaseModel):
     overlap: float = 0.3
     title: str = ""
     around: bool = False          # "Around the current view": about 3 x 3 pictures centred on the current pose
+    plan_only: bool = False       # TIDYA: only say how many pictures it would take (nothing moves, no job)
 
 
 @router.post("/api/ptz/{serial}/panorama")
@@ -385,6 +387,8 @@ def ptz_panorama(serial: str, request: Request, body: PanoramaBody | None = None
     if zoom is None:
         zoom = m.zrange()[0] if m.ranges.get("zoom") else None
     pictures = len(plan_panorama(m, zoom, pr, tr, body.overlap))
+    if body.plan_only:
+        return {"pictures": pictures, "around": bool(body.around), "zoom": zoom}
 
     def run(jc: Any) -> dict[str, Any]:
         res = build_panorama(ctl, m, zoom=zoom, pan_range=pr, tilt_range=tr, overlap=body.overlap,

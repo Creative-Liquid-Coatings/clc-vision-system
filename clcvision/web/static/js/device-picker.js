@@ -37,10 +37,10 @@ function style() {
 .dev-dot { width: 9px; height: 9px; border-radius: 50%; flex: 0 0 auto; background: var(--muted, #8a94a3); }
 .dev-dot.ready, .dev-dot.bound { background: var(--ok, #25b05a); }
 .dev-dot.held { background: var(--warn, #e0a020); }
-.dev-dot.absent, .dev-dot.lost { background: var(--ng, #e04848); }
+.dev-dot.absent, .dev-dot.lost, .dev-dot.offline { background: var(--ng, #e04848); }
 .dev-chip.held { border-color: var(--warn, #e0a020); }
 .dev-chip.lost { border-color: var(--ng, #e04848); }
-.dev-chip.absent { border-color: var(--ng, #e04848); }
+.dev-chip.absent, .dev-chip.offline { border-color: var(--ng, #e04848); }
 .dev-menu { position: absolute; z-index: 60; top: calc(100% + 4px); left: 0; min-width: 320px; max-width: min(460px, 92vw); max-height: 60vh; overflow: auto;
   background: var(--panel, #1b2129); border: 1px solid var(--line, #3a4350); border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,.45); padding: 4px; }
 .dev-menu .dev-head { padding: 6px 8px; font-size: 12px; color: var(--muted, #8a94a3); }

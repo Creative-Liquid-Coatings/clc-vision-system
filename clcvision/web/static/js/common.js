@@ -109,3 +109,8 @@ export function triggerCount(st) {
   const n = [st.counters, st.test_counters].map((c) => Number(c && c.total)).filter((v) => Number.isFinite(v));
   return n.length ? n.reduce((a, b) => a + b, 0) : null;
 }
+
+// Lane TIDYA (QA3-B #23): the link to /why fits the result - a CHALLENGE PASS (the red rabbit was caught) is not a failure.
+const WHY_LABELS = { CHALLENGE_PASS: "What was found", CHALLENGE_FAIL: "Why it was missed", NOT_EVALUATED: "Why not judged",
+  TIMEOUT: "Why not finished", ABORTED: "Why not finished", NONE: "Why no check ran", TEST: "Explain" };
+export function whyLabel(totalName) { return WHY_LABELS[totalName] || "Why it failed"; }

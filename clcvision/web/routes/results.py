@@ -138,7 +138,20 @@ def export_csv(request: Request, total: str | None = None, program: int | None =
 def result_detail(inspection_id: int, request: Request) -> dict[str, Any]:
     ctx = get_ctx(request)
     r = get_result(ctx, inspection_id)
-    return result_view(r, program_or_none(ctx, r.program_number, r.program_revision))
+    view = result_view(r, program_or_none(ctx, r.program_number, r.program_revision))
+    view["pinned"] = _is_pinned(ctx, inspection_id)
+    return view
+
+
+def _is_pinned(ctx: AppContext, inspection_id: int) -> bool | None:
+    """Lane TIDYA (OPS "Keep this picture"): whether the retention clean-up skips this result's pictures
+    (POST /api/ops/retention/pin sets it); None when the station has no operations part."""
+    try:
+        from ...ops import get_ops
+        from ...ops.janitor import load_pins
+        return int(inspection_id) in load_pins(get_ops(ctx).data_dir)
+    except Exception:  # noqa: BLE001 - the flag is a convenience; the result itself must still load
+        return None
 
 
 def _evidence(ctx: AppContext, inspection_id: int, role: str) -> tuple[InspectionResult, str, np.ndarray]:

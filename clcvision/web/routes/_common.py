@@ -61,8 +61,51 @@ def station_id(ctx: AppContext) -> str:
 
 
 def not_found(message: str) -> HTTPException:
-    """404 for an id that does not exist (a refusal of a valid request is a ServiceError/409 instead)."""
+    """404 for an id that does not exist (a refusal of a valid request is a ServiceError instead, see refusal_status)."""
     return HTTPException(status_code=404, detail=message)
+
+
+# Lane TIDYA (QA3-B #21): every expected refusal used to come back as HTTP 409, so a role refusal, a typo in a form
+# and a missing picture all logged the same red "409 (Conflict)" console line. The body stays {error, message, action};
+# only the status now says what kind of refusal it is: 403 the role (or the approval rule) does not allow it, 422 the
+# input is wrong, 404 the thing does not exist, 413 too large, 409 only a real state conflict (busy, wrong mode, already
+# exists, changed meanwhile). A route may also set exc.http_status itself (see refuse()).
+_REFUSAL_403 = frozenset({"forbidden", "self-approval", "same-user", "own_program", "auto-select-production",
+                          "read-only"})
+_REFUSAL_404 = frozenset({"not-found", "not_found", "unknown-image", "unknown-collection", "unknown-camera",
+                          "unknown_camera", "image-not-found", "image-missing", "program-not-found", "program_not_found",
+                          "unknown-tool", "picture-not-found"})
+_REFUSAL_413 = frozenset({"too_large"})
+_REFUSAL_422 = frozenset({"confirm", "confirm-required", "identify-input", "auto-select-invalid", "test-set-invalid",
+                          "reports_bad_input", "drawing-refused", "not-an-image", "image-unreadable", "user-required",
+                          "duplicate-tool-id", "unknown-action", "unknown_action", "unknown-part", "unknown_part",
+                          "not-readable", "mode-unknown", "nothing-to-change", "too-many-images", "too_many_files",
+                          "too_long", "bad_text", "missing-image"})
+_REFUSAL_422_PREFIX = ("bad-", "bad_", "invalid-", "invalid_", "missing-", "missing_")
+
+
+def refusal_status(exc: ServiceError) -> int:
+    """HTTP status for an expected refusal (ServiceError); see the note above."""
+    explicit = getattr(exc, "http_status", None)
+    if isinstance(explicit, int) and 400 <= explicit < 500:
+        return explicit
+    code = str(getattr(exc, "code", "") or "")
+    if code in _REFUSAL_403:
+        return 403
+    if code in _REFUSAL_404:
+        return 404
+    if code in _REFUSAL_413:
+        return 413
+    if code in _REFUSAL_422 or code.startswith(_REFUSAL_422_PREFIX):
+        return 422
+    return 409
+
+
+def refuse(code: str, message: str, action: str = "", status: int = 422) -> ServiceError:
+    """A ServiceError with an explicit HTTP status (raise refuse(...)); same JSON body as every refusal."""
+    err = ServiceError(code, message, action)
+    err.http_status = status   # type: ignore[attr-defined]  # read by refusal_status()
+    return err
 
 
 def clean_text(value: str | None, field: str, *, max_len: int = 200, required: bool = False) -> str:

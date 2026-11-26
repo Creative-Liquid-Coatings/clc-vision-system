@@ -27,6 +27,8 @@ from ..runtime.services import ServiceError
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"}
 LABELS = {"ok", "ng", ""}
+READ_ONLY_KINDS = {"legacy", "evidence", "challenge"}   # imports and station records: never deleted from the Library
+DELETED_DIR = "_deleted"     # deleted pictures are moved here (not scanned: the name starts with "_"), so IT can restore one
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
@@ -214,6 +216,44 @@ class ImageLibraryImpl:
             self.audit.log("library.label", user or "unknown", {"image": image_id, "from": old, "to": label})
         self._scan(force=True)
         return self.get(image_id)
+
+    def delete(self, image_id: str, user: str) -> dict[str, Any]:
+        """Remove one picture from the Library (lane TIDYA, QA3-A #7): the file is moved to <library>/_deleted/<collection>/
+        with its label and notes, the entry leaves _meta.json, and the audit trail records library.delete. Pictures of
+        read-only collections (legacy import, evidence, challenge) are refused. Whether a program still uses the
+        picture is checked by the caller (the web route knows the programs)."""
+        m = self.get(image_id)
+        d = self.root / m["collection"]
+        info = self._read_collection_info(d)
+        if info.get("kind", "upload") in READ_ONLY_KINDS:
+            raise ServiceError("read-only", f"'{info.get('label') or m['collection']}' is a read-only collection: "
+                               "its pictures cannot be deleted.",
+                               "Leave the picture as it is; clear its label if it should not be used.")
+        src = Path(m["path"])
+        dest_dir = self.root / DELETED_DIR / m["collection"]
+        with self._lock:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / src.name
+            if dest.exists():
+                dest = dest_dir / (time.strftime("%Y%m%d_%H%M%S_") + src.name)
+            try:
+                os.replace(src, dest)
+            except OSError as exc:
+                raise ServiceError("delete-failed", f"{src.name} could not be deleted: {exc.strerror or exc}.",
+                                   "Close any program that has the picture open, then try again.") from exc
+            metas = self._read_meta(d)
+            entry = metas.pop(m["filename"], {})
+            _atomic_json(d / "_meta.json", metas)
+            kept = self._read_meta(dest_dir)
+            kept[dest.name] = {**entry, "deleted_by": user, "deleted_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                               "collection": m["collection"], "filename": m["filename"]}
+            _atomic_json(dest_dir / "_meta.json", kept)
+        if self.audit:
+            self.audit.log("library.delete", user or "unknown", {"image": image_id, "collection": m["collection"],
+                                                                 "file": m["filename"], "label": m.get("label", ""),
+                                                                 "kept_at": str(dest)})
+        self._scan(force=True)
+        return {"id": image_id, "collection": m["collection"], "filename": m["filename"], "kept_at": str(dest)}
 
     # ----------------------------------------------------------------- helpers
     def ensure_collection(self, name: str, label: str, kind: str, description: str = "") -> Path:

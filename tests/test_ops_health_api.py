@@ -68,15 +68,15 @@ def test_health_page_and_menu_by_role(app):
 def test_backups_and_settings_need_an_engineer(app):
     tech = client(app, "technician")
     assert tech.get("/api/ops/settings").status_code == 200
-    assert tech.post("/api/ops/settings", json={"changes": {"keep_ok_days": 10}}).status_code == 409
-    assert tech.get("/api/ops/backups").status_code == 409
-    assert tech.post("/api/ops/backups", json={}).status_code == 409
-    assert tech.post("/api/ops/retention/run").status_code == 409
+    assert tech.post("/api/ops/settings", json={"changes": {"keep_ok_days": 10}}).status_code == 403
+    assert tech.get("/api/ops/backups").status_code == 403
+    assert tech.post("/api/ops/backups", json={}).status_code == 403
+    assert tech.post("/api/ops/retention/run").status_code == 403
     eng = client(app, "engineer")
     s = eng.get("/api/ops/settings").json()
     assert s["can_edit"] and s["settings"]["keep_ng_days"] == 180 and s["labels"]["keep_ok_days"]
     bad = eng.post("/api/ops/settings", json={"changes": {"keep_ok_days": 400, "keep_ng_days": 100}})
-    assert bad.status_code == 409 and "at least as long" in bad.json()["message"]
+    assert bad.status_code == 422 and "at least as long" in bad.json()["message"]
     assert eng.post("/api/ops/settings", json={"changes": {"keep_ok_days": 20}}).json()["settings"]["keep_ok_days"] == 20
     run = eng.post("/api/ops/retention/run").json()
     assert run["trigger"] == "manual" and run["removed_results"] == 0
@@ -90,12 +90,12 @@ def test_backup_download_preview_and_restore_through_the_api(app):
     assert listing["backups"][0]["name"] == name and "programs" in listing["parts"]
     dl = eng.get(f"/api/ops/backups/{name}/download")
     assert dl.status_code == 200 and dl.content[:2] == b"PK"
-    assert eng.get("/api/ops/backups/..%5Cclcvision.db/download").status_code in (404, 409)
+    assert eng.get("/api/ops/backups/..%5Cclcvision.db/download").status_code in (404, 422)
     assert eng.get("/api/ops/backups/nope.zip/preview").status_code in (404, 409)
     pv = eng.get(f"/api/ops/backups/{name}/preview").json()
     assert pv["ok"] and "programs" in pv["available"]
     no = eng.post(f"/api/ops/backups/{name}/restore", json={"confirm": "yes"})
-    assert no.status_code == 409 and "RESTORE" in no.json()["message"]
+    assert no.status_code == 422 and "RESTORE" in no.json()["message"]
     out = eng.post(f"/api/ops/backups/{name}/restore", json={"confirm": "RESTORE", "parts": ["settings"]}).json()
     assert out["restarting"] is False and "Restart the station" in out["message"] and out["categories"] == ["settings"]
     assert eng.get("/api/ops/backups").json()["pending_restore"]["backup"] == name
@@ -103,7 +103,7 @@ def test_backup_download_preview_and_restore_through_the_api(app):
     up = eng.post("/api/ops/backups/upload", files={"file": ("my backup.zip", dl.content, "application/zip")}).json()
     assert up["ok"] and up["name"].startswith("uploaded-")
     junk = eng.post("/api/ops/backups/upload", files={"file": ("x.txt", b"no", "text/plain")})
-    assert junk.status_code == 409
+    assert junk.status_code == 422
 
 
 def test_pin_and_removed_note(app):
@@ -111,7 +111,7 @@ def test_pin_and_removed_note(app):
     tech = client(app, "technician")
     assert tech.post("/api/ops/retention/pin", json={"inspection_id": 41}).json()["pinned"] is True
     assert 41 in janitor.load_pins(get_ops(app.state.ctx).data_dir)
-    assert client(app, "operator").post("/api/ops/retention/pin", json={"inspection_id": 41}).status_code == 409
+    assert client(app, "operator").post("/api/ops/retention/pin", json={"inspection_id": 41}).status_code == 403
     assert tech.get("/api/ops/retention/removed/41").status_code in (404, 409)
 
 

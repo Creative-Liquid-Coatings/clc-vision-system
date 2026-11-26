@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from ...runtime.services import AppContext, ServiceError
 from ..deps import get_ctx
 from ._common import clean_text, not_found, require_at_least, station_id
+from ._common import log as web_log
 from ._imaging import BytesLRU, encode_jpeg, encode_png, thumbnail
 from ._views import jsonable
 
@@ -93,6 +94,84 @@ def set_label(image_id: str, body: LabelBody, request: Request) -> dict[str, Any
     ctx = get_ctx(request)
     _meta(ctx, image_id)
     return jsonable(ctx.library.set_label(image_id, body.label, user["name"]))
+
+
+def _uses_of(obj: Any, terms: tuple[str, ...], path: tuple[str, ...] = ()) -> list[tuple[str, ...]]:
+    """Where in a program (as JSON) one of the terms appears: the key path of every matching string."""
+    if isinstance(obj, dict):
+        return [p for k, v in obj.items() for p in _uses_of(v, terms, path + (str(k),))]
+    if isinstance(obj, (list, tuple)):
+        return [p for v in obj for p in _uses_of(v, terms, path)]
+    return [path] if isinstance(obj, str) and any(t in obj for t in terms) else []
+
+
+def _use_word(path: tuple[str, ...]) -> str:
+    joined = ".".join(path).lower()
+    if "master" in joined:
+        return "master picture"
+    if "regression" in joined:
+        return "OK / NG test pictures"
+    if "source" in joined or path[:1] == ("notes",) or "part_ref" in joined:
+        return "source picture"
+    if "teach" in joined or "taught" in joined:
+        return "teaching pictures"
+    return "settings"
+
+
+def programs_using(ctx: AppContext, meta: dict[str, Any]) -> list[str]:
+    """Programs (every revision that is not retired) that refer to this library picture: by its id, its file name,
+    or - for a copy of an Inspect picture - the capture it was copied from. Returns plain lines such as
+    'No.012 rev 3 (approved): master picture'."""
+    terms = tuple(t for t in (str(meta.get("id") or ""), str(meta.get("filename") or ""),
+                              str(meta.get("capture_id") or "")) if len(t) >= 6)
+    if not terms or getattr(ctx, "programs", None) is None:
+        return []
+    found: list[str] = []
+    try:
+        numbers = sorted({int(p.number) for p in ctx.programs.list()})
+    except Exception:  # noqa: BLE001 - cannot tell: refuse to delete rather than break a program
+        web_log.warning("program list not available for the library delete check", exc_info=True)
+        return ["(the program list could not be read)"]
+    for number in numbers:
+        try:
+            revs = ctx.programs.revisions(number)
+        except Exception:  # noqa: BLE001
+            web_log.warning("revisions of No.%03d not available", number, exc_info=True)
+            found.append(f"No.{number:03d} (could not be read)")
+            continue
+        for prog in revs:
+            if prog.state == "retired":
+                continue
+            paths = _uses_of(prog.model_dump(mode="json"), terms)
+            if paths:
+                words = sorted({_use_word(p) for p in paths})
+                found.append(f"No.{int(prog.number):03d} rev {int(prog.revision)} ({prog.state}): {', '.join(words)}")
+    return found
+
+
+@router.delete("/images/{image_id:path}")
+def delete_image(image_id: str, request: Request) -> dict[str, Any]:
+    """Delete one picture (engineer and above, lane TIDYA / QA3-A #7). Refused, with the programs named, while a
+    program uses it (master, teaching or test pictures, source picture); read-only collections are refused by the
+    library. The file is kept in the library's _deleted folder; the audit trail records library.delete."""
+    user = require_at_least(request, "engineer")
+    ctx = get_ctx(request)
+    meta = _meta(ctx, image_id)
+    users = programs_using(ctx, meta)
+    if users:
+        more = f" (and {len(users) - 3} more)" if len(users) > 3 else ""
+        raise ServiceError("picture-in-use", "This picture is used by " + "; ".join(users[:3]) + more + ".",
+                           "Remove it from those programs first (Studio > Images), or keep it.")
+    delete = getattr(ctx.library, "delete", None)
+    if not callable(delete):
+        raise ServiceError("not-supported", "This station's image library cannot delete pictures.", "")
+    out = delete(image_id, user["name"])
+    THUMBS.discard(f"{id(ctx.library)}:{image_id}")         # its thumbnail goes too
+    audit = getattr(ctx, "audit", None)
+    if getattr(ctx.library, "audit", None) is None and audit is not None:     # the real library audits itself
+        audit.log("library.delete", user["name"], {"image": image_id, "collection": meta.get("collection"),
+                                                   "file": meta.get("filename"), "label": meta.get("label", "")})
+    return jsonable(out)
 
 
 @router.get("/images/{image_id:path}.png")

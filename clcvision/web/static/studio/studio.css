@@ -159,6 +159,11 @@ table.t.compact th, table.t.compact td { padding: 4px 6px; font-size: 12px; }
 label.f .hint { color: var(--faint); font-size: 11px; }
 .pf-check { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text); }
 .pf-limits { width: 100%; border-collapse: collapse; font-size: 13px; }
+/* TIDYA (QA2 #30): the limits table no longer runs out of the settings panel at 1366 / 1920 */
+.pf-limits:not(.pf-reasons) { table-layout: fixed; }
+.pf-limits:not(.pf-reasons) input[type=number] { width: 100%; min-width: 0; max-width: 80px; box-sizing: border-box; }
+.pf-limits:not(.pf-reasons) input.unit { width: 100%; min-width: 0; max-width: 52px; box-sizing: border-box; }
+.pf-limits:not(.pf-reasons) .val { white-space: normal; overflow-wrap: anywhere; }
 .pf-limits th { font-size: 11px; text-transform: uppercase; color: var(--muted); text-align: left; padding: 2px 4px; }
 .pf-limits td { padding: 3px 4px; vertical-align: middle; }
 .pf-limits input[type=number] { width: 80px; padding: 3px 5px; }

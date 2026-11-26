@@ -359,7 +359,8 @@ def _plan(request: Request, body: PlanBody) -> dict[str, Any]:
         plan = plan_route(sites, model=ptz_model, home=home, image_size=(int(meta["width"]), int(meta["height"])),
                           merge=body.merge)
     except AutoRouteError as exc:
-        raise ServiceError("nothing-to-plan", str(exc), "Switch at least one site on.") from exc
+        # TIDYA h2: every site switched off is bad input (422), not a state conflict
+        raise ServiceError("bad-selection", str(exc), "Switch at least one site on.") from exc
     if ptz_model is not None and ctl is not None:
         for shot in plan["shots"]:          # where each close-up lands on the overview (for drawing it)
             v = ptz_model.view(shot["pan"], shot["tilt"], shot["zoom"])
