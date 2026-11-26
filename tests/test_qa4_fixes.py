@@ -6,7 +6,9 @@
 * the Image library printed "undefined x undefined" for pictures without a recorded size;
 * the PLC / IO page ran 216 px off the window at 1366x768 (two grid columns grew to their longest text);
 * the PTZ panel did not say how far the camera reaches (Casey: "understand the camera extents");
-* the wizard glued the job title to the reason on live: "Identifying the partDraw the area round the part...".
+* the wizard glued the job title to the reason on live: "Identifying the partDraw the area round the part...";
+* the wizard stopped dead when the build found the mirror twin ("Wrong part or wrong hand: found PT01356769 RH,
+  expected PT01356768"): it now offers the found part in one click.
 """
 from __future__ import annotations
 
@@ -86,3 +88,15 @@ def test_wizard_keeps_only_the_reason_when_it_asks_for_the_area():
     js = src("js/auto-program.js")
     assert 'const msg = S.identBox.textContent; stepIdentify(); S.identBox.textContent = msg;' not in js
     assert 'S.identBox.querySelector("[role=status]")' in js
+
+
+def test_wizard_offers_the_part_the_locator_found():
+    js = src("js/auto-program.js")
+    assert "if (!res) { offerFoundPart(); return; }" in js
+    assert "Wrong part or wrong hand: found" in js and ': use it and plan again"' in js
+    assert 'go("sites"); await plan();' in js
+    import re
+    rx = re.compile(r"Wrong part or wrong hand: found (\S+?)(?: (LH|RH))?, expected (\S+?)\)")
+    m = rx.search("The taught locator does not find the part on its own overview (Wrong part or wrong hand: found "
+                  "PT01356769 RH, expected PT01356768). - Check the part is in view and identified, then retry.")
+    assert m and m.group(1) == "PT01356769" and m.group(2) == "RH" and m.group(3) == "PT01356768"

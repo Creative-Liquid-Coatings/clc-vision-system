@@ -407,12 +407,31 @@ async function capture(b) {
   if (!r) return;
   S.tiles = []; S.build = null; S.saved = null; paintTiles();
   const res = await runJob(r.job_id, "Capture and teach", $("cap-job"), (item) => { if (item.shot) { S.tiles.push(item); paintTiles(); } });
-  if (!res) return;
+  if (!res) { offerFoundPart(); return; }
   try { const st = await api("GET", "/api/auto/captures/" + enc(S.cap.id)); S.build = st.build; } catch { return; }
   S.leave = new Set(((S.build && S.build.tune) || {}).off_default || []);
   toast("Draft built: " + res.tools + " checks from " + (res.rounds || 1) + " round" + ((res.rounds || 1) > 1 ? "s" : "") + ", verification " + res.verification +
     (res.unstable ? ", " + res.unstable + " unstable here" : "") + ".", res.verification === "OK" ? "ok" : "error");
   go("review");
+}
+
+// QA4 (live, RH arch panel): Identify named the mirror twin (PT01356768 LH, 36 %, "not sure about the hand") and the
+// build then stopped with "Wrong part or wrong hand: found PT01356769 RH, expected PT01356768": the locator knows the
+// part, so offer it in one click (identify as that part, plan the sites again) instead of a dead end.
+function offerFoundPart() {
+  const box = $("cap-job");
+  const st = box && box.querySelector("[role=status]");
+  const m = st && /Wrong part or wrong hand: found (\S+?)(?: (LH|RH))?, expected (\S+?)\)/.exec(st.textContent || "");
+  if (!m || !can("technician")) return;
+  const found = m[1], hand = m[2] ? " " + m[2] : "";
+  box.append(el("div", { class: "ap-row", style: "margin-top:6px" }, button("It is " + found + hand + ": use it and plan again", async (e, b) => {
+    b.disabled = true;
+    await identify(found);
+    if (S.ident && S.ident.part_number === found) {
+      go("sites"); await plan();
+      toast("Now " + found + hand + ": check the sites, then Capture and teach.", "ok");
+    } else b.disabled = false;
+  }, { kind: "primary" })));
 }
 
 // ------------------------------------------------------------------ step 5: review
