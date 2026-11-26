@@ -714,9 +714,7 @@ class AimShooter:
         if ref:
             return s >= FOCUS_RETRY_RATIO * ref
         vals = [v for _, v in bracket]
-        if len(vals) >= 3 and max(vals) < CLOSEUP_FLAT * max(min(vals), 1e-6):
-            return False
-        return True
+        return not (len(vals) >= 3 and max(vals) < CLOSEUP_FLAT * max(min(vals), 1e-6))
 
     def _grab(self, role: str) -> Frame | None:
         frame = self._fleet.grab(self._station, role, timeout_ms=GRAB_TIMEOUT_MS)
@@ -1026,7 +1024,7 @@ class AimShooter:
             if same >= 3 and not resent and cam is not None and waited > 300.0:
                 # stopped elsewhere: the camera ignored the command (a value it already had); send it once more
                 resent = True
-                self._apply(role, cam, {"Focus": int(round(want)) + 1})
+                self._apply(role, cam, {"Focus": round(want) + 1})
                 same = 0
             prev = now
 

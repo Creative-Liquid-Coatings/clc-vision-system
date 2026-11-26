@@ -212,7 +212,7 @@ def test_without_the_lens_wait_the_first_sample_is_blurred():
     cam, home = roles()
     key = ("close", "find", 8045)
     s._sharp_ref[key] = s._last_sharp[key] = 200.0
-    frame, shot = s.shoot(cam, home, (W / 2, H / 2), (H, W), go_home=False, quick=True)
+    _frame, shot = s.shoot(cam, home, (W / 2, H / 2), (H, W), go_home=False, quick=True)
     w.moves.clear()
     w.pos["Focus"] = BEST
     sharp = aimmod.sharpness(w.grab("s", "main").image)
