@@ -105,8 +105,9 @@ def test_wizard_offers_the_part_the_locator_found():
 def test_inspect_plain_words_and_no_raw_tool_types():
     js = src("js/page-inspect.js")
     assert "Draw the area to scour first." not in js and "Draw the area to inspect first." in js
-    assert "Studio opens on the station camera's picture, not this one" not in js
-    assert '+ r.tool_type))));' not in js and 'el("span", { title: r.tool_type }, r.title' in js
+    # lead (merge with TIDYA): the old warning stays only for a draft whose source picture could not be copied
+    assert "Studio opens on this picture" in js and 'S.made.source_image_id ?' in js
+    assert '+ r.tool_type))));' not in js and 'el("span", { title: toolWord(r.tool_type) }, r.title' in js
 
 
 def test_run_statistics_keep_the_percent_sign_with_its_number():
@@ -164,7 +165,7 @@ def test_audit_filters_by_user_event_and_days_and_downloads_csv():
 def test_audit_csv_is_for_quality_and_admin_only():
     _, client, as_user = _audit_client()
     as_user("e", "engineer")
-    assert client.get("/api/audit/export.csv").status_code == 409
+    assert client.get("/api/audit/export.csv").status_code == 403    # TIDYA: a role refusal is 403
 
 
 def test_audit_page_has_filters_and_download():
@@ -197,7 +198,8 @@ def test_result_page_can_keep_its_pictures(tmp_path):
     finally:
         forget(app.state.ctx)
     js = src("js/page-result.js")
-    assert "function keepButton(rid)" in js and '"/api/ops/retention/pin/" + rid' in js and "keepButton(r.id)" in js
+    # lead (merge with TIDYA): one Keep button, TIDYA's, on the Evidence images card; it reads r.pinned
+    assert js.count("function keepButton(") == 1 and "function keepButton(r)" in js and '"/api/ops/retention/pin"' in js
     assert 'needRole("technician")' in js
 
 
