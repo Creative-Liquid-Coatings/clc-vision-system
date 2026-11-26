@@ -107,8 +107,9 @@ export function devicePicker({ role = "main", mode = "bind", serial = null, onPi
         b.addEventListener("click", () => { close(); pick(d); });
         return b;
       }),
-      // QA4: a camera missed by an old look (or plugged in since) can be looked for again from here (about 3 s)
-      can("technician") ? el("div", { class: "dev-foot" }, lookAgain()) : null);
+      // QA4: a camera missed by an old look (or plugged in since) can be looked for again from here (about 3 s);
+      // Test mode only: on the live PC a USB look has once reported the bound cameras as gone (station NOT READY 2001)
+      can("technician") && state.mode === "test" ? el("div", { class: "dev-foot" }, lookAgain()) : null);
     root.appendChild(menu);
     // QA3: a column with overflow hidden (Inspect) cut the menu: place it fixed under the chip, inside the window
     const cr = chip.getBoundingClientRect();

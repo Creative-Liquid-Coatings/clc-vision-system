@@ -62,7 +62,7 @@ def test_picker_allows_unchecked_and_can_look_again():
     js = src("js/device-picker.js")
     assert 'd.status !== "unchecked"' in js
     assert '"/api/cameras/discover"' in js and "Look again" in js
-    assert 'can("technician") ? el("div", { class: "dev-foot" }' in js
+    assert 'can("technician") && state.mode === "test" ? el("div", { class: "dev-foot" }' in js
     assert "plug it in or power it, then press Look again" in js
 
 
