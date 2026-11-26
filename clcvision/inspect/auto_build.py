@@ -711,21 +711,31 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
     """Limits from several rounds of the good part (lane TUNE): run the program taught on round 1 on every round, set
     each judged value's limits from all rounds (auto_limits rules), run again, and mark checks that are unstable here
     (reason + suggestion) or that were not OK on a good round (off by default in the Review step)."""
-    from .auto_limits import apply, propose_program, tool_samples
+    from .auto_limits import apply, propose_program, rejudge, tool_samples
     sets = [imgs] + [dict(r) for r in rounds]
-    samples = [tool_samples(execute(prog, s)) for s in sets]
+    runs = [execute(prog, s) for s in sets]
+    samples = [tool_samples(ex) for ex in runs]
+    old = prog.model_copy(deep=True)
     prop = propose_program(prog, samples)
     tuned, changes = apply(prog, prop["checks"])
     prog.tools = tuned.tools
-    finals = [execute(prog, s) for s in sets]
+    # the measured values do not depend on the limits: every round is judged again from its values (as the engine's
+    # judge does) - only round 1 runs once more, for the verification shown in the Review step
+    first_ex = execute(prog, sets[0])
     failed: dict[str, list[int]] = {}
     verdicts: list[dict[str, Any]] = []
-    for i, ex in enumerate(finals, start=1):
-        bad = [r.tool_id for r in ex.tools if r.gating and r.status not in (ToolStatus.OK, ToolStatus.DISABLED,
-                                                                            ToolStatus.REPORT_ONLY)]
+    for i, ex in enumerate(runs, start=1):
+        if i == 1:
+            sts = {r.tool_id: r.status.name for r in first_ex.tools}
+            gate = {r.tool_id: r.gating for r in first_ex.tools}
+            total = first_ex.total.name
+        else:
+            j = rejudge(ex, old, prog)
+            sts, gate, total = j["statuses"], j["gating"], j["new"]
+        bad = [tid for tid, st in sts.items() if gate.get(tid, True) and st not in ("OK", "DISABLED", "REPORT_ONLY")]
         for tid in bad:
             failed.setdefault(tid, []).append(i)
-        verdicts.append({"round": i, "total": ex.total.name, "not_ok": bad})
+        verdicts.append({"round": i, "total": total, "not_ok": bad})
     off: list[str] = []
     for tid, rs in failed.items():
         spec = prog.tool(tid)
@@ -751,7 +761,7 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
             rows[t.id] = {"id": t.id, "name": t.name or t.id, "shot": t.camera_role if t.camera_role != MAIN
                           else "overview", "check": "Close-up shows the taught area" if t.type == "locate.pattern"
                           else (t.name or t.type), "tool": t.id}
-    first = {r.tool_id: r for r in finals[0].tools}
+    first = {r.tool_id: r for r in first_ex.tools}
     for tid, row in rows.items():
         t = prog.tool(row.get("tool") or tid)
         if t is None:
@@ -774,9 +784,9 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
             row["values"] = {k: (round(x, 3) if isinstance(x, float) else x) for k, x in (r.values or {}).items()
                              if isinstance(x, (int, float, str))}
         row["limits"] = {k: {"lo": lim.lo, "hi": lim.hi} for k, lim in (t.limits or {}).items()}
-    report["verification"] = {"total": finals[0].total.name, "ok": finals[0].total == TotalStatus.OK,
+    report["verification"] = {"total": first_ex.total.name, "ok": first_ex.total == TotalStatus.OK,
                               "tools": [{"id": r.tool_id, "status": r.status.name, "message": r.message,
-                                         "time_ms": round(r.time_ms, 1)} for r in finals[0].tools]}
+                                         "time_ms": round(r.time_ms, 1)} for r in first_ex.tools]}
     ok_rounds = sum(1 for v in verdicts if v["total"] == "OK")
     unstable = sorted({c["tool_id"] for c in prop["checks"] if c.get("unstable")} | set(off))
     notes.append(f"Limits set from {len(sets)} rounds of the good part ({prop['rules']} rules): OK on {ok_rounds} of "

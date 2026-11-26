@@ -492,7 +492,9 @@ def rejudge(result: Any, old_prog: Program, new_prog: Program) -> dict[str, Any]
         bad = [tid for tid, st in gating if st in (ToolStatus.NG, ToolStatus.NOT_EXECUTED)]
         new_total = TotalStatus.NG if bad else TotalStatus.OK
     first = next((tid for tid, st in gating if st != ToolStatus.OK), None)
-    return {"old": old_total.name, "new": new_total.name, "tools": changed, "first_fail_new": first}
+    return {"old": old_total.name, "new": new_total.name, "tools": changed, "first_fail_new": first,
+            "statuses": {tid: (st.name if st is not None else None) for tid, st, _ in statuses},
+            "gating": {tid: g for tid, _, g in statuses}}
 
 
 def suspects(samples: list[tuple[Any, dict[str, dict[str, Any]]]], program: Program,
