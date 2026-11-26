@@ -177,3 +177,26 @@ def test_programs_and_challenge_use_the_apps_confirm_box():
     for f in ("js/page-programs.js", "js/page-challenge.js"):
         js = src(f)
         assert "if (!confirm(" not in js and "await confirmBox(" in js
+
+
+def test_result_page_can_keep_its_pictures(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from clcvision.ops import forget
+    from clcvision.web.app import create_app
+    from clcvision.web.fakes import build_fake_context
+    app = create_app(build_fake_context(data_dir=tmp_path), version="test")
+    try:
+        tech, op = TestClient(app), TestClient(app)
+        tech.cookies.set("clcv_user", "Pat|technician")
+        op.cookies.set("clcv_user", "Olu|operator")
+        assert op.get("/api/ops/retention/pin/41").json() == {"inspection_id": 41, "pinned": False}
+        assert tech.post("/api/ops/retention/pin", json={"inspection_id": 41}).json()["pinned"] is True
+        assert op.get("/api/ops/retention/pin/41").json()["pinned"] is True
+        assert tech.post("/api/ops/retention/pin", json={"inspection_id": 41, "pinned": False}).json()["pinned"] is False
+    finally:
+        forget(app.state.ctx)
+    js = src("js/page-result.js")
+    assert "function keepButton(rid)" in js and '"/api/ops/retention/pin/" + rid' in js and "keepButton(r.id)" in js
+    assert 'needRole("technician")' in js
+

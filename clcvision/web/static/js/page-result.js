@@ -1,6 +1,6 @@
 // Evidence record of one inspection: images with overlays, every check vs limits, timings, traceability.
 import { el, api, badge, fmtTime, fmtNum, fmtSig, progRev } from "/static/js/common.js";
-import { empty, errorBox, mount, card, cardHead, table, kv, checkView } from "/static/js/ui.js";
+import { empty, errorBox, mount, card, cardHead, table, kv, checkView, can, needRole, act } from "/static/js/ui.js";
 import { evidenceViewer, highlight } from "/static/js/overlay.js";
 
 const root = document.getElementById("root");
@@ -14,8 +14,23 @@ function header(r) {
       el("div", { class: "grow" }, el("div", { style: { fontWeight: 700, fontSize: "17px" } }, r.headline || ""),
         f ? el("div", {}, "First fail: ", el("strong", {}, f.name), " - " + (f.message || f.status_name) + (f.reason_code !== null ? " (reason " + f.reason_code + ")" : "")) : null,
         (f && f.action) || r.action ? el("div", { class: "muted" }, "Action: " + ((f && f.action) || r.action)) : null),
-      el("div", { class: "pill-row" }, r.total_name !== "OK" ? el("a", { class: "btn", href: "/why/" + r.id }, "Why it failed") : null, r.is_test ? badge("TEST") : null, r.challenge_part ? el("span", { class: "badge s-info" }, "challenge " + r.challenge_part) : null,
+      el("div", { class: "pill-row" }, r.total_name !== "OK" ? el("a", { class: "btn", href: "/why/" + r.id }, "Why it failed") : null, keepButton(r.id), r.is_test ? badge("TEST") : null, r.challenge_part ? el("span", { class: "badge s-info" }, "challenge " + r.challenge_part) : null,
         r.program.signature_matches === false ? el("span", { class: "badge s-fault", title: "The program revision on file no longer has the signature this result ran under" }, "SIGNATURE MISMATCH") : null)));
+}
+
+// QA4 (QA3 open item): "Keep these pictures" pins a result so retention never removes its pictures (technician and up)
+function keepButton(rid) {
+  const b = el("button", { class: "btn", type: "button", title: "Retention never removes the pictures of a kept result" }, "Keep these pictures");
+  let pinned = false;
+  const show = () => { b.textContent = pinned ? "Kept (click to release)" : "Keep these pictures"; b.classList.toggle("primary", pinned); };
+  if (!can("technician")) { b.disabled = true; b.title = needRole("technician"); }
+  api("GET", "/api/ops/retention/pin/" + rid, undefined, { quiet: true }).then((x) => { pinned = !!(x && x.pinned); show(); }).catch(() => {});
+  b.addEventListener("click", async () => {
+    const x = await act(b, () => api("POST", "/api/ops/retention/pin", { inspection_id: rid, pinned: !pinned }),
+      (y) => y.pinned ? "Kept: retention will not remove these pictures" : "Released: normal retention applies again");
+    if (x) { pinned = !!x.pinned; show(); }
+  });
+  return b;
 }
 
 function checksTable(r) {
