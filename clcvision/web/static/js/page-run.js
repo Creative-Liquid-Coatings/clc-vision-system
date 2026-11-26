@@ -382,7 +382,7 @@ function updateCounters(st) {
     const s = await act(b, () => api("POST", "/api/station/reset-counters"), "Counters reset");
     if (s) { status = s; data.status = s; render(); }
   }, { title: "Reset counters (technician)", kind: "sm" }) : null;
-  const yieldTxt = has(c.yield_pct) ? fmtNum(c.yield_pct, 1) + " %" : "-";
+  const yieldTxt = has(c.yield_pct) ? fmtNum(c.yield_pct, 1) + "\u00a0%" : "-";   // QA4: no wrap before the % sign at 1366
   mount($("run-counters"),
     cardHead(test ? "Test results" : "Counters", reset),
     el("div", { class: "counters" }, counter("Total", n("total")), counter("OK", n("ok"), "c-ok"), counter("NG", n("ng"), "c-ng"), counter("Yield", yieldTxt)),
@@ -684,7 +684,7 @@ function updateStatsTab() {
   rows.forEach((tr, i) => tr.addEventListener("click", () => { const t = s.tools[i]; selectTool(t.tool_id, t.camera_role); keys.statwin = ""; updateStatsTab(); }));
   mount(box, head,
     el("div", { class: "counters st-counters" }, cell("Count", String(s.count)), cell("OK", String(s.ok), "c-ok"), cell("NG", String(s.ng + s.not_evaluated), "c-ng"),
-      cell("NG rate", has(s.ng_rate_pct) ? fmtNum(s.ng_rate_pct, 1) + " %" : "-")),
+      cell("NG rate", has(s.ng_rate_pct) ? fmtNum(s.ng_rate_pct, 1) + "\u00a0%" : "-")),
     el("div", { class: "cyc" },
       el("div", { class: "cyc-item" }, el("span", { class: "l" }, "Cycle last"), el("b", { class: "tnum" }, ms(s.cycle.last))),
       el("div", { class: "cyc-item" }, el("span", { class: "l" }, "Average"), el("b", { class: "tnum" }, ms(s.cycle.avg))),

@@ -133,7 +133,7 @@ function filterBar(opts) {
 async function downloadPdf(b) {
   b.disabled = true;
   const old = b.textContent;
-  b.textContent = "Making PDF...";
+  b.textContent = "Making the PDF (up to 20 s)...";   // QA4 (QA4-B p1): a week of results takes a while; say so
   try {
     const res = await fetch("/api/reports/report.pdf?" + query());
     if (!res.ok) {

@@ -135,6 +135,12 @@ def retention_pin(body: PinBody, request: Request) -> dict[str, Any]:
     return {"inspection_id": body.inspection_id, "pinned": body.inspection_id in ids, "pinned_total": len(ids)}
 
 
+@router.get("/api/ops/retention/pin/{inspection_id}")
+def retention_pin_state(inspection_id: int, request: Request) -> dict[str, Any]:
+    """QA4 (QA3 open item): the result page's "Keep these pictures" button needs to know whether a result is pinned."""
+    return {"inspection_id": inspection_id, "pinned": inspection_id in janitor_mod.load_pins(_ops(request).data_dir)}
+
+
 @router.get("/api/ops/retention/removed/{inspection_id}")
 def retention_removed(inspection_id: int, request: Request) -> dict[str, Any]:
     note = janitor_mod.removed_note(_ops(request).data_dir, inspection_id)

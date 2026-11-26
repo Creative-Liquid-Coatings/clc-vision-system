@@ -53,6 +53,8 @@ function style() {
 .dev-item .dev-t b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .dev-item .dev-t small { display: block; color: var(--muted, #8a94a3); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dev-item .dev-k { font-size: 11px; color: var(--muted, #8a94a3); }
+.dev-menu .dev-foot { display: flex; justify-content: flex-end; padding: 6px 4px 2px; border-top: 1px solid var(--line, #3a4350); margin-top: 4px; }
+.dev-dot.unchecked { background: var(--warn, #e0a020); }
 .dev-shot img { display: block; max-width: min(720px, 86vw); max-height: 60vh; margin: 0 auto; }
 `));
 }
@@ -95,7 +97,7 @@ export function devicePicker({ role = "main", mode = "bind", serial = null, onPi
       : "Picture source:";
     menu = el("div", { class: "dev-menu", role: "listbox", "aria-label": "Cameras" }, el("div", { class: "dev-head" }, head),
       (state.devices || []).map((d) => {
-        const why = !d.present ? "Not connected" : d.status === "held" ? "In use by another program on this PC: close that program first" :
+        const why = !d.present && d.status !== "unchecked" ? "Not connected: plug it in or power it, then press Look again" : d.status === "held" ? "In use by another program on this PC: close that program first" :
           mode === "bind" && state.mode !== "test" ? "Production: switching is refused" : mode === "bind" && !engineer ? needRole("engineer") : "";
         const b = el("button", { class: "dev-item" + (c && c.serial === d.serial ? " cur" : ""), type: "button", role: "option", "aria-selected": c && c.serial === d.serial ? "true" : "false",
           title: why || d.name + " (" + d.serial + ")", disabled: why ? true : null },
@@ -104,7 +106,10 @@ export function devicePicker({ role = "main", mode = "bind", serial = null, onPi
           el("span", { class: "dev-k" }, KIND_TEXT[d.kind] || d.kind));
         b.addEventListener("click", () => { close(); pick(d); });
         return b;
-      }));
+      }),
+      // QA4: a camera missed by an old look (or plugged in since) can be looked for again from here (about 3 s);
+      // Test mode only: on the live PC a USB look has once reported the bound cameras as gone (station NOT READY 2001)
+      can("technician") && state.mode === "test" ? el("div", { class: "dev-foot" }, lookAgain()) : null);
     root.appendChild(menu);
     // QA3: a column with overflow hidden (Inspect) cut the menu: place it fixed under the chip, inside the window
     const cr = chip.getBoundingClientRect();
@@ -115,6 +120,17 @@ export function devicePicker({ role = "main", mode = "bind", serial = null, onPi
     Object.assign(menu.style, { left: Math.round(left) + "px", top: Math.round(top) + "px" });
     document.addEventListener("mousedown", outside, true);
     document.addEventListener("keydown", esc, true);
+  }
+
+  function lookAgain() {
+    const b = el("button", { class: "btn dev-look", type: "button", title: "Look for every connected camera again (about 3 s)" }, "Look again");
+    b.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      b.disabled = true; b.textContent = "Looking...";
+      try { await api("POST", "/api/cameras/discover", {}); } catch (err) { /* api() showed the reason */ }
+      close(); await open();
+    });
+    return b;
   }
 
   async function pick(d) {

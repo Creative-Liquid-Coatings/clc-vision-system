@@ -330,7 +330,11 @@ export function renderTestRun(host) {
     el("option", { value: "collection" }, "Pictures in the Images list (" + src.collection.length + ")"));
   sel.value = tr.source;
   const btn = el("button", { class: "btn primary", type: "button", id: "btn-testrun", disabled: !S.boot.engine.run || (!n && !tr.running),
-    title: !S.boot.engine.run ? "No inspection engine on this server" : "Run the current (unsaved) program on every picture of the list",
+    // QA4 (QA4-C p7): while it is off, say why and what to do
+    title: !S.boot.engine.run ? "No inspection engine on this server"
+      : !n && !tr.running ? (tr.source === "sets" ? "No OK / NG pictures in this program's sets yet: add some in Images (label them OK or NG), or pick 'Pictures in the Images list'"
+        : "No pictures in the Images list: pick a collection or upload pictures first")
+      : "Run the current (unsaved) program on every picture of the list",
     onclick: () => runTest() }, tr.running ? "Stop" : "Run test");
   const s = summary(tr.rows);
   const stale = tr.rows.length && !tr.running && tr.canon !== canonical(S.program);

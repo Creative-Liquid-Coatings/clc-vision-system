@@ -293,7 +293,9 @@ async function identify(partNumber) {
   if (!S.poly.length && S.identBox && /Draw the area round the part/.test(S.identBox.textContent || "")) {
     S.drawing = true; $("view").classList.add("draw");
     toast("Click round the part; double-click to close the area, then press Identify.", "info");
-    const msg = S.identBox.textContent; stepIdentify(); S.identBox.textContent = msg; draw();
+    // QA4: keep only the reason (the box also holds the job title: "Identifying the partDraw the area..." on live)
+    const st = S.identBox.querySelector("[role=status]");
+    const msg = (st || S.identBox).textContent; stepIdentify(); S.identBox.replaceChildren(el("div", { class: "small ng-text", role: "status" }, msg)); draw();
   }
 }
 
@@ -424,12 +426,31 @@ async function capture(b) {
   if (!r) return;
   S.tiles = []; S.build = null; S.saved = null; paintTiles();
   const res = await runJob(r.job_id, "Capture and teach", $("cap-job"), (item) => { if (item.shot) { S.tiles.push(item); paintTiles(); } });
-  if (!res) return;
+  if (!res) { offerFoundPart(); return; }
   try { const st = await api("GET", "/api/auto/captures/" + enc(S.cap.id)); S.build = st.build; } catch { return; }
   S.leave = new Set(((S.build && S.build.tune) || {}).off_default || []);
   toast("Draft built: " + res.tools + " checks from " + (res.rounds || 1) + " round" + ((res.rounds || 1) > 1 ? "s" : "") + ", verification " + res.verification +
     (res.unstable ? ", " + res.unstable + " unstable here" : "") + ".", res.verification === "OK" ? "ok" : "error");
   go("review");
+}
+
+// QA4 (live, RH arch panel): Identify named the mirror twin (PT01356768 LH, 36 %, "not sure about the hand") and the
+// build then stopped with "Wrong part or wrong hand: found PT01356769 RH, expected PT01356768": the locator knows the
+// part, so offer it in one click (identify as that part, plan the sites again) instead of a dead end.
+function offerFoundPart() {
+  const box = $("cap-job");
+  const st = box && box.querySelector("[role=status]");
+  const m = st && /Wrong part or wrong hand: found (\S+?)(?: (LH|RH))?, expected (\S+?)\)/.exec(st.textContent || "");
+  if (!m || !can("technician")) return;
+  const found = m[1], hand = m[2] ? " " + m[2] : "";
+  box.append(el("div", { class: "ap-row", style: "margin-top:6px" }, button("It is " + found + hand + ": use it and plan again", async (e, b) => {
+    b.disabled = true;
+    await identify(found);
+    if (S.ident && S.ident.part_number === found) {
+      go("sites"); await plan();
+      toast("Now " + found + hand + ": check the sites, then Capture and teach.", "ok");
+    } else b.disabled = false;
+  }, { kind: "primary" })));
 }
 
 // ------------------------------------------------------------------ step 5: review
@@ -511,7 +532,12 @@ function stepSave() {
   const name = el("input", { type: "text", maxlength: "80", value: (S.build && S.build.name) || "", "aria-label": "Program name" });
   const num = el("input", { type: "number", min: "1", max: "9999", placeholder: "next free", "aria-label": "Program number" });
   const out = el("div", { id: "save-out" });
-  const save = button("Save draft", (e, b) => doSave(b, name.value, num.value), { kind: "primary", disabled: !can("engineer"), why: needRole("engineer") });
+  // QA4 (QA4-C p6): an emptied name went in as "" and the server saved its own default without a word; put the
+  // default back in the box so the user sees the name it is saved under
+  const save = button("Save draft", (e, b) => {
+    if (!name.value.trim() && S.build && S.build.name) { name.value = S.build.name; toast("No name typed: saved as '" + S.build.name + "'", "info"); }
+    return doSave(b, name.value.trim(), num.value);
+  }, { kind: "primary", disabled: !can("engineer"), why: needRole("engineer") });
   mount(panel, el("div", { class: "ap-card" }, el("h2", {}, "6  Save draft"),
     el("p", { class: "ap-note" }, "Saved as a DRAFT: nothing is approved or activated. Open it in Program Studio, or try it once now in Test mode."),
     el("label", { class: "ap-field" }, "Name", name), el("label", { class: "ap-field" }, "Number", num),

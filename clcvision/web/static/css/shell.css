@@ -126,6 +126,9 @@ dialog .dlg-foot { display: flex; gap: 8px; justify-content: flex-end; padding: 
 .thumb .tact .btn { padding: 2px 8px; font-size: 12px; }
 
 /* PLC */
+/* QA4: at 1366 the Outputs card ran 216 px off the window (grid columns grew to their longest bit / decoded text) */
+.page-plc .grid-2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.page-plc .grid-2 > * { min-width: 0; }
 .bits { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 4px 12px; }
 .bit { display: flex; gap: 8px; align-items: center; font-size: 13px; padding: 3px 0; }
 .bit .addr { color: var(--faint); font-family: var(--mono); font-size: 11px; margin-left: auto; }
