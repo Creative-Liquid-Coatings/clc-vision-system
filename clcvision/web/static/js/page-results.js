@@ -3,7 +3,7 @@
 // range and a text search; a click opens a large viewer with the overlays and the tool result list (T001 ...), Left /
 // Right step through the pictures (across pages), and the picture downloads as stored (PNG) or with the overlay (JPEG).
 // The list view keeps the old table; Export CSV exports the same filter. Read-only: only GET endpoints are used.
-import { el, api, badge, fmtTime, fmtNum, fmtSig, TOTAL_STATUS, statusClass, pad3, progNo } from "/static/js/common.js";
+import { el, api, badge, fmtTime, fmtNum, fmtSig, TOTAL_STATUS, statusClass, pad3, progNo, whyLabel } from "/static/js/common.js";
 import { empty, errorBox, mount, table, loading, limitsText, dialog } from "/static/js/ui.js";
 import { zoomViewer } from "/static/js/overlay.js";
 
@@ -138,7 +138,7 @@ function thumb(r, i) {
 
 const columns = [
   { label: "#", cls: "num", render: (r) => el("a", { href: "/results/" + r.id, onclick: (e) => e.stopPropagation() }, r.id) },
-  { label: "", cls: "nowrap", render: (r) => r.total_name && r.total_name !== "OK" ? el("a", { href: "/why/" + r.id, class: "small", title: "Why it failed", onclick: (e) => e.stopPropagation() }, "why?") : "" },
+  { label: "", cls: "nowrap", render: (r) => r.total_name && r.total_name !== "OK" ? el("a", { href: "/why/" + r.id, class: "small", title: whyLabel(r.total_name), onclick: (e) => e.stopPropagation() }, "why?") : "" },
   { label: "Time", cls: "nowrap", render: (r) => fmtTime(r.started_at) },
   { label: "Program", cls: "nowrap", render: (r) => el("span", {}, progNo(r.program_number) + " rev " + r.program_revision, el("div", { class: "hash" }, fmtSig(r.program_signature))) },
   { label: "Part", cls: "num", render: (r) => r.part_seq },
@@ -291,7 +291,7 @@ function renderBar(d) {
     img ? el("a", { class: "btn", href: img.image_url, download: base + ".png", id: "hv-dl", title: "The picture exactly as stored (PNG)" }, "Download image") : null,
     img ? el("a", { class: "btn", href: img.overlay_url, download: base + "-overlay.jpg", title: "The picture with the tool windows drawn in (JPEG)" }, "With overlay") : null,
     el("a", { class: "btn", href: "/results/" + d.id, title: "Full evidence record: traceability, timings" }, "Record"),
-    d.total_name !== "OK" ? el("a", { class: "btn", href: "/why/" + d.id }, "Why it failed") : null);
+    d.total_name !== "OK" ? el("a", { class: "btn", href: "/why/" + d.id }, whyLabel(d.total_name)) : null);
 }
 
 function renderSide(d) {

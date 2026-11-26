@@ -62,10 +62,10 @@ def test_scan_errors_and_roles(env):
     ctx, client, image_id, _, d = env
     assert client.get("/api/scan/s20200101-000000-abcdef").status_code == 404
     assert client.get("/api/scan/..%2Fsecrets/overlay.png").status_code == 404
-    assert client.post("/api/scan", json={}).status_code == 409
-    assert client.post("/api/scan", json={"image_ids": ["nope"]}).status_code == 409
+    assert client.post("/api/scan", json={}).status_code == 422
+    assert client.post("/api/scan", json={"image_ids": ["nope"]}).status_code == 404
     r = client.post("/api/scan", json={"image_ids": [image_id], "region": {"x": 0, "y": 0, "w": 5, "h": 5}})
-    assert r.status_code == 409 and code_of(r) == "bad-scan"
+    assert r.status_code == 422 and code_of(r) == "bad-scan"
     op = _client(ctx, "operator", "o.p")
     assert op.post("/api/scan", json={"image_ids": [image_id]}).status_code in (403, 409)
     assert op.get(f"/api/scan/{d['scan_id']}/overlay.png").status_code in (403, 409)
@@ -116,7 +116,7 @@ def test_scan_apply_to_studio_draft(env):
     added = out["report"]["added"]
     assert added[0] == "locator" and len(added) == 3 and "templates" in prog.resources
     assert all(prog.tool(i).fixture == "locator" for i in added[1:])
-    assert client.post(f"/api/scan/{d['scan_id']}/apply", json={"program": base, "selected": []}).status_code == 409
+    assert client.post(f"/api/scan/{d['scan_id']}/apply", json={"program": base, "selected": []}).status_code == 422
 
 
 def test_rebuild_an_existing_number_as_a_new_revision(env):

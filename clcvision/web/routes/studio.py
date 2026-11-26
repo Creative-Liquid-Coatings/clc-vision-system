@@ -649,9 +649,9 @@ def studio_page(request: Request, number: int, rev: int | None = None):
     except ServiceError as exc:
         error = exc.to_dict()
     boot = _boot(request, mode="edit", number=number, revision=revision, error=error)
-    resp = render(request, "studio.html", page="programs", boot=boot, studio_title=f"Program {number}")
+    resp = render(request, "studio.html", page="programs", boot=boot, studio_title=f"No.{number:03d}")
     if error:
-        resp.status_code = 404 if error["error"] == "not-found" else 409
+        resp.status_code = 404 if error["error"] == "not-found" else 409   # (TIDYA: page title No.012, QA1 #18)
     return resp
 
 

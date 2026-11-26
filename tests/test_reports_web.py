@@ -16,7 +16,9 @@ from fastapi.testclient import TestClient
 from clcvision.model.status import TotalStatus
 from clcvision.reports import ReportService, export, get_reports
 from clcvision.reports.shifts import ShiftConfig
+from clcvision.runtime.services import ServiceError
 from clcvision.web.app import create_app
+from clcvision.web.routes._common import refusal_status
 from clcvision.web.fakes import build_fake_context
 from tests.test_reports_core import ind_config, local, make_ctx, result, seed
 
@@ -39,7 +41,8 @@ def as_user(client: TestClient, name: str, role: str) -> TestClient:
 
 
 def refused(r, code: str) -> dict:
-    assert r.status_code == 409, r.text
+    # TIDYA: 403 role / 422 input / 404 missing / 409 state (routes/_common.refusal_status)
+    assert r.status_code == refusal_status(ServiceError(code, "")), r.text
     body = r.json()
     assert body["error"] == code and body["message"] and "action" in body
     return body

@@ -319,6 +319,10 @@ def station_view(raw: Any) -> dict[str, Any]:
     if view["cycle_ms"].get("last") is None and isinstance(last.get("cycle_ms"), (int, float)) \
             and not isinstance(last.get("cycle_ms"), bool):
         view["cycle_ms"]["last"] = float(last["cycle_ms"])
+    # QA3-B #27: the real runtime sends last_result (with its inspection_id) but no last_result_id
+    if view.get("last_result_id") is None and isinstance(last.get("inspection_id"), int) \
+            and not isinstance(last.get("inspection_id"), bool):
+        view["last_result_id"] = int(last["inspection_id"])
     return view
 
 

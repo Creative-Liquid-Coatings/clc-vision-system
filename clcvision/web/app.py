@@ -1,7 +1,8 @@
 """FastAPI application factory for the CLC Vision web UI and JSON API (lane N4a).
 
 create_app(ctx) wires static files, every router in clcvision/web/routes (auto-discovered), error handlers that turn
-ServiceError into 409 JSON (so the browser can show the corrective action), the shell endpoints (/, /api/health,
+ServiceError into {error, message, action} JSON (so the browser can show the corrective action; status 403 / 404 / 422 /
+409 by kind of refusal, routes/_common.refusal_status), the shell endpoints (/, /api/health,
 /api/me) and the live event stream /api/events (Server-Sent Events: station status + new results).
 
 serve() runs the app under uvicorn with a shutdown hook that ends the event streams first: uvicorn waits for open
@@ -39,7 +40,7 @@ from ..model.results import InspectionResult
 from ..runtime.services import AppContext, ServiceError
 from . import routes as routes_pkg
 from .deps import ROLES, USER_COOKIE, WEB_DIR, current_user, get_ctx, render
-from .routes._common import capabilities, capabilities_for, clean_text, station_id
+from .routes._common import capabilities, capabilities_for, clean_text, refusal_status, station_id
 from .routes._views import jsonable, result_summary, station_view
 
 log = logging.getLogger("clcvision.web")
@@ -123,7 +124,7 @@ def _include_routers(app: FastAPI) -> list[dict[str, str]]:
 def _install_error_handlers(app: FastAPI) -> None:
     async def service_error(request: Request, exc: Exception) -> JSONResponse:
         assert isinstance(exc, ServiceError)
-        return JSONResponse(exc.to_dict(), status_code=409)
+        return JSONResponse(exc.to_dict(), status_code=refusal_status(exc))
 
     async def http_error(request: Request, exc: Exception) -> Any:
         assert isinstance(exc, StarletteHTTPException)

@@ -1,4 +1,4 @@
-"""JSON API of lane N4a against the fake context: happy paths, refusals (409), role gating and error handlers."""
+"""JSON API of lane N4a against the fake context: happy paths, refusals (403 / 404 / 422 / 409), role gating and error handlers."""
 from __future__ import annotations
 
 import csv
@@ -11,7 +11,9 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+from clcvision.runtime.services import ServiceError
 from clcvision.web.app import create_app
+from clcvision.web.routes._common import refusal_status
 from clcvision.web.fakes import build_fake_context
 
 LAST_ID = 10042          # newest seeded result (NG, clip 1 missing)
@@ -33,7 +35,8 @@ def as_user(client: TestClient, name: str, role: str) -> TestClient:
 
 
 def refused(r, code: str) -> dict:
-    assert r.status_code == 409, r.text
+    # TIDYA: 403 role / 422 input / 404 missing / 409 state (routes/_common.refusal_status)
+    assert r.status_code == refusal_status(ServiceError(code, "")), r.text
     body = r.json()
     assert body["error"] == code and body["message"] and "action" in body
     return body
@@ -167,7 +170,7 @@ def test_camera_mutations_and_gating(client: TestClient) -> None:
 
 
 def test_snapshot_and_profile(client: TestClient) -> None:
-    assert client.get("/api/cameras/snapshot/40123456.jpg").status_code == 409                # operator
+    assert client.get("/api/cameras/snapshot/40123456.jpg").status_code == 403                # operator
     as_user(client, "t", "technician")
     r = client.get("/api/cameras/snapshot/40123456.jpg")
     assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg" and r.headers["x-frame-status"] == "OK"

@@ -147,12 +147,21 @@ function jobsCard(h) {
   ], h.jobs || [], { empty: empty("No background jobs.") }));
 }
 
+// Lane TIDYA (QA3-B, Health): a log line such as "camera lost {'serial': 'UVC-1', 'reason': 'unplugged'}" showed the raw
+// Python dict: show its fields as words ("serial UVC-1, reason unplugged"). The log file itself is unchanged.
+export function plainLogMessage(msg) {
+  return String(msg || "").replace(/\{((?:\s*'[^']*'\s*:\s*(?:'[^']*'|[^,{}]*)\s*,?)+)\}/g, (m, body) => {
+    const parts = [...body.matchAll(/'([^']*)'\s*:\s*('([^']*)'|[^,{}]*)/g)].map((x) => x[1].replace(/_/g, " ") + " " + (x[3] !== undefined ? x[3] : x[2].trim()));
+    return parts.length ? parts.join(", ") : m;
+  });
+}
+
 function errorsCard(h) {
   return card("Last errors in the log", el("div", { class: "hl-err" }, table([
     { label: "Time", cls: "nowrap", render: (e) => fmtTime(e.time) },
     { label: "Level", render: (e) => e.level },
     { label: "Where", render: (e) => (e.logger || "").replace(/^clcvision\./, "") },
-    { label: "Message", cls: "msg wrap", render: (e) => e.message },
+    { label: "Message", cls: "msg wrap", render: (e) => plainLogMessage(e.message) },
   ], h.errors_log || [], { empty: empty("No warnings or errors logged.", "The log files are in the data folder, logs\\clcvision.log.") })));
 }
 

@@ -43,7 +43,7 @@ def test_shared_catalogue_starts_with_the_nine_paints_and_teaches_from_a_patch(t
 def test_catalogue_edits_are_validated_and_need_an_engineer(tmp_path):
     client = client_for(tmp_path)
     bad = client.put("/api/paints", json={"entries": [{"name": "A"}]})
-    assert bad.status_code == 409 and "invalid" in bad.text
+    assert bad.status_code == 422 and "invalid" in bad.text
     good = client.put("/api/paints", json={"entries": [{"name": "Bare plastic", "kind": "substrate",
                                                          "refs": [[30, 0, 0]]}]})
     assert good.status_code == 200 and client.get("/api/paints").json()["catalogue"]["entries"][0]["kind"] == \
@@ -53,5 +53,5 @@ def test_catalogue_edits_are_validated_and_need_an_engineer(tmp_path):
     assert blown.status_code == 409 and "usable pixels" in blown.text
     operator = client_for(tmp_path, role="operator")
     refused = operator.put("/api/paints", json={"entries": []})
-    assert refused.status_code == 409 and "cannot do this" in refused.text                 # ServiceError forbidden
+    assert refused.status_code == 403 and "cannot do this" in refused.text                 # ServiceError forbidden
     assert client.get("/api/paints").json()["catalogue"]["entries"][0]["name"] == "Bare plastic"

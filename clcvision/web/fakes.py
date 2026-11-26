@@ -645,6 +645,19 @@ class FakeLibrary:
             self._items[image_id]["label"] = label
             return dict(self._items[image_id])
 
+    def delete(self, image_id: str, user: str) -> dict[str, Any]:
+        """Same contract as library.service.ImageLibraryImpl.delete (read-only kinds refused)."""
+        with self._lock:
+            item = self.get(image_id)
+            label, kind = self._cols.get(item["collection"], (item["collection"], "upload"))
+            if kind in ("legacy", "evidence", "challenge"):
+                raise ServiceError("read-only", f"'{label}' is a read-only collection: its pictures cannot be deleted.",
+                                   "Leave the picture as it is; clear its label if it should not be used.")
+            self._items.pop(image_id)
+            self._arrays.pop(image_id, None)
+            self._render.pop(image_id, None)
+            return {"id": image_id, "collection": item["collection"], "filename": item["filename"], "kept_at": ""}
+
 
 # ------------------------------------------------------------------ station
 class FakeStation:

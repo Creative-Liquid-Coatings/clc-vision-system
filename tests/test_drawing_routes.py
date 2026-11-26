@@ -74,9 +74,9 @@ def test_upload_list_preview_delete_and_roles(app_ctx):
 def test_refused_files_say_what_to_do(app_ctx):
     client, _ctx = app_ctx
     r = upload(client, "drawing.pdf", b"%PDF-1.4 xxx")
-    assert r.status_code == 409 and "PDF" in r.json()["message"] and "DXF" in r.json()["action"]
+    assert r.status_code == 422 and "PDF" in r.json()["message"] and "DXF" in r.json()["action"]
     r = upload(client, "x.dxf", b"0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n")
-    assert r.status_code == 409 and r.json()["action"]
+    assert r.status_code == 422 and r.json()["action"]
     assert client.get("/api/drawings").json()["items"] == []
 
 
@@ -100,7 +100,7 @@ def test_compare_job_writes_artifacts(app_ctx):
     bad = client.post("/api/inspect/compare", json={**body, "drawing_id": "d20990101-000000-000000"}, headers=TECH)
     assert bad.status_code == 404
     poly = client.post("/api/inspect/compare", json={**body, "polygon": [[1, 2]]}, headers=TECH)
-    assert poly.status_code == 409
+    assert poly.status_code == 422
 
 
 def test_compare_job_failure_has_an_action(app_ctx):
@@ -125,7 +125,7 @@ def test_measured_drawing_exports(app_ctx):
     area = "100,60;700,60;700,540;100,540"
     ma = client.get(f"/api/inspect/captures/{cid}/measured.json", params={"area": area}).json()
     assert ma["region"] == [[100, 60], [700, 60], [700, 540], [100, 540]] and len(ma["holes"]) == 2
-    assert client.get(f"/api/inspect/captures/{cid}/measured.dxf", params={"area": "1,2;3"}).status_code == 409
+    assert client.get(f"/api/inspect/captures/{cid}/measured.dxf", params={"area": "1,2;3"}).status_code == 422
     # a part map, when present, is the source (and a newer part map refreshes the cached drawing)
     cap = get_captures(ctx)
     pm = {"version": 1, "outline": [[100, 100], [500, 100], [500, 400], [100, 400]], "features": [], "px_per_mm": 4.0}
@@ -150,7 +150,7 @@ def test_cad_library_import_and_step_refusal(app_ctx, tmp_path, monkeypatch):
     assert client.post("/api/drawings/import-cad", json={"part_number": "BRK-1"}, headers=TECH).status_code in (403, 409)
     r = client.post("/api/drawings/import-cad", json={"part_number": "BRK-1"}, headers=ENG)
     assert r.status_code == 200 and r.json()["format"] == "cad3d" and r.json()["hand"] == "LH"
-    assert client.post("/api/drawings/import-cad", json={"part_number": "NOPE"}, headers=ENG).status_code == 409
+    assert client.post("/api/drawings/import-cad", json={"part_number": "NOPE"}, headers=ENG).status_code == 422
     multi = client.post("/api/drawings", headers=ENG, files=[("file", ("BRK-1.npz", raw, "application/octet-stream")),
                                                              ("file", ("BRK-1.json", meta, "application/json"))])
     assert multi.status_code == 200 and multi.json()["part_number"] == "BRK-1"
@@ -161,7 +161,7 @@ def test_cad_library_import_and_step_refusal(app_ctx, tmp_path, monkeypatch):
     assert r.status_code == 404                           # the capture is checked first
     cid = get_captures(_ctx).create(np.full((60, 80, 3), 9, np.uint8))["id"]
     r = client.post("/api/inspect/compare", json={"capture_id": cid, "drawing_id": step.json()["id"]}, headers=TECH)
-    assert r.status_code == 409 and ".npz" in r.json()["action"]
+    assert r.status_code == 422 and ".npz" in r.json()["action"]
 
 
 def test_page_and_menu(app_ctx):
@@ -170,7 +170,7 @@ def test_page_and_menu(app_ctx):
     assert page.status_code == 200 and "page-drawings.js" in page.text and "drawings.css" in page.text
     assert 'href="/drawings"' in page.text
     tech = client.get("/run", headers=TECH).text
-    assert 'href="/drawings"' not in tech                  # the menu entry is for engineers and above
+    assert 'href="/drawings"' in tech                      # TIDYA (QA2 #20): technicians may compare, so they see the menu entry
     assert 'href="/drawings"' in client.get("/run", headers={"Cookie": "clcv_user=Al%7Cadmin"}).text
     js = (client.get("/static/js/page-drawings.js")).text
     assert "`" not in js and "/api/inspect/compare" in js

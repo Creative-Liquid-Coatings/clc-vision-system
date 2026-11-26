@@ -313,8 +313,8 @@ def test_link_routes_save_list_and_roles(env) -> None:
     assert next(x for x in info["cameras"] if x["serial"] == SER)["moves"] == synth
     # a USB link needs a USB camera; VISCA needs a port
     bad = c.post(f"/api/ptz/{SER}/link", json={"picture": synth, "via": "dshow", "controls": SER})
-    assert bad.status_code == 409 and "USB" in bad.text
-    assert c.post(f"/api/ptz/{SER}/link", json={"via": "visca", "port": "nope"}).status_code == 409
+    assert bad.status_code == 422 and "USB" in bad.text
+    assert c.post(f"/api/ptz/{SER}/link", json={"via": "visca", "port": "nope"}).status_code == 422
     # removing: "own controls"
     r = c.post(f"/api/ptz/{SER}/link", json={"picture": synth, "via": "own"})
     assert r.status_code == 200 and r.json()["link"] is None and synth not in split.load_links(_folder(env))

@@ -75,7 +75,7 @@ def test_roles(env) -> None:
     assert r.status_code == 200 and r.json()["pose"]["pan"] == 5
     assert forbidden(c.post(f"/api/ptz/{SER}/calibrate", json={"levels": 2}))
     r = c.post(f"/api/ptz/{SER}/move", json={})
-    assert r.status_code == 409 and r.json()["error"] == "bad-move"
+    assert r.status_code == 422 and r.json()["error"] == "bad-move"
 
 
 def test_relative_move_aim_and_capture_with_pose(env) -> None:
@@ -182,9 +182,9 @@ def test_fixed_camera_scour_and_bad_requests(env) -> None:
     meta = get_captures(env.ctx).meta(job.result["capture_id"])
     assert meta["kind"] == "mosaic" and meta["extra"]["flags"] == ["no zoom on this camera"]
     r = c.post("/api/inspect/scour", json={**body, "polygon": [[1, 1], [2, 2]]})
-    assert r.status_code == 409 and r.json()["error"] == "bad-polygon"
+    assert r.status_code == 422 and r.json()["error"] == "bad-polygon"
     r = c.post("/api/inspect/scour", json={**body, "focus": "magic"})
-    assert r.status_code == 409
+    assert r.status_code == 422
     r = c.post("/api/inspect/scour", json={**body, "capture_id": "c-missing"})
     assert r.status_code == 404
     # a picture that does not know its pose cannot drive a PTZ scour

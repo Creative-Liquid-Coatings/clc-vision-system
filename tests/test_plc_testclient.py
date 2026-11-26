@@ -124,4 +124,4 @@ def test_virtual_action_alias_reaches_the_runtime_name(web):
     assert client.post("/api/plc/virtual", json={"action": "load_program", "params": {"number": 3}}).status_code == 200
     assert calls == [("load_program", 3), ("load", 3)]
     r = client.post("/api/plc/virtual", json={"action": "nope_action"})
-    assert r.status_code == 409 and calls[-1] == ("nope_action", None) and len(calls) == 3      # no alias, no retry
+    assert r.status_code == 422 and calls[-1] == ("nope_action", None) and len(calls) == 3      # no alias, no retry
