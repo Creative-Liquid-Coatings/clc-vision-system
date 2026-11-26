@@ -414,20 +414,20 @@ def judged(out: dict[str, Any]) -> dict[str, np.ndarray]:
 
 # ---------------------------------------------------------------------------------------------------- tests
 def test_without_the_wait_a_late_camera_gives_a_close_up_made_before_its_own_exposure(rig):
-    """Control: a camera that applies a write 40 frames (1.3 s) late, longer than the move's own settle - the old
-    order (still picture = the shot) hands over a close-up made with the old exposure."""
-    rig.cap.delay = 40
+    """Control: a camera that applies a write 90 frames (3 s) late, longer than the whole shot - without the wait
+    (lane PIN2's aim: the still picture is the shot) the close-up handed over was made with the old exposure."""
+    rig.cap.delay = 90
     rig.st._aim._settle_imaging = lambda role, shot: None          # lane PIN2's aim: no imaging wait
     prog = program(rig.cam, rig.optics, {"ExposureAuto": "Off", "ExposureTime": 31250.0}, sticker=False)
     trigger(rig.st, prog)
     v0 = rig.world.version
     out = trigger(rig.st, prog)
     lab = judged(out)["label"]
-    assert rig.world.states[version_of(lab)]["ExposureTime"] == -6, "the stale close-up must show the old exposure"
-    assert rig.world.version > v0
+    assert rig.world.version > v0                            # the shot wrote its exposure in this trigger ...
+    assert version_of(lab) <= v0, "... and the close-up handed over was made before that write"
 
 
-@pytest.mark.parametrize("delay", [4, 40])
+@pytest.mark.parametrize("delay", [4, 30])
 def test_an_aimed_shot_with_its_own_exposure_is_judged_on_a_picture_made_with_it(rig, delay):
     rig.cap.delay = delay
     normal = program(rig.cam, rig.optics, number=101)
@@ -454,10 +454,10 @@ def test_an_aimed_shot_with_its_own_exposure_is_judged_on_a_picture_made_with_it
           f"ratio {ratio:.3f}")
 
 
-def test_a_write_applied_while_the_head_starts_turning_is_written_again_and_judged_right(monkeypatch):
-    """A head that starts turning within the frames the camera needs to apply the exposure (PTZ delay 0.1 s; the live
-    HD Camera's is 0.854 s): no two frames of one view show the change. Never judged on a guess - the shot writes it
-    again once at the target (proof via the previous value) and is judged with it: slower, never wrong."""
+def test_a_head_that_starts_at_once_still_gets_a_close_up_made_with_its_setting_without_a_retry(monkeypatch):
+    """A head that starts turning sooner than the camera applies an exposure (PTZ delay 0.1 s, as the live HD Camera
+    through the station's picture path, lane PTZ2): a change written WITH the move could not be seen. The shot writes
+    its own settings first, on the still view (seen there in a few frames), then moves - no retry, judged with it."""
     r = _rig(monkeypatch, latency=0.1)
     try:
         normal = program(r.cam, r.optics, number=101, sticker=False)
@@ -468,9 +468,15 @@ def test_a_write_applied_while_the_head_starts_turning_is_written_again_and_judg
         lab = judged(out)["label"]
         assert r.world.states[version_of(lab)]["ExposureTime"] == -5
         assert mean(lab) / mean(ref["label"]) == pytest.approx(math.sqrt(2.0), rel=0.12)
-        assert out["timings"]["aim_label_imaging"] < 3500.0
-        print(f"head turning at once: label imaging {out['timings']['aim_label_imaging']} ms "
-              f"({r.st._aim.last['label'].imaging_note})")
+        shot = r.st._aim.last["label"]
+        assert out["timings"]["aim_label_imaging"] < 800.0 and "written again" not in shot.imaging_note, shot
+        # the overview's exposure went back the same way before the return home: the next overview needs no wait
+        assert out["timings"]["aim_home_imaging"] < 800.0 and "back in the picture" in shot.home_imaging_note
+        nxt = trigger(r.st, normal)
+        assert "settings_settle" not in nxt["timings"]
+        assert r.world.states[version_of(judged(nxt)["main"])]["ExposureTime"] == -6
+        print(f"head turning at once: label imaging {out['timings']['aim_label_imaging']} ms, home imaging "
+              f"{out['timings']['aim_home_imaging']} ms ({shot.imaging_note}; {shot.home_imaging_note})")
     finally:
         r.h.close()
         dshow.forget()
@@ -677,3 +683,42 @@ def test_a_triggered_camera_without_a_stream_is_not_waited_for_on_the_aim_path(r
     st2 = _station(none)
     out2 = trigger(st2, prog)
     assert "label" in judged(out2) and not [k for k in out2["timings"] if k.endswith("_imaging")]
+
+
+def test_the_fleet_writes_again_under_the_cameras_lock_and_never_for_handles_without_it(tmp_path):
+    """fleet.resettle_imaging: None when the camera is not open or its handle has none (GigE Vision, simulator);
+    otherwise the handle's, with the fleet's per-camera lock around its writes."""
+    from tests.test_fix_fleet import CtlDriver, CtlHandle, free_main, profile
+    from tests.test_fleet_service import STATION, make
+
+    class StreamHandle(CtlHandle):
+        seen: list[Any] = []
+
+        def resettle_imaging(self, budget_s=uvc.SETTLE_BUDGET_S, guard=None):
+            with guard():
+                StreamHandle.seen.append(budget_s)
+            return {"settled": True, "retry": "written again", "budget": budget_s}
+
+    class StreamDriver(CtlDriver):
+        handle_cls = CtlHandle
+
+        def open(self, serial):
+            self.opens += 1
+            return self.handle_cls(self, self.identity(serial))
+
+    drv = StreamDriver()
+    fleet, _, _, _ = make(tmp_path, drv)
+    try:
+        fleet.discover()
+        free_main(fleet)
+        fleet.bind(STATION, "main", "CAM-A", "eng")
+        assert fleet.resettle_imaging(STATION, "main") is None            # not open
+        fleet.apply_profile(STATION, "main", profile({"Gain": 2.0}))
+        assert fleet.resettle_imaging(STATION, "main") is None            # a handle without it
+        fleet.close_all()
+        drv.handle_cls = StreamHandle
+        fleet.apply_profile(STATION, "main", profile({"Gain": 2.0}))
+        got = fleet.resettle_imaging(STATION, "main", 0.5)
+        assert got["settled"] and got["budget"] == 0.5 and StreamHandle.seen == [0.5]
+    finally:
+        fleet.close_all()

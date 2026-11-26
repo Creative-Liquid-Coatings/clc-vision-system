@@ -1131,6 +1131,8 @@ class StationServiceImpl:
                     run.timings[f"aim_{role}_lens"] = float(shot.lens_ms)
                 if shot.imaging_ms is not None:      # lane PIN3: waited for this shot's own picture settings
                     run.timings[f"aim_{role}_imaging"] = float(shot.imaging_ms)
+                if shot.home_imaging_ms is not None:  # ... and for the overview's, written back before going home
+                    run.timings["aim_home_imaging"] = float(shot.home_imaging_ms)
                 if shot.home_error:
                     self.__dict__.setdefault("_profile_keys", {}).pop(aim.camera_role, None)
                     log.warning("role %s did not return cleanly after the aimed shot: %s", aim.camera_role,
