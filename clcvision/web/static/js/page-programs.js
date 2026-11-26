@@ -2,7 +2,7 @@
 // controller-style pass (lane SETUP, 2026-11-25): a controller-style program list - No.000 numbers, name, state chip (with the
 // ACTIVE / TRIAL marker), revision, last change, checks, signature, one main action + More (night-2 behaviour kept).
 import { el, api, fmtTime, fmtSig, progRev } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, table, button, act, helpTipRight, menuButton } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, table, button, act, helpTipRight, menuButton, confirmBox } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 let items = [];
@@ -42,7 +42,8 @@ function actions(p, withRevs) {
 }
 
 async function trial(p, b) {
-  if (!confirm("Trial program " + progRev(p.number, p.revision) + " (" + p.state + ") on this station?\nThe station must be in Test mode. Results are flagged TEST and never release a part; production still needs the approved revision.")) return;
+  // QA4 (QA4-B p2): the app's own confirm box, not the browser's grey one
+  if (!(await confirmBox("Trial on the station", "Trial program " + progRev(p.number, p.revision) + " (" + p.state + ") on this station? The station must be in Test mode. Results are flagged TEST and never release a part; production still needs the approved revision.", "Start the trial"))) return;
   if (await act(b, () => api("POST", "/api/station/trial", { number: p.number, revision: p.revision }), "Trial started: " + progRev(p.number, p.revision) + " - see the Run page")) load();
 }
 
@@ -102,12 +103,12 @@ async function toggle(number, b) {
 }
 
 async function approve(p, b) {
-  if (!confirm("Approve program " + progRev(p.number, p.revision) + " (" + p.name + ")?\nSignature " + fmtSig(p.signature) + ". Your name is recorded as approver.")) return;
+  if (!(await confirmBox("Approve program", "Approve program " + progRev(p.number, p.revision) + " (" + p.name + ")? Signature " + fmtSig(p.signature) + ". Your name is recorded as approver.", "Approve"))) return;
   if (await act(b, () => api("POST", "/api/programs/" + p.number + "/" + p.revision + "/approve"), "Approved " + progRev(p.number, p.revision))) load();
 }
 
 async function activate(p, b) {
-  if (!confirm("Activate program " + progRev(p.number, p.revision) + " on this station?\nProduction stops until the challenge parts pass (program change).")) return;
+  if (!(await confirmBox("Activate program", "Activate program " + progRev(p.number, p.revision) + " on this station? Production stops until the challenge parts pass (program change).", "Activate"))) return;
   if (await act(b, () => api("POST", "/api/programs/" + p.number + "/" + p.revision + "/activate"), "Activated " + progRev(p.number, p.revision))) load();
 }
 

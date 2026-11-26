@@ -125,3 +125,55 @@ def test_wizard_next_row_sticks_in_view_at_1366():
     css = src("css/auto-program.css")
     assert ".ap-panel div:not(.ap-card) > .ap-row:last-child:has(> .btn.primary) { position: sticky; bottom: 0;" in css
     assert ".ap-sites .btn { white-space: nowrap; }" in css
+
+
+# ---------------------------------------------------------------- audit filters + CSV (QA4-B m3)
+def _audit_client():
+    from urllib.parse import quote
+
+    from fastapi.testclient import TestClient
+
+    from clcvision.web.app import create_app
+    from clcvision.web.fakes import build_fake_context
+    ctx = build_fake_context()
+    client = TestClient(create_app(ctx, version="test"))
+    return ctx, client, lambda name, role: client.cookies.set("clcv_user", quote(f"{name}|{role}", safe=""))
+
+
+def test_audit_filters_by_user_event_and_days_and_downloads_csv():
+    ctx, client, as_user = _audit_client()
+    as_user("q.patel", "quality")
+    ctx.audit.log("program.qa4_probe", "qa4.user", {"number": 7})
+    allv = client.get("/api/audit").json()["events"]
+    assert any(e["user"] == "qa4.user" for e in allv)
+    mine = client.get("/api/audit", params={"user": "qa4.user"}).json()
+    assert mine["events"] and all(e["user"] == "qa4.user" for e in mine["events"]) and mine["filters"]["user"] == "qa4.user"
+    kind = client.get("/api/audit", params={"event": "program."}).json()["events"]
+    assert kind and all(e["event"].startswith("program.") for e in kind)
+    none = client.get("/api/audit", params={"since": "2999-01-01"}).json()["events"]
+    assert none == []
+    bad = client.get("/api/audit", params={"since": "yesterday"})
+    assert bad.status_code == 409 and "2026-11-26" in bad.json()["message"] and bad.json()["action"]
+    r = client.get("/api/audit/export.csv", params={"user": "qa4.user"})
+    assert r.status_code == 200 and r.headers["content-type"].startswith("text/csv")
+    assert 'filename="audit-qa4.user.csv"' in r.headers["content-disposition"]
+    text = r.content.decode("utf-8-sig")
+    assert text.splitlines()[0] == "id,time,event,user,details,hash" and "program.qa4_probe" in text
+
+
+def test_audit_csv_is_for_quality_and_admin_only():
+    _, client, as_user = _audit_client()
+    as_user("e", "engineer")
+    assert client.get("/api/audit/export.csv").status_code == 409
+
+
+def test_audit_page_has_filters_and_download():
+    js = src("js/page-audit.js")
+    assert 'sel("User", "user"' in js and 'sel("Event", "event"' in js and 'day("From", "from"), day("To", "to")' in js
+    assert '"/api/audit/export.csv"' in js and "Download CSV" in js
+
+
+def test_programs_and_challenge_use_the_apps_confirm_box():
+    for f in ("js/page-programs.js", "js/page-challenge.js"):
+        js = src(f)
+        assert "if (!confirm(" not in js and "await confirmBox(" in js
