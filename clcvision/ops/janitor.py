@@ -177,12 +177,14 @@ class RetentionJanitor:
         self.running = False
 
     # ------------------------------------------------------------------ one pass
-    def run_once(self, trigger: str = "hourly") -> dict[str, Any]:
+    def run_once(self, trigger: str = "hourly", user: str | None = None) -> dict[str, Any]:
+        """One clean-up pass. user: the person who pressed "Clean up now" (audited as that user); None = the
+        hourly timer (audited as "system")."""
         if not self._run_lock.acquire(blocking=False):
             return {**self.last, "skipped": "a clean-up is already running"}
         self.running = True
         try:
-            return self._run(trigger)
+            return self._run(trigger, user)
         finally:
             self.running = False
             self._run_lock.release()
@@ -217,7 +219,7 @@ class RetentionJanitor:
                 raise Busy()
             time.sleep(0.1)
 
-    def _run(self, trigger: str) -> dict[str, Any]:
+    def _run(self, trigger: str, user: str | None = None) -> dict[str, Any]:
         t0 = time.monotonic()
         s = self._settings()
         today = self._today()
@@ -331,7 +333,7 @@ class RetentionJanitor:
                      summary["removed_results"], summary["freed_mb"])
             if self._audit is not None:
                 try:
-                    self._audit.log("evidence.retention", "system", summary)
+                    self._audit.log("evidence.retention", user or "system", summary)
                 except Exception:
                     log.exception("picture retention: audit entry failed")
         return summary

@@ -5,6 +5,7 @@ import contextlib
 import datetime as dt
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -37,6 +38,7 @@ class OpsServices:
         self._pics_lock = threading.Lock()
         self.server: Any = None                  # the uvicorn server when started by clcvision.ops.serve
         self.restart_requested: str | None = None
+        self.restart_by: str | None = None       # "watchdog" (exit 3) or "itself" (no watchdog: a new server process)
         self.started = False
 
     # ------------------------------------------------------------------ settings
@@ -103,7 +105,7 @@ class OpsServices:
 
     # ------------------------------------------------------------------ retention
     def run_janitor(self, user: str) -> dict[str, Any]:
-        summary = self.janitor.run_once("manual")
+        summary = self.janitor.run_once("manual", user=user)     # audited as the person who pressed it
         with self._pics_lock:
             self._pics = None
         if not summary.get("removed_results"):
@@ -228,12 +230,17 @@ class OpsServices:
 
     # ------------------------------------------------------------------ restart
     def request_restart(self, why: str) -> bool:
-        """Ask the server to stop with exit code 3; the watchdog starts it again at once. False when this server
-        was not started by clcvision.ops.serve (development): the caller tells the user to restart."""
+        """Ask the server to stop for a restart. Under the watchdog (CLCV_SUPERVISED) it exits with code 3 and the
+        watchdog starts it again at once; without the watchdog (start.ps1 -NoSupervisor, python -m clcvision serve)
+        clcvision.ops.serve starts a new server process itself once this one has closed the port, cameras and
+        database (relaunch_command). False when this server was not started by clcvision.ops.serve (tests, a
+        bare create_app): the caller tells the user exactly how to restart."""
         if self.server is None:
             return False
         self.restart_requested = why
-        log.warning("restart requested: %s", why)
+        self.restart_by = "watchdog" if os.environ.get("CLCV_SUPERVISED") else "itself"
+        log.warning("restart requested (%s): %s", "by the watchdog" if self.restart_by == "watchdog"
+                    else "no watchdog - the server starts itself again", why)
 
         def later() -> None:
             time.sleep(1.5)                      # let the HTTP answer reach the browser first

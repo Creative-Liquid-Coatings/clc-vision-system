@@ -23,6 +23,11 @@
 /* TIDYA h1 (QA2 #7): the running job (progress + Cancel) at the top of the panel, kept in view inside a scrolling dialog */
 .ptz-job { padding: 8px 10px; border: 1px solid var(--accent); border-radius: calc(var(--radius) - 2px); background: var(--info-bg); }
 dialog .ptz-job { position: sticky; top: 0; z-index: 3; box-shadow: var(--shadow); }
+/* OPSFIX (QA4-C p8): in the Live view dialog at 1366x768 Calibrate / Build panorama / area / Capture view sat under the
+   fold below the map and the pad; in a dialog that action row comes right under the head (and the job bar) */
+dialog .ptz-panel > * { order: 2; }
+dialog .ptz-panel > .ptz-head, dialog .ptz-panel > .ptz-job, dialog .ptz-panel > .ptz-status { order: 0; }
+dialog .ptz-panel > .row.wrap:last-child { order: 1; }
 .ptz-bar { height: 8px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; }
 .ptz-bar > span { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.3s; }
 .ptz-status:empty { display: none; }

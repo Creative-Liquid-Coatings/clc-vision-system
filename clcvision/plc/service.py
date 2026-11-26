@@ -155,9 +155,8 @@ class PlcServiceImpl:
                                          f"Load of No.{int(kw['number']):03d} requested; the answer is in the "
                                          "handshake trace.")
         elif action == "trigger":
-            seq = v.trigger(kw.get("part_seq"), kw.get("variant"))
-            message = self._wait_outcome("trigger", 1.0, f"Part {seq} triggered; the result is in the handshake "
-                                                         "trace.")
+            message, ok = self._panel_trigger(kw.get("part_seq"), kw.get("variant"))
+            out_ok = ok
         elif action == "ack":
             v.ack()
             message = "Result acknowledged."
@@ -193,7 +192,91 @@ class PlcServiceImpl:
         out = dict(v.state())
         if message:
             out["message"] = message
+        if action == "trigger":
+            out["ok"] = out_ok                 # the panel shows a refusal as a warning, not a green "done"
+        elif action == "load":
+            out["ok"] = bool(getattr(v, "outcome", lambda w: {"ok": True})("load").get("ok", True))
         return out
+
+    # ------------------------------------------------------------------ PLC test panel: Trigger (QA4-B m7)
+    TRIGGER_RESULT_WAIT_S = 20.0
+
+    def _blockers(self) -> list[int]:
+        """Not-ready bits of the PLC input now (acquisition in progress is normal, not a blocker)."""
+        mask = int(m.decode_input(self.interface.read_input())["NotReadyReasons"])
+        return [b for b in m.NOT_READY_BITS if (mask >> b) & 1 and b != m.NR_ACQUIRING]
+
+    def _why_not_ready(self, bits: list[int]) -> str:
+        """The PLC not-ready bits in words, with the station's own reasons (text and action) behind them."""
+        words = [m.NOT_READY_BITS[b] for b in bits]
+        try:
+            reasons = list((self._station.status() or {}).get("not_ready_reasons") or [])
+        except Exception:  # noqa: BLE001 - the bits alone still say why
+            reasons = []
+        said = "; ".join(str(r.get("text") or "").rstrip(". ") + (f" ({str(r.get('action')).rstrip('. ')})"
+                                                                     if r.get("action") else "")
+                         for r in reasons[:3] if isinstance(r, dict) and r.get("text"))
+        out = "the station is not ready for the PLC: " + (", ".join(words) if words else "not ready")
+        if m.NR_TRIGGER_ENABLE in bits:
+            out += " - press Enable (Line) to release TriggerEnable"
+        if m.NR_HEARTBEAT in bits:
+            out += " - turn the PLC heartbeat on"
+        return out + (f". {said}" if said else "")
+
+    def _panel_trigger(self, part_seq: Any, variant: Any) -> tuple[str, bool]:
+        """Trigger from the PLC test panel. The station is in Test mode here, so a part the station refuses only
+        because Production needs challenge parts (a camera not verified yet) is sent as a TEST part: PLC test mode is
+        switched on and the message says so. Any other refusal is said in plain words with the station's reasons.
+        An accepted trigger waits for the result (bounded) and says the verdict."""
+        v = self.virtual
+        note = ""
+        before = self._blockers()
+        outputs = (v.state().get("outputs") or {}) if hasattr(v, "state") else {}
+        if (before and set(before) <= {m.NR_CHALLENGE} and self._station_mode() == "test"
+                and not outputs.get("TestMode")):
+            v.set_flag("TestMode", True)
+            note = ("The station is in Test mode, so the part was sent as a TEST part: PLC test mode is now on "
+                    "(challenge parts are needed for Production only). ")
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and m.NR_CHALLENGE in self._blockers():
+                time.sleep(0.02)
+            before = self._blockers()
+        results_before = len((v.state() or {}).get("results") or [])
+        seq = v.trigger(part_seq, variant)
+        fallback = f"Part {seq} triggered; the result is in the handshake trace."
+        got = self._wait_outcome("trigger", 1.0, fallback)
+        outcome = v.outcome("trigger") if callable(getattr(v, "outcome", None)) else {"done": False, "ok": True}
+        if outcome.get("done") and not outcome.get("ok"):
+            if before and "is it ready" in got:
+                got = f"Part {seq} was not inspected: {self._why_not_ready(before)}."
+            return note + got, False
+        if not outcome.get("done"):
+            return note + got, True
+        verdict = self._wait_result(seq, results_before)
+        return note + (verdict or got), True
+
+    def _wait_result(self, seq: int, results_before: int) -> str | None:
+        """The panel's result for part seq in words, once the station has presented it (bounded wait)."""
+        if getattr(self.virtual, "_thread", None) is None:
+            return None
+        deadline = time.monotonic() + self.TRIGGER_RESULT_WAIT_S
+        while time.monotonic() < deadline:
+            st = self.virtual.state() or {}
+            for rec in st.get("results") or []:
+                if rec.get("part_seq") == seq and len(st.get("results") or []) > results_before:
+                    from ..model.status import TotalStatus
+                    try:
+                        total = TotalStatus(int(rec.get("total_code") or 0)).name.replace("_", " ")
+                    except ValueError:
+                        total = f"code {rec.get('total_code')}"
+                    kind = "TEST result" if rec.get("is_test") else "result"
+                    tail = "" if st.get("auto_ack") else " Press Ack result to let the next part through."
+                    return (f"Part {seq} triggered and inspected: {total} ({kind}, "
+                            f"inspection #{rec.get('inspection_id')}, {rec.get('cycle_ms')} ms) - the PLC reads {rec.get('verdict')}; the picture is in "
+                            f"Image history.{tail}")
+            time.sleep(0.05)
+        return (f"Part {seq} triggered: the station took the picture, but no result within "
+                f"{self.TRIGGER_RESULT_WAIT_S:g} s - see the handshake trace and the Run screen.")
 
     def _load_wait_s(self) -> float:
         return float(getattr(self.virtual, "_load_timeout", 1.0) or 1.0) + 0.5

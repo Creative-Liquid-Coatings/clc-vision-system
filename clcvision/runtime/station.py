@@ -52,6 +52,7 @@ log = logging.getLogger(__name__)
 
 STATION_TOOL_ID = "_station"
 KV_TRIAL = "station.trial_program"   # setup / trial: {number, revision, user, ts, state}
+KV_TRIAL_ENDED = "station.trial_ended"   # OPSFIX: the trial a switch to Production ended (Run screen notice)
 KV_EVIDENCE_AFTER = "station.evidence_after"   # "Save pictures after the result" (lane SPEED2), default off
 FAULT_PICTURE_NOT_SAVED = 5004
 KV_IMAGING_PIN = "station.imaging_pin"   # lane PIN: serial -> imaging settings the station last left on that camera
@@ -409,7 +410,8 @@ class StationServiceImpl:
             "counters": _counters_view(self._store.kv_get(KV_COUNTERS)),
             "test_counters": _counters_view(self._store.kv_get(KV_TEST_COUNTERS)),
             "cycle_ms": _cycle_stats(cycle),
-            "trial": self.trial(),
+            "trial": self._trial_view(),
+            "trial_ended": self.trial_ended(),
             "auto_trigger": self.auto_trigger.status() if hasattr(self, "auto_trigger") else None,
             "trigger_source": self._trigger_source(),
             "test_set": self.auto_select.test_set(),
@@ -436,6 +438,41 @@ class StationServiceImpl:
         entry = self._store.kv_get(KV_TRIAL)
         return dict(entry) if entry and self._mode == "test" else None
 
+    def _production_program(self) -> dict[str, Any] | None:
+        """What Production would run now: the station's active program when it has an active approved revision."""
+        number = self._store.kv_get(KV_ACTIVE_PROGRAM)
+        if number is None:
+            return None
+        try:
+            prog = self._programs.get(int(number))
+        except ServiceError:
+            return None
+        if prog.state != "active":
+            return None
+        return {"number": prog.number, "revision": prog.revision, "name": prog.name}
+
+    def _trial_view(self) -> dict[str, Any] | None:
+        """trial() plus what a switch to Production would run instead (the Run screen's confirm box says it)."""
+        t = self.trial()
+        if t is not None:
+            t["production_program"] = self._production_program()
+        return t
+
+    @staticmethod
+    def _trial_end_text(ended: dict[str, Any], user: str, mode: str, after: dict[str, Any] | None) -> str:
+        what = f"No.{int(ended['number']):03d} rev {ended['revision']}"
+        text = f"The trial of {what} ended when {user} switched the station to {mode.capitalize()}."
+        if after:
+            return text + (f" {mode.capitalize()} runs No.{int(after['number']):03d} rev {after['revision']} "
+                           f"({after['name']}).")
+        return text + (" No approved program is active, so the station stays NOT READY until Quality approves a "
+                       "program and it is activated on the Programs page (or switch back to Test to go on trying).")
+
+    def trial_ended(self) -> dict[str, Any] | None:
+        """The trial a switch to Production ended (shown on the Run screen while the station stays in Production)."""
+        entry = self._store.kv_get(KV_TRIAL_ENDED)
+        return dict(entry) if entry and self._mode != "test" else None
+
     def set_trial(self, number: int, revision: int, user: str) -> dict[str, Any]:
         """Test mode: run one specific revision (draft or verified, not approved yet) on the real cameras.
 
@@ -447,13 +484,17 @@ class StationServiceImpl:
             raise ServiceError("trial-needs-test-mode", "A trial runs in Test mode only.",
                                "Switch the station to Test mode on the Run page first.")
         prog = self._programs.get(int(number), int(revision))
+        if prog.state == "retired":                  # lane OPSFIX: a retired program never runs (Bring back first)
+            raise ServiceError("program-retired", f"No.{int(number):03d} is retired.",
+                               "Bring it back on the Programs page (More > Bring back) to try it again.")
         if not any(t.enabled and t.gating for t in prog.tools):
-            raise ServiceError("program-incomplete", f"Program {number} rev {revision} has no enabled gating checks.",
-                               fault(3004).action)
+            raise ServiceError("program-incomplete", f"No.{int(number):03d} rev {revision} has no enabled gating "
+                               "checks.", fault(3004).action)
         entry = {"number": prog.number, "revision": prog.revision, "user": user, "ts": iso(self._clock()),
                  "state": prog.state, "signature_hex": format_signature(prog.plc_signature())}
         with self._store.transaction():
             self._store.kv_set(KV_TRIAL, entry)
+            self._store.kv_set(KV_TRIAL_ENDED, None)
             self._audit.log("station.trial_start", user, entry)
         self._emit_status()
         self._prepare_cameras(prog)
@@ -749,9 +790,23 @@ class StationServiceImpl:
         with self._lock:
             old, self._mode = self._mode, mode
         if old != mode:
+            # QA4-B m1 / QA3 #19: a switch to Production ends a running trial - audited with the mode change, said on
+            # the Run screen afterwards (trial_ended) and in the confirm box before (status trial.production_program)
+            ended = self._store.kv_get(KV_TRIAL) if mode != "test" else None
+            details: dict[str, Any] = {"from": old, "to": mode}
+            notice = None
+            if ended:
+                after = self._production_program()
+                notice = {"number": ended.get("number"), "revision": ended.get("revision"),
+                          "state": ended.get("state"), "user": user, "ts": iso(self._clock()), "mode": mode,
+                          "production_program": after,
+                          "text": self._trial_end_text(ended, user, mode, after)}
+                details["trial_ended"] = {k: notice[k] for k in ("number", "revision", "state")}
+                details["production_program"] = after
             with self._store.transaction():
                 self._store.kv_set(KV_MODE, mode)
-                self._audit.log("station.mode", user, {"from": old, "to": mode})
+                self._store.kv_set(KV_TRIAL_ENDED, notice)
+                self._audit.log("station.mode", user, details)
             if mode != "test":
                 self.clear_trial(user, f"station switched to {mode} mode")
                 if hasattr(self, "auto_trigger"):

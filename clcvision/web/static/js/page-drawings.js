@@ -14,6 +14,21 @@ const stCls = (s) => "st-" + String(s || "").replace(/\s+/g, "-");
 // QA2 #28: "512 bytes" below 1 kB (was "0 kB"), kB below 1 MB, then MB
 const fmtBytes = (n) => { n = Number(n) || 0; return n < 1024 ? n + (n === 1 ? " byte" : " bytes") : n < 1048576 ? (n / 1024).toFixed(n < 10240 ? 1 : 0) + " kB" : (n / 1048576).toFixed(1) + " MB"; };
 const featName = (f) => f.name || f.id;
+// lane OPSFIX (QA4-C p9): a close-up's title carried the raw id of the picture it came from ("Close-up of F001 (6.1x)
+// from c20261126-015621-30478b"); show that picture's own name, or its time, instead of the id.
+const CAP_ID_RE = /\bc(\d{8})-(\d{6})-[0-9a-f]{4,}\b/g;
+const hasCapId = (t) => /\bc\d{8}-\d{6}-[0-9a-f]{4,}\b/.test(String(t || ""));
+const idTime = (hms) => hms.slice(0, 2) + ":" + hms.slice(2, 4);
+let capIndex = [];
+function capTitle(c) {
+  if (!c) return "";
+  const own = String(c.title || "");
+  if (!own) { const m = /^c\d{8}-(\d{6})-/.exec(String(c.id || "")); return m ? "Picture of " + idTime(m[1]) : "Picture"; }
+  return own.replace(CAP_ID_RE, (id, _d, hms) => {
+    const p = capIndex.find((x) => x.id === id);
+    return p && p.title && !hasCapId(p.title) ? "\u201c" + p.title + "\u201d" : "the picture of " + idTime(hms);
+  });
+}
 const inPic = (p, w, h) => Array.isArray(p) && p.length === 2 && isFinite(p[0]) && isFinite(p[1]) && p[0] >= 0 && p[1] >= 0 && (!w || p[0] < w) && (!h || p[1] < h);
 let drawings = [];
 let selected = qs.get("id") || "";
@@ -174,10 +189,10 @@ async function openCompare() {
   let caps = [], dws = [];
   try {
     const [c, d] = await Promise.all([api("GET", "/api/inspect/captures?limit=200", undefined, { quiet: true }), api("GET", "/api/drawings", undefined, { quiet: true })]);
-    caps = c.items || []; dws = (d.items || []).filter((x) => x.format !== "step");
+    caps = c.items || []; dws = (d.items || []).filter((x) => x.format !== "step"); capIndex = caps;
   } catch (err) { mount(root, errorBox(err, openCompare)); return; }
   const capSel = el("select", { "aria-label": "Picture" }, el("option", { value: "" }, "- choose a picture -"),
-    caps.map((c) => el("option", { value: c.id, selected: c.id === cmp.capture }, (c.title || c.id) + " (" + c.width + " x " + c.height + ")")));
+    caps.map((c) => el("option", { value: c.id, selected: c.id === cmp.capture, title: c.id }, capTitle(c) + " (" + c.width + " x " + c.height + ")")));
   const dwSel = el("select", { "aria-label": "Drawing" }, el("option", { value: "" }, "- no drawing: measure the part -"),
     dws.map((d) => el("option", { value: d.id, selected: d.id === cmp.drawing }, d.title + " - " + (FORMAT[d.format] || d.format))));
   const go = () => { location.href = "/drawings?capture=" + enc(capSel.value) + "&drawing=" + enc(dwSel.value) + (capSel.value === cmp.capture && qs.get("area") ? "&area=" + enc(qs.get("area")) : ""); };
@@ -274,7 +289,7 @@ function renderCompare() {
   const main = document.getElementById("cmp-main");
   const c = cmp.cmeta, rep = cmp.report;
   controls();
-  const img = el("img", { src: "/api/inspect/captures/" + enc(c.id) + "/preview.jpg?w=1600", alt: "Picture " + (c.title || c.id), draggable: "false" });
+  const img = el("img", { src: "/api/inspect/captures/" + enc(c.id) + "/preview.jpg?w=1600", alt: "Picture " + capTitle(c), draggable: "false" });
   const stage = el("div", { class: "cmp-stage" + (cmp.drawingArea ? " drawing-area" : "") }, img, overlay(c.width, c.height));
   stage.addEventListener("click", (e) => {
     if (!cmp.drawingArea) return;

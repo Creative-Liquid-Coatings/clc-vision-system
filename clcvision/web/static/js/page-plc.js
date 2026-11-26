@@ -104,10 +104,15 @@ function renderLive() {
   ], faults, { empty: empty("No fault table loaded.") }));
 }
 
+// OPSFIX (QA4-B m7): the answer of the last panel action stays on the panel (a refused trigger was a green toast
+// that vanished); a refusal is a warning.
 async function send(action, params, btn) {
   const r = await act(btn, () => api("POST", "/api/plc/virtual", { action, params: params || {} }));
   if (!r) return;
-  if (r.message) toast(r.message, "ok");
+  if (r.message) {
+    toast(r.message, r.ok === false ? "warn" : "ok");
+    if (live.lastAction) mount(live.lastAction, el("div", { class: "small " + (r.ok === false ? "ng-text" : "muted"), id: "plc-last-action", role: "status" }, el("strong", {}, "Last action: "), r.message));
+  }
   if (r.snapshot) { snap = r.snapshot; renderLive(); } else poll();
 }
 
@@ -132,6 +137,7 @@ function panelState() {
 function panel() {
   const tech = can("technician");
   live.vstate = live.vstate || el("div", { class: "vstate", style: { marginBottom: "8px" } });
+  live.lastAction = live.lastAction || el("div", { class: "plc-last-action", style: { marginTop: "8px" } });
   const b = (label, action, params, kind) => {
     const x = button(label, (e, btn) => send(action, typeof params === "function" ? params() : params, btn),
       { kind, disabled: !(tech || OPERATOR_OK.has(action)), why: needRole("technician") });
@@ -152,7 +158,7 @@ function panel() {
       el("fieldset", {}, el("legend", {}, "Line"), b("Inhibit", "inhibit", { on: true }), b("Enable", "inhibit", { on: false }),
         b("Test mode on", "test_mode", { on: true }), b("Test mode off", "test_mode", { on: false })),
       el("fieldset", {}, el("legend", {}, "Faults"), b("Fault reset", "fault_reset"),
-        el("label", { class: "f" }, "Challenge part", chal), b("Request challenge", "request_challenge", () => ({ part: chal.value.trim() })))));
+        el("label", { class: "f" }, "Challenge part", chal), b("Request challenge", "request_challenge", () => ({ part: chal.value.trim() })))), live.lastAction);
 }
 
 async function exportsCard() {

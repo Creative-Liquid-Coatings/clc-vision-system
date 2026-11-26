@@ -189,6 +189,22 @@ function cameraNoticeStrip(st) {
     el("span", { class: "rs-txt", title: n.text + (detail ? "\n" + detail : "") + (n.at ? "\n" + fmtTime(n.at) : "") }, n.text), ok);
 }
 
+// OPSFIX (QA4-B m1 / QA3 #19): a switch to Production ended a trial - said once on the Run screen (OK hides it in
+// this browser); the audit keeps it (station.mode trial_ended + station.trial_end).
+const TRIAL_ENDED_SEEN = "clcv.run.trialEnded";
+function trialEndedSeen() { try { return localStorage.getItem(TRIAL_ENDED_SEEN) || ""; } catch (e) { return ""; } }
+function trialEndedStrip(st) {
+  const n = st.trial_ended;
+  if (!n || !n.text || trialEndedSeen() === String(n.ts || "")) return null;
+  const ok = button("OK", () => {
+    try { localStorage.setItem(TRIAL_ENDED_SEEN, String(n.ts || "")); } catch (e) { /* private mode: shown until reload */ }
+    if (lastBanners) { changed("banners", ""); updateBanners(...lastBanners); }
+  }, { kind: "sm" });
+  return el("div", { class: "run-strip info", role: "status", id: "run-trial-ended" },
+    el("span", { class: "rs-chip" }, "TRIAL ENDED"),
+    el("span", { class: "rs-txt", title: n.text + (n.ts ? "\n" + fmtTime(n.ts) : "") }, n.text), ok);
+}
+
 function banners(st, ch) {
   const out = [];
   const note = cameraNoticeStrip(st);
@@ -199,6 +215,8 @@ function banners(st, ch) {
   const held = ((data && data.cameras_held) || []).filter((h) => !said.has(h.message));
   if (held.length) out.push(reasonStrip("fault", "CAMERA", "Camera in use by another program", held.map((h) => ({ text: h.message, action: h.action })), true));
   if (st.trial) out.push(trialStrip(st));
+  const ended = trialEndedStrip(st);
+  if (ended) out.push(ended);
   const reasons = (st.not_ready || []).filter((r) => r.bit !== 1);
   if (reasons.length && (st.mode === "production" || st.state === "FAULT")) {
     const fault = st.state === "FAULT";
@@ -242,7 +260,7 @@ function nextStep(st) {
 function updateBanners(st, ch) {
   lastBanners = [st, ch];
   const key = JSON.stringify([st.trial || null, st.not_ready || [], st.state, st.mode, !!st.active_program, ch || null, can("technician"),
-    noticeKey(st.camera_notice), noticeSeen()]);
+    noticeKey(st.camera_notice), noticeSeen(), st.trial_ended || null, trialEndedSeen()]);
   if (!changed("banners", key)) return;
   mount($("run-banners"), ...banners(st, ch), nextStep(st));
 }
@@ -1259,7 +1277,11 @@ async function setMode(m, b) {
   if (m === "production" && status.mode !== "production") {
     // QA3-B #19: Production ends a running trial; say which one before it happens
     const t = status.trial;
-    const trialNote = t ? " This ends the trial of No." + String(t.number).padStart(3, "0") + (t.revision != null ? " rev " + t.revision : "") + ": the station goes back to the production revision." : "";
+    // OPSFIX (QA4-B m1): say what Production runs instead - or that nothing approved is active (NOT READY)
+    const pp = t ? t.production_program : null;
+    const trialNote = t ? " This ends the trial of No." + pad3(t.number) + (t.revision != null ? " rev " + t.revision : "") + "." +
+      (pp ? " Production then runs No." + pad3(pp.number) + " rev " + pp.revision + " (" + pp.name + ")."
+          : " No approved program is active, so the station stays NOT READY in Production until one is approved and activated on the Programs page.") : "";
     if (!(await confirmBox("Switch to Production mode", "Switch to Production mode? Only the PLC triggers, and only an approved program on a verified industrial camera can pass parts." + trialNote, "Switch to Production"))) return;
   }
   modeBusy = true; render();                    // F5 during the switch must not reach the station in the old mode (409)

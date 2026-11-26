@@ -29,7 +29,52 @@ function actionItems(p, withRevs) {
   if (withRevs) {
     out.push({ key: "revisions", node: () => button(expanded.has(p.number) ? "Hide revisions" : "Revisions", (e, b) => toggle(p.number, b)) });
   }
+  // lane OPSFIX (QA4-B m4): copy to a new number (a draft, never with the approval) and retire / bring back
+  if (p.state !== "retired") {
+    out.push({ key: "copy", node: () => button("Copy to No.___", (e, b) => copyTo(p, b), { disabled: !can("engineer"), why: needRole("engineer"),
+      title: "Make a new DRAFT rev 1 of this revision under a free number (the approval is not copied)." }) });
+  }
+  if (withRevs && p.state === "retired") {
+    out.push({ key: "bringback", ready: can("engineer"), node: (main) => button("Bring back", (e, b) => bringBack(p, b), { kind: main ? "primary" : null,
+      disabled: !can("engineer"), why: needRole("engineer"), title: "Use this program again (an active revision comes back as approved)." }) });
+  } else if (withRevs && !p.trial && !p.active && (p.active_revision === null || p.active_revision === undefined)) {
+    out.push({ key: "retire", node: () => button("Retire", (e, b) => retire(p, b), { disabled: !can("engineer"), why: needRole("engineer"),
+      title: "Put the program away: hidden from the keypad, trial and activate lists, kept with its results." }) });
+  }
   return out;
+}
+
+function usedNumbers() { return new Set(items.map((x) => x.number)); }
+function freeNumber(from) {
+  const used = usedNumbers();
+  for (let n = Math.max(1, from); n <= 999; n++) if (!used.has(n)) return n;
+  for (let n = 1; n < from; n++) if (!used.has(n)) return n;
+  return null;
+}
+
+async function copyTo(p, b) {
+  const start = freeNumber(p.number + 1);
+  const num = el("input", { type: "number", min: "1", max: "999", value: start ? String(start) : "", id: "copy-to-number", "aria-label": "New program number", style: { width: "90px" } });
+  const name = el("input", { type: "text", maxlength: "120", value: p.name + " (copy)", id: "copy-to-name", "aria-label": "Name of the copy", style: { width: "100%" } });
+  const msg = el("div", { class: "small muted", id: "copy-to-msg" });
+  const check = () => { const n = Number(num.value); msg.textContent = !Number.isInteger(n) || n < 1 || n > 999 ? "Pick a number from 1 to 999." : usedNumbers().has(n) ? progNo(n) + " is already used: pick a free number." : progNo(n) + " is free."; };
+  num.addEventListener("input", check); check();
+  const body = el("div", { class: "stack" },
+    el("p", { class: "confirm-q" }, "Copy " + progRev(p.number, p.revision) + " (" + p.name + ") to a new number. The copy is a DRAFT rev 1 authored by you: it must be verified and approved again before production. Its notes say where it came from."),
+    el("label", { class: "f" }, "New number No.", num), msg, el("label", { class: "f" }, "Name", name));
+  if (!(await confirmBox("Copy program", body, "Copy"))) return;
+  const r = await act(b, () => api("POST", "/api/programs/" + p.number + "/" + p.revision + "/copy", { to: Number(num.value), name: name.value.trim() }), (x) => x.message || "Copied");
+  if (r) load();
+}
+
+async function retire(p, b) {
+  if (!(await confirmBox("Retire program", "Retire " + progNo(p.number) + " (" + p.name + ")? It disappears from the program keypad, the Run screen's program list, Trial and Activate, and the PLC cannot load it. Every revision, result and picture stays on the station; Bring back uses it again.", "Retire"))) return;
+  if (await act(b, () => api("POST", "/api/programs/" + p.number + "/retire", {}), progNo(p.number) + " retired")) load();
+}
+
+async function bringBack(p, b) {
+  if (!(await confirmBox("Bring back program", "Bring back " + progNo(p.number) + " (" + p.name + ")? Each revision gets its state back; a revision that was active comes back as approved and must be activated again to run in production.", "Bring back"))) return;
+  if (await act(b, () => api("POST", "/api/programs/" + p.number + "/bring-back", {}), progNo(p.number) + " is back")) load();
 }
 
 function actions(p, withRevs) {
@@ -140,7 +185,7 @@ function render() {
 
 async function load() {
   try {
-    items = (await api("GET", "/api/programs", undefined, { quiet: true })).items;
+    items = (await api("GET", "/api/programs?include_retired=1", undefined, { quiet: true })).items;
     for (const n of expanded.keys()) expanded.set(n, (await api("GET", "/api/programs/" + n + "/revisions", undefined, { quiet: true })).items);
     render();
   } catch (err) { mount(root, errorBox(err, load)); }

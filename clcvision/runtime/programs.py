@@ -71,8 +71,8 @@ class ProgramServiceImpl:
         else:
             prog = self._store.program_get(number, int(revision))
         if prog is None:
-            rev = "" if revision is None else f" revision {revision}"
-            raise ServiceError("not-found", f"Program {number}{rev} does not exist.",
+            rev = "" if revision is None else f" rev {revision}"
+            raise ServiceError("not-found", f"Program No.{int(number):03d}{rev} does not exist.",
                                "Check the program number on the Programs page.")
         return prog
 
@@ -101,7 +101,7 @@ class ProgramServiceImpl:
         user = _user(user)
         number = int(program.number)
         if not 0 <= number <= MAX_PROGRAM_NUMBER:
-            raise ServiceError("invalid-number", f"Program number {number} is outside 0-{MAX_PROGRAM_NUMBER}.",
+            raise ServiceError("invalid-number", f"No.{number} is outside No.000-No.{MAX_PROGRAM_NUMBER}.",
                                "Use a program number the PLC can request (0-999).")
         ids = [t.id for t in program.tools]
         dupes = sorted({i for i in ids if ids.count(i) > 1})
@@ -113,6 +113,10 @@ class ProgramServiceImpl:
             revs = self._store.program_revisions(number)
             latest = revs[-1] if revs else None
             target = next((p for p in revs if p.revision == program.revision), None)
+            if latest is not None and latest.state == "retired":
+                raise ServiceError("program-retired", f"No.{number:03d} is retired: it cannot be changed.",
+                                   "Bring it back on the Programs page (More > Bring back) first, or copy it to a "
+                                   "new number.")
             if latest is None:
                 new = program.model_copy(update={**clear, "revision": 1, "author": user}, deep=True)
                 editors, event = [user], "program.create"
@@ -128,7 +132,7 @@ class ProgramServiceImpl:
             else:
                 if latest.state == "draft":
                     raise ServiceError(
-                        "draft-exists", f"Program {number} already has draft revision {latest.revision}.",
+                        "draft-exists", f"Program No.{number:03d} already has draft revision {latest.revision}.",
                         f"Open revision {latest.revision} in Program Studio and edit that draft instead.")
                 new = program.model_copy(update={**clear, "revision": latest.revision + 1, "author": user},
                                          deep=True)
@@ -149,7 +153,7 @@ class ProgramServiceImpl:
         if not ok_set or not ng_set:
             raise ServiceError(
                 "no-regression-set",
-                f"Program {number} rev {revision} needs at least one OK and one NG regression image "
+                f"Program No.{int(number):03d} rev {revision} needs at least one OK and one NG regression image "
                 f"(has {len(ok_set)} OK, {len(ng_set)} NG).",
                 "Add OK and NG images in Program Studio > Regression")
         items = [self._regress_one(program, e, TotalStatus.OK) for e in ok_set] + \
@@ -222,8 +226,8 @@ class ProgramServiceImpl:
             meta = self._store.program_meta(prog.number, prog.revision) or {}
             if prog.state != "verified":
                 raise ServiceError("not-verified",
-                                   f"Program {number} rev {revision} is {prog.state}; only a verified revision "
-                                   "can be approved.", "Run Verify (regression) in Program Studio first.")
+                                   f"Program No.{int(number):03d} rev {revision} is {prog.state}; only a verified "
+                                   "revision can be approved.", "Run Verify (regression) in Program Studio first.")
             editors = [prog.author, *meta.get("editors", [])]
             if any(_same_person(user, e) for e in editors):
                 raise ServiceError("same-user",
@@ -244,12 +248,17 @@ class ProgramServiceImpl:
         user = _user(user)
         with self._lock, self._store.transaction():
             prog = self.get(number, revision)
+            if prog.state == "retired":
+                raise ServiceError("program-retired",
+                                   f"Program No.{int(number):03d} is retired: it cannot be activated.",
+                                   "Bring it back on the Programs page (More > Bring back) first.")
             if prog.state not in ("approved", "active"):
-                raise ServiceError("not-approved", f"Program {number} rev {revision} is {prog.state}; only an "
-                                   "approved revision can be activated.", "Ask quality to approve it first.")
+                raise ServiceError("not-approved", f"Program No.{int(number):03d} rev {revision} is {prog.state}; "
+                                   "only an approved revision can be activated.", "Ask quality to approve it first.")
             check = self.integrity(prog.number, prog.revision)
             if not check["ok"]:
-                raise ServiceError("signature-mismatch", f"Program {number} rev {revision}: {check['reason']}.",
+                raise ServiceError("signature-mismatch",
+                                   f"Program No.{int(number):03d} rev {revision}: {check['reason']}.",
                                    "Restore the approved revision from backup; investigate the change log.")
             previous = self._store.program_active(prog.number)
             if previous is not None and previous.revision != prog.revision:
@@ -263,6 +272,117 @@ class ProgramServiceImpl:
             self._audit.log("program.activate", user, {**program_summary(active),
                                                        "previous_revision": previous.revision if previous else None})
         return active
+
+    # ------------------------------------------------------------------ copy / retire (lane OPSFIX, QA4-B m4)
+    KV_RETIRED = "programs.retired"      # number -> {by, ts, states: {revision: state before retiring}}
+    KV_TRIAL = "station.trial_program"   # the station's trial (runtime/station.py KV_TRIAL)
+
+    def retired(self) -> dict[int, dict[str, Any]]:
+        """Retired programs: number -> who retired it, when, and the revision states to bring back."""
+        raw = self._store.kv_get(self.KV_RETIRED) or {}
+        return {int(k): dict(v) for k, v in dict(raw).items()}
+
+    def is_retired(self, number: int) -> bool:
+        latest = self._store.program_latest(int(number))
+        return latest is not None and latest.state == "retired"
+
+    def copy_to(self, number: int, revision: int, new_number: int, user: str, name: str | None = None) -> Program:
+        """Copy one revision to a free program number as a new DRAFT rev 1 authored by user. Approval is never
+        copied (state draft, no approver); the copy's notes say where it came from. Audited (program.copy)."""
+        user = _user(user)
+        new_number = int(new_number)
+        if not 1 <= new_number <= MAX_PROGRAM_NUMBER:
+            raise ServiceError("invalid-number", f"No.{new_number:03d} is outside No.001-No.{MAX_PROGRAM_NUMBER}.",
+                               "Pick a free number the PLC can request (1-999).")
+        with self._lock, self._store.transaction():
+            src = self.get(number, revision)
+            if self._store.program_revisions(new_number):
+                taken = self._store.program_latest(new_number)
+                raise ServiceError("number-taken", f"No.{new_number:03d} is already used"
+                                   + (f" by \"{taken.name}\"" if taken else "") + ".",
+                                   "Pick a free number (the Programs page lists the used ones).")
+            new_name = (name or "").strip() or f"{src.name} (copy)"
+            if len(new_name) > 120:
+                raise ServiceError("name-too-long", "The program name is longer than 120 characters.", "Shorten it.")
+            when = iso(self._clock())[:10]
+            origin = f"Copied from No.{src.number:03d} rev {src.revision} (\"{src.name}\") by {user} on {when}."
+            notes = origin + (f"\n{src.notes}" if src.notes else "")
+            copy = src.model_copy(update={"number": new_number, "revision": 1, "name": new_name, "state": "draft",
+                                          "approved_by": None, "approved_at": None, "author": user,
+                                          "notes": notes, "revision_note": origin}, deep=True)
+            self._store.program_save(copy, approved_sha256=None, editors=[user])
+            self._audit.log("program.copy", user, {**program_summary(copy), "from_number": src.number,
+                                                   "from_revision": src.revision, "from_name": src.name,
+                                                   "from_state": src.state})
+        return copy
+
+    def _in_use(self, number: int) -> str | None:
+        if self._store.kv_get(KV_ACTIVE_PROGRAM) == int(number):
+            return (f"No.{int(number):03d} is the station's active program: activate another program first, then "
+                    "retire this one.")
+        trial = self._store.kv_get(self.KV_TRIAL)
+        if isinstance(trial, dict) and int(trial.get("number", -1)) == int(number):
+            return f"No.{int(number):03d} is on trial on the station: end the trial on the Run screen first."
+        return None
+
+    def retire(self, number: int, user: str, why: str = "") -> Program:
+        """Put a program away: every revision becomes "retired" (hidden from the keypad, trial and activate lists,
+        never loadable or activatable), kept on disk with its results and audit trail. Refused while it is the
+        station's active program or on trial. Audited (program.retire)."""
+        user = _user(user)
+        number = int(number)
+        with self._lock, self._store.transaction():
+            revs = self._store.program_revisions(number)
+            if not revs:
+                raise ServiceError("not-found", f"No.{number:03d} does not exist.",
+                                   "Check the program number on the Programs page.")
+            if revs[-1].state == "retired":
+                raise ServiceError("already-retired", f"No.{number:03d} is already retired.",
+                                   "Use Bring back to use it again.")
+            busy = self._in_use(number)
+            if busy:
+                raise ServiceError("program-in-use", busy, "")
+            states = {str(p.revision): p.state for p in revs}
+            for p in revs:
+                if p.state != "retired":
+                    self._store.program_save(p.model_copy(update={"state": "retired"}))
+            reg = dict(self._store.kv_get(self.KV_RETIRED) or {})
+            reg[str(number)] = {"by": user, "ts": iso(self._clock()), "why": why.strip(), "states": states}
+            self._store.kv_set(self.KV_RETIRED, reg)
+            latest = self._store.program_get(number, revs[-1].revision)
+            self._audit.log("program.retire", user, {**program_summary(latest), "revisions": len(revs),
+                                                     "states_before": states, "why": why.strip()})
+        return latest
+
+    def bring_back(self, number: int, user: str) -> Program:
+        """Undo retire: each revision gets its state back; an active revision comes back as approved (activate it
+        again on purpose). Audited (program.bring_back)."""
+        user = _user(user)
+        number = int(number)
+        with self._lock, self._store.transaction():
+            revs = self._store.program_revisions(number)
+            if not revs:
+                raise ServiceError("not-found", f"No.{number:03d} does not exist.",
+                                   "Check the program number on the Programs page.")
+            if revs[-1].state != "retired":
+                raise ServiceError("not-retired", f"No.{number:03d} is not retired.", "")
+            reg = dict(self._store.kv_get(self.KV_RETIRED) or {})
+            states = dict((reg.get(str(number)) or {}).get("states") or {})
+            restored: dict[str, str] = {}
+            for p in revs:
+                before = states.get(str(p.revision), "draft" if p.approved_by is None else "approved")
+                if before in ("active", "retired"):
+                    before = "approved" if p.approved_by else "draft"
+                meta = self._store.program_meta(p.number, p.revision) or {}
+                if before == "approved" and meta.get("approved_sha256") != p.content_sha256():
+                    before = "draft"                 # content no longer matches its approval: fail closed
+                restored[str(p.revision)] = before
+                self._store.program_save(p.model_copy(update={"state": before}))
+            reg.pop(str(number), None)
+            self._store.kv_set(self.KV_RETIRED, reg)
+            latest = self._store.program_get(number, revs[-1].revision)
+            self._audit.log("program.bring_back", user, {**program_summary(latest), "states": restored})
+        return latest
 
     # ------------------------------------------------------------------ diff
     def diff(self, number: int, rev_a: int, rev_b: int) -> dict[str, Any]:
