@@ -190,7 +190,7 @@ def test_a_camera_that_keeps_moving_gives_a_plain_reason():
 
 # ------------------------------------------------------------------ the lens
 def test_quick_focus_waits_for_the_lens_and_keeps_the_learned_focus():
-    w = LensWorld(focus_speed=900.0, focus_delay=0.2)
+    w = LensWorld(focus_speed=1900.0, focus_delay=0.15)        # the real HD Camera's lens (focusprobe)
     s = shooter(w)
     cam, home = roles()
     s._sharp_ref[("close", "find", 8045)] = s._last_sharp[("close", "find", 8045)] = 1.0
@@ -204,7 +204,7 @@ def test_quick_focus_waits_for_the_lens_and_keeps_the_learned_focus():
 
 def test_without_the_lens_wait_the_first_sample_is_blurred():
     # the behaviour the live station showed (26 of 90 shots): a frame grabbed while the lens still travels
-    w = LensWorld(focus_speed=900.0, focus_delay=0.2, readable=False)
+    w = LensWorld(focus_speed=1900.0, focus_delay=0.15, readable=False)
     s = shooter(w)
     cam, home = roles()
     key = ("close", "find", 8045)
@@ -220,7 +220,8 @@ def test_a_zoom_finishing_its_last_bit_is_waited_for_not_sent_again():
     w = LensWorld(zoom_short=1.0, delay=0.2, move_s=0.3)
     s = shooter(w)
     cam, home = roles()
-    def still_while_creeping(role: str, a: float, b: float, ready_ms: float = 0.0) -> tuple[Any, float]:
+    def still_while_creeping(role: str, a: float, b: float, ready_ms: float = 0.0,
+                             zoom_target: Any = None) -> tuple[Any, float]:
         w.sleep(0.8)                                 # the head has done most of the zoom, the last bit creeps
         return w.grab("s", role), 800.0
     s._wait_still = still_while_creeping
@@ -271,3 +272,29 @@ def test_home_ahead_is_the_default_unless_switched_off():
     assert aimmod.home_ahead(p) is True
     off = p.model_copy(update={"resources": {"options": {"home_ahead": False}}})
     assert aimmod.home_ahead(off) is False
+
+
+class PatchWorld(LensWorld):
+    """The camera has stopped, but something small keeps moving through the view (a hand, a cable, a fan)."""
+
+    def grab(self, station: str, role: str, timeout_ms: int = 1000) -> Frame:
+        f = super().grab(station, role, timeout_ms)
+        img = f.image.copy()
+        x = int(self.t * 60.0) % (W - 40)
+        img[10:40, x:x + 30] = 255
+        return Frame(img, 1, 0, "LENS-1", FrameStatus.OK, settings_hash="h")
+
+
+def test_a_stopped_camera_with_something_moving_in_view_is_taken_on_its_read_backs():
+    w = PatchWorld(delay=0.2, move_s=0.4)
+    s = shooter(w)
+    w.apply_profile("s", "main", SimpleNamespace(features={"Pan": 3, "Zoom": 8045}))
+    frame, waited = s._wait_still("main", 300, 10000, ready_ms=s.motion_delay_ms("main"), zoom_target=8045)
+    assert frame is not None and waited < 4000, (waited, s._still_why)
+    assert "reports it has stopped" in s._still_why["main"]
+    # without the read-backs the same picture never counts as still
+    w2 = PatchWorld(delay=0.2, move_s=0.4, readable=False)
+    s2 = shooter(w2)
+    w2.apply_profile("s", "main", SimpleNamespace(features={"Pan": 3, "Zoom": 8045}))
+    frame, waited = s2._wait_still("main", 300, 5000, ready_ms=s2.motion_delay_ms("main"), zoom_target=8045)
+    assert frame is None and "kept changing" in s2._still_why["main"]
