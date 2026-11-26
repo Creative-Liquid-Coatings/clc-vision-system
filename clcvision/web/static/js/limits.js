@@ -20,6 +20,14 @@ const limTxt = (lo, hi, unit) => {
   return [a, b].filter(Boolean).join("  ") || "-";
 };
 
+// a result's time: HH:MM:SS today, else the short date and time (the full time is the cell's tooltip)
+function shortTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return fmtTime(iso);
+  const today = new Date().toDateString() === d.toDateString();
+  return today ? d.toLocaleTimeString() : d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 function layout() {
   mount(root, el("div", { class: "lm-col", id: "lm-left" }), el("div", { class: "lm-col", id: "lm-right" }));
 }
@@ -73,7 +81,7 @@ function renderLeft() {
     return el("tr", { class: S.ticked.has(x.id) ? "" : "off" },
       el("td", {}, cb),
       el("td", { class: "num" }, el("a", { href: "/results/" + x.id, target: "_blank", rel: "noopener" }, "#" + x.id)),
-      el("td", { class: "small" }, fmtTime(x.started_at)),
+      el("td", { class: "small lm-time", title: fmtTime(x.started_at) }, shortTime(x.started_at)),
       el("td", {}, el("span", { class: "lm-tot " + x.total }, x.total),
         bad ? el("div", { class: "small muted" }, bad) : null,
         x.suspect.length ? el("div", { class: "lm-sus" }, "Looks unlike the others: " + x.suspect.slice(0, 3).join("; ") + (x.suspect.length > 3 ? " ..." : "")) : null));

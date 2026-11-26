@@ -22,3 +22,4 @@
 .lm-sum b { font-variant-numeric: tabular-nums; }
 .lm-field { display: grid; gap: 2px; font-size: .85rem; }
 .lm-field input { min-width: 260px; }
+.lm-tbl td.lm-time { white-space: nowrap; }
