@@ -72,6 +72,8 @@ the Python engine (87 checks).
 - `docs/ARCHITECTURE.md`: rules, geometry conventions, module map, the inspection loop.
 - `docs/LEGACY-REVIEW.md`: page-by-page review of the legacy app, mapped to this one.
 - `docs/MORNING-BRIEF.md`: what was built overnight, what was verified, what comes next.
+- `docs/REQUESTS-FOR-IT.md`: what IT has to change on the station PC (camera network card, firewall, shift-report
+  share, start-up task, power settings), step by step, with how to check each change.
 
 ## Layout
 

@@ -44,7 +44,7 @@ checks are one-sided. Studio's Teach button benefits too.
 2. **Whole-frame focus is content-dependent**: a part without its label looked "blurry". Production stations should
    measure focus on a fixed fiducial (QA 13b condition a).
 3. **Two whites are only 3.9 dE00 apart** in the synthetic catalogue; colour ID warns it may reject them as ambiguous.
-   Expect the same with Wimbledon White vs Oxford White on real parts.
+   Expect the same with two near-identical factory whites on real parts.
 4. Simulation and setup results never count as production; a fresh install starts in setup mode.
 5. The demo program was approved by the seed's "demo-quality" user so the demo runs end to end. The audit log says
    it is demo content; nothing real is approved automatically.
