@@ -102,6 +102,8 @@ TINT_NUDGE = 0.02               # ... a white-balance change moves log2(red / bl
 WB_WARMER_WITH_HIGHER_K = True  # a higher white-balance temperature makes the picture warmer (more red, less blue)
 RETRY_LEG_S = 0.6               # resettle_imaging: the longest wait for each leg of the proof write
 SAME_SCENE_CORR = 0.95          # two frames' 32x18 thumbnails correlate this well: the same view (only the level differs)
+CLEAR_JUMP_CORR = 0.97          # ... or their 8x5 thumbnails this well, with a jump of twice the move asked (the head
+                                # starting to turn in the very frame the camera applied the write)
 _DIR_AUTOS = ("ExposureAuto", "GainAuto", "BalanceWhiteAuto")
 
 
@@ -1061,16 +1063,23 @@ def _frame_stats(image: Any) -> tuple[float, float, Any]:
         return float("nan"), float("nan"), None
 
 
-def _same_scene(a: Any, b: Any) -> bool:
-    """Two thumbnails show the same view (a level or colour change only): correlation >= SAME_SCENE_CORR. A picture
-    without structure (flat, or unknown) cannot tell: the same."""
+def _corr(a: Any, b: Any) -> float:
+    """Correlation of two thumbnails; 1.0 when either has no structure (flat, or unknown: cannot tell)."""
     if a is None or b is None:
-        return True
+        return 1.0
     sa, sb = float(a.std()), float(b.std())
     if sa < 0.5 or sb < 0.5:
-        return True
-    corr = float(((a - a.mean()) * (b - b.mean())).mean()) / (sa * sb)
-    return corr >= SAME_SCENE_CORR
+        return 1.0
+    return float(((a - a.mean()) * (b - b.mean())).mean()) / (sa * sb)
+
+
+def _same_scene(a: Any, b: Any) -> bool:
+    """Two thumbnails show the same view (a level or colour change only): correlation >= SAME_SCENE_CORR."""
+    return _corr(a, b) >= SAME_SCENE_CORR
+
+
+def _coarse(t: Any) -> Any:
+    return None if t is None else cv2.resize(t, (8, 5), interpolation=cv2.INTER_AREA)
 
 
 def _scene_moved(before: Any, thumbs: list[Any]) -> bool:
@@ -1096,14 +1105,18 @@ def _evidence(pend: Mapping[str, Any], seq: list[tuple[int, float, Any, Any]], t
             continue
         for i in range(max(0, j - 3), j):
             ti, li, ci, hi = seq[i]
-            if not _same_scene(hi, hj) or not li:
+            if not li:
                 continue
+            same = _same_scene(hi, hj)
             e, _, w = _level_expectation(pend, [li], level_max)
             if e is not None:
                 level_needed, what = True, w
                 moved = math.log2(max(lj, 1e-6) / li)
-                if level_at is None and ((e > 0 and moved >= e) or (e < 0 and moved <= e)):
+                clear = same or (_corr(_coarse(hi), _coarse(hj)) >= CLEAR_JUMP_CORR and abs(moved) >= 2.0 * abs(e))
+                if level_at is None and clear and ((e > 0 and moved >= e) or (e < 0 and moved <= e)):
                     level_at = tj
+            if not same:
+                continue
             te, _ = _tint_expectation(pend, [ci], li)
             if te is not None and cj is not None and cj == cj:
                 tint_needed = True

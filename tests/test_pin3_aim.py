@@ -48,7 +48,7 @@ HOME = (-10, -15, 2000)
 LABEL_DEG = (-17.4, -16.3)
 STICKER_DEG = (-6.0, -11.0)
 ZOOM = 4000
-LATENCY = 0.2
+LATENCY = 0.5        # the PTZ command delay of the simulated head (live HD Camera: 0.854 s)
 TAUGHT = {"ExposureAuto": "Off", "ExposureTime": 15625.0, "Gain": 0, "Brightness": 0, "BalanceWhiteAuto": "Off",
           "WhiteBalanceTemperature": 4600}
 
@@ -301,14 +301,14 @@ class AimFleet:
         return None
 
 
-def _station(fleet: Any) -> StationServiceImpl:
+def _station(fleet: Any, latency: float = LATENCY) -> StationServiceImpl:
     """The station's real trigger path with the real AimShooter; the engine runs phase 1 (the aim targets), the
     final judgement and the evidence are stubbed: a trigger returns the pictures the engine got to judge."""
     st = object.__new__(StationServiceImpl)
     st._fleet = fleet
     st._station_id = "s1"
     st._aim = AimShooter(fleet, "s1", models=lambda role: SimpleNamespace(calibrated=True,
-                                                                           motion={"delay_s": LATENCY}))
+                                                                           motion={"delay_s": latency}))
     st._store, st._audit = Store(), Audit()
     st._clock = lambda: datetime(2026, 11, 26, 2, 0, tzinfo=UTC)
     st._engine = engine
@@ -323,6 +323,18 @@ def _station(fleet: Any) -> StationServiceImpl:
 
 
 def trigger(st: Any, prog: Any) -> dict[str, Any]:
+    # a cycle gap like the line's: a trigger within the head's command delay of the last return home finds it not
+    # yet moving (aim.py _confirm_home waits without the command delay - reported by lane PIN3, not changed here)
+    last = getattr(st, "_pin3_last_end", None)
+    if last is not None:
+        time.sleep(max(0.0, last + 1.0 - time.monotonic()))
+    try:
+        return _trigger_once(st, prog)
+    finally:
+        st._pin3_last_end = time.monotonic()
+
+
+def _trigger_once(st: Any, prog: Any) -> dict[str, Any]:
     run = _Run(iid=1, started="", t0=time.perf_counter(), day=date.today(), part_seq=0, variant=0, is_test=True,
                challenge_part=None, source="test")
     run.identified = True
@@ -359,10 +371,9 @@ def _identity() -> CameraIdentity:
                           strength=IdentityStrength.WEAK, production_allowed=False)
 
 
-@pytest.fixture
-def rig(monkeypatch):
+def _rig(monkeypatch: Any, latency: float = LATENCY) -> SimpleNamespace:
     """The PTZ simulator behind the fake DirectShow layer and the real USB handle; delay = 4 frames by default."""
-    optics, motion = real_like(W, H, latency=LATENCY)
+    optics, motion = real_like(W, H, latency=latency)
     drv = PtzSimDriver(scene=shared_scene(7), width=W, height=H, time_scale=1.0, optics=optics, motion=motion)
     sim = drv.open("PTZSIM-01")
     cam = drv.camera("PTZSIM-01")
@@ -378,11 +389,17 @@ def rig(monkeypatch):
     cap = DelayedCap(world, delay=4)
     h = uvc.UVCStreamHandle(_identity(), cap, 1, PATH, "HD Camera", [], factory=lambda index: cap)
     assert h.latest(3000) is not None
-    time.sleep(LATENCY + 0.8)
+    time.sleep(latency + 0.8)
     fleet = AimFleet(h)
-    yield SimpleNamespace(world=world, cap=cap, h=h, sim=sim, cam=cam, optics=optics, fleet=fleet,
-                          st=_station(fleet))
-    h.close()
+    return SimpleNamespace(world=world, cap=cap, h=h, sim=sim, cam=cam, optics=optics, fleet=fleet,
+                           st=_station(fleet, latency))
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    r = _rig(monkeypatch)
+    yield r
+    r.h.close()
     dshow.forget()
 
 
@@ -435,6 +452,28 @@ def test_an_aimed_shot_with_its_own_exposure_is_judged_on_a_picture_made_with_it
     assert rig.world.states[version_of(nxt["label"])]["ExposureTime"] == -6
     print(f"delay {delay}: label imaging {t['aim_label_imaging']} ms, settle {t.get('aim_label_settle')} ms, "
           f"ratio {ratio:.3f}")
+
+
+def test_a_write_applied_while_the_head_starts_turning_is_written_again_and_judged_right(monkeypatch):
+    """A head that starts turning within the frames the camera needs to apply the exposure (PTZ delay 0.1 s; the live
+    HD Camera's is 0.854 s): no two frames of one view show the change. Never judged on a guess - the shot writes it
+    again once at the target (proof via the previous value) and is judged with it: slower, never wrong."""
+    r = _rig(monkeypatch, latency=0.1)
+    try:
+        normal = program(r.cam, r.optics, number=101, sticker=False)
+        bright = program(r.cam, r.optics, {"ExposureAuto": "Off", "ExposureTime": 31250.0}, sticker=False)
+        trigger(r.st, normal)
+        ref = judged(trigger(r.st, normal))
+        out = trigger(r.st, bright)
+        lab = judged(out)["label"]
+        assert r.world.states[version_of(lab)]["ExposureTime"] == -5
+        assert mean(lab) / mean(ref["label"]) == pytest.approx(math.sqrt(2.0), rel=0.12)
+        assert out["timings"]["aim_label_imaging"] < 3500.0
+        print(f"head turning at once: label imaging {out['timings']['aim_label_imaging']} ms "
+              f"({r.st._aim.last['label'].imaging_note})")
+    finally:
+        r.h.close()
+        dshow.forget()
 
 
 def test_no_extra_wait_and_no_timing_key_when_nothing_changed(rig):
