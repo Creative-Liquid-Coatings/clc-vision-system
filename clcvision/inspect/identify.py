@@ -160,7 +160,9 @@ def build_library(ctx: Any, *, analyse_missing: bool = True, budget_s: float = 6
                         ref = None
         entries.append(program_entry(prog, ref))
     lib = cad_library(ctx)
-    covered = {p for e in entries for p in (e.get("cad_parts") or [])}
+    # lane HAND: a program covers only its own drawing - its twin's drawing (kept in the program for the hand check)
+    # stays in the list, so the other hand is named as a drawing instead of being a program's bad score
+    covered = {p for e in entries for p in own_parts(e)}
     entries += cad_entries(lib, covered)
     return entries
 
@@ -345,7 +347,9 @@ def score_entry(pm: dict[str, Any], entry: dict[str, Any]) -> tuple[float, list[
     fits = pm.get("_cad_fits") or {}
     mine = [fits[p] for p in entry.get("cad_parts") or [] if p in fits]
     reg = pm.get("_cad_reg") or {}
-    regc = [reg["candidates"][p] for p in entry.get("cad_parts") or [] if p in (reg.get("candidates") or {})]
+    # lane HAND: a program is for its own part (No.102 keeps both twins' drawings for the hand check, so matching on
+    # every drawing made it fit whichever hand was decided)
+    regc = [reg["candidates"][p] for p in own_parts(entry) if p in (reg.get("candidates") or {})]
     if regc:                                  # 3D registration (lane MAP2): overlap, holes, clip sides, label
         c = max(regc, key=lambda c: (c["hand_score"], c["iou"]))
         if c["iou"] >= 0.8:
@@ -423,13 +427,18 @@ def identify(pm: dict[str, Any], library: list[dict[str, Any]], top: int = 5, ca
     pmx["_cad_fits"] = fits
     pmx["_cad_twins"] = {p: _pair_of(p, library)[1:] for p in parts}
     reg = None
-    if image is not None and fits and max(fits.values()) >= CAD_3D_MIN_FIT:
+    # lane HAND: with a drawn area the 3D check cuts the part out itself (the part map's outline of a too-wide area
+    # was the drawer cabinet, and its 2D fit then kept the 3D check from running at all)
+    if image is not None and parts and ((fits and max(fits.values()) >= CAD_3D_MIN_FIT) or pm.get("region")):
         from .detect.cadfit import register_hands
-        top_part = max(fits, key=lambda k: fits[k])
+        top_part = max(fits, key=lambda k: fits[k]) if fits else parts[0]
         pair = _pair_of(top_part, library)
         reg = register_hands(image, pm, cad, pair, focal=focal, progress=progress)
         pmx["_cad_reg"] = reg
+        if reg and reg.get("part_colour"):      # the part's own pixels, not the area's (the cabinet looked brown)
+            pmx["summary"] = {**(pmx.get("summary") or {}), "part_colour": reg["part_colour"]}
     for entry in library:
+        entry = _with_hand(entry, cad)
         score, why, against = score_entry(pmx, entry)
         ranked.append({"number": entry.get("number"), "revision": entry.get("revision"), "name": entry.get("name"),
                        "kind": entry.get("kind", "program"), "part_numbers": entry.get("part_numbers") or [],
@@ -470,6 +479,29 @@ def identify(pm: dict[str, Any], library: list[dict[str, Any]], top: int = 5, ca
         if reg.get("message") and not unknown_hand:
             out["message"] += " " + reg["message"]
     return out
+
+
+def own_parts(entry: dict[str, Any]) -> list[str]:
+    """The drawings an entry is FOR: a program's own part numbers among its CAD drawings (its twin's drawing is
+    there only for the hand check), else its first drawing; a drawing entry is its own."""
+    cps = [str(p) for p in entry.get("cad_parts") or []]
+    pns = {str(p) for p in entry.get("part_numbers") or []}
+    return [p for p in cps if p in pns] or cps[:1]
+
+
+def _with_hand(entry: dict[str, Any], cad: Any) -> dict[str, Any]:
+    """A program entry gets the hand of its own drawing (lane HAND: No.102 had none, so 'RH' read on the label and
+    the 3D hand never counted for it)."""
+    if entry.get("hand") or cad is None:
+        return entry
+    for pn in own_parts(entry):
+        try:
+            hand = cad.get(pn).hand
+        except Exception:  # noqa: BLE001 - a drawing that cannot be read gives no hand
+            continue
+        if hand:
+            return {**entry, "hand": hand}
+    return entry
 
 
 def _pair_of(part: str, library: list[dict[str, Any]]) -> list[str]:

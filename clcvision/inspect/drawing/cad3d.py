@@ -31,6 +31,7 @@ from ...cad.render import CameraPose, project, silhouette_mask
 from .geometry import perimeter, resample, seg_points, split_by_corners
 from .model import DrawingError
 from .segment import PartShape, SegmentError, from_partmap, segment_part, to_bgr
+from .. import hand as handmod
 
 SIL_PARAMS = {"band_mm": 25.0, "work_px": 240, "tolerance_mm": 2.0, "min_tolerance_px": 4.0, "iterations": 1,
               "min_region_px": 30.0}
@@ -164,12 +165,17 @@ def _border_share(outer: np.ndarray, area: np.ndarray | None) -> float:
 
 
 def _side_and_hand_fn() -> Callable[..., dict[str, Any]] | None:
-    """The lead's A/B-side + hand decision (clcvision.inspect.auto_cad.side_and_hand), when that module exists."""
-    try:
-        from ..auto_cad import side_and_hand
-    except ImportError:
-        return None
-    return side_and_hand
+    """The A/B-side + hand decision. Lane HAND: inspect/hand.decide - the same decision as Inspect > Identify and the
+    one-click wizard (text on the part, then the ribs / clip towers inside the outline), over both sides of both
+    hands; it replaces auto_cad.side_and_hand here."""
+    return _hand_decide
+
+
+def _hand_decide(image: np.ndarray, candidates: list[dict[str, Any]], mask: Any = None, texts: Any = None,
+                 fast: bool = False) -> dict[str, Any]:
+    d = handmod.decide(image, [dict(c) for c in candidates], texts=list(texts or []), fast=fast)
+    return {"side": d["side"], "hand": d["hand"], "part_number": d["part_number"], "confident": d["confident"],
+            "decided_by": d["decided_by"], "evidence": d["evidence"], "scores": d["scores"]}
 
 
 def _partmap_texts(pm: dict[str, Any] | None) -> list[str]:
@@ -344,9 +350,26 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     pm_ok, pm_why = partmap_outline_confident(partmap, (w, h)) if partmap else (False, "no part map")
     want_pm = use_partmap is True or (isinstance(use_partmap, str) and use_partmap.lower() in ("yes", "true", "on")) \
         or (use_partmap == "auto" and pm_ok)
-    if partmap and want_pm:
+    reseg: dict[str, Any] = {}
+    hand_mask = None
+    if region is not None and len(region) >= 3:
+        # lane HAND: a drawn area -> the part cut out the way Identify and the wizard do it (inspect/hand.part_mask:
+        # GrabCut with a wide background ring), before the part map's outline (QA4 live: the part map of a too-wide
+        # area was the drawer cabinet) and before the colour split (it took the cabinet behind the part's concave
+        # edge for part, and the drawing then lined up as the other hand: NG 'short shot 8.7 %')
+        try:
+            hm, hm_info = handmod.part_mask(img, np.asarray(region, np.float64).reshape(-1, 2), fill_holes=False)
+        except cv2.error:            # pragma: no cover - degenerate picture
+            hm, hm_info = None, {"loose": True, "why": "GrabCut failed"}
+        reseg["hand_mask"] = {k: v for k, v in hm_info.items() if k in ("share", "border", "loose", "why", "ms")}
+        if hm is not None and not hm_info.get("loose"):
+            got = _shape_from_mask(hm, hm_info)
+            if got is not None:
+                part, hand_mask = got, hm
+                reseg["used"] = "hand mask"
+    if part is None and partmap and want_pm:
         part = from_partmap(partmap)
-    elif partmap and use_partmap == "auto":
+    elif part is None and partmap and use_partmap == "auto":
         warnings.append(f"The part map outline was not used ({pm_why}): the part was found in the picture again.")
     user_area = None
     if region is not None and len(region) >= 3:
@@ -357,7 +380,6 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         except (TypeError, ValueError):
             user_area = None
     grown = grow_area(user_area, (w, h), area_margin) if user_area is not None else None
-    reseg: dict[str, Any] = {}
     if part is None:
         try:
             part = segment_part(img, region)
@@ -391,59 +413,35 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     hi = np.ceil(part.outer.max(axis=0)).astype(int)
     pad = 10
     box = (max(0, lo[0] - pad), max(0, lo[1] - pad), min(w, hi[0] + pad), min(h, hi[1] + pad))
-    mask = _filled(part, (h, w))
+    mask = hand_mask if hand_mask is not None else _filled(part, (h, w))
     timings = {"part_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
     prog(0.2, f"Registering {model.part_number} {model.hand}".strip())
     t1 = time.perf_counter()
     tried = []
     starts = _start_poses(start_poses, partmap, (w, h), [model] + ([twin] if twin is not None else []))
     start_used: dict[str, str] = {}
-    for n_c, cand in enumerate([model] + ([twin] if twin is not None else [])):
-        if n_c:
-            prog(0.4, f"Registering {cand.part_number} {cand.hand} (the other hand)".strip())
-        hint, how = starts.get(cand.part_number, (None, None))
-        if n_c and model.part_number not in start_used:
-            hint = None                 # the drawing itself was searched from scratch: so is its twin (as before)
-        quick = fast and hint is not None
-        if hint is None and n_c and fast and model.part_number in start_used \
-                and not isinstance(tried[0][2], Exception):
-            # the twin from the drawing's pose turned over, as Identify does: a rougher start than a pose found on
-            # this picture, so it gets the full-quality fit (Identify's own twin fit)
-            hint, how = _mirrored(tried[0][2].pose, model, cand), "the drawing's pose turned over"
-        reg = None
-        if hint is not None:
-            try:
-                reg = register(img, cand, box, focal=focal, mask=mask, hint=hint, fast=quick, check=cancel_check)
-            except RegistrationError:
-                reg = None
-            if reg is not None and n_c == 0 and reg.iou < START_MIN_IOU:
-                # a start pose found on another outline (Identify's own segmentation) can settle in a poorer local
-                # fit when this picture's outline is unclear: only a clean fit is kept, else the full search runs
-                # (on the stored pictures the full search then gives exactly the result of before)
-                reg = None
-            if reg is not None:
-                start_used[cand.part_number] = str(how)
-        if reg is None:
-            try:
-                reg = register(img, cand, box, focal=focal, mask=mask, fast=fast, check=cancel_check)
-            except RegistrationError as exc:
-                tried.append((0.0, cand, exc))
-                continue
-        tried.append((reg.iou, cand, reg))
-    timings["register_ms"] = round((time.perf_counter() - t1) * 1000.0, 1)
-    tried.sort(key=lambda x: -x[0])
-    best_iou, best_model, reg = tried[0]
-    if isinstance(reg, Exception) or best_iou <= 0:
-        raise DrawingError(f"The 3D drawing could not be lined up with the part: {reg}",
+    # lane HAND: both sides of both hands (each drawing on its own - from its start pose when there is one - and
+    # each turned over from the other); the side module (_side_and_hand_fn -> inspect/hand.decide, shared with
+    # Identify and the wizard: text on the part, then the ribs / clip towers inside the outline) picks one
+    models = [model] + ([twin] if twin is not None else [])
+    try:
+        hyps = handmod.hypotheses(img, mask, box, models, focal=float(focal or 0.615 * w), fast=fast,
+                                  check=cancel_check,
+                                  start_poses={pn: sp for pn, (sp, _how) in starts.items() if sp is not None},
+                                  min_start_iou=START_MIN_IOU, register_fn=lambda *a, **k: register(*a, **k),
+                                  progress=lambda fr, t: prog(0.2 + 0.35 * fr, t))
+    except handmod.HandError as exc:
+        raise DrawingError(f"The 3D drawing could not be lined up with the part: {exc}",
                            "Check that this is the right part number, that the whole part is in the picture and in the "
-                           "drawn area, and try again.")
-    own = next(x for x in tried if x[1] is model)
-    # geometry (pose, silhouette, holes) from the better fit: a mirror twin at the mirrored pose has the same
-    # silhouette, so short shot / flash are the same whichever hand the part is
-    sil_twin = best_model is not model and best_iou > own[0] + 0.02
-    if not sil_twin:
-        best_model, reg = model, own[2] if not isinstance(own[2], Exception) else reg
-    pose = reg.pose
+                           "drawn area, and try again.") from exc
+    for c in hyps:
+        if c.get("started"):
+            start_used.setdefault(c["part_number"], str(starts.get(c["part_number"], (None, "start pose"))[1]))
+    for c in hyps:
+        src = str(c.get("source") or "")
+        if src.startswith("turned over from ") and src[len("turned over from "):] in start_used:
+            start_used.setdefault(c["part_number"], "the drawing's pose turned over")
+    timings["register_ms"] = round((time.perf_counter() - t1) * 1000.0, 1)
     # ------------------------------------------------------------------ side, then hand
     t_h = time.perf_counter()
     texts = _partmap_texts(partmap)
@@ -454,13 +452,13 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     hint = hand_hint(texts, model, twin)
     decision: dict[str, Any] = {"method": "silhouette", "side": None, "confident": True, "evidence": [],
                                 "scores": []}
-    sh_fn = _side_and_hand_fn() if twin is not None else None
+    sh_fn = _side_and_hand_fn() if twin is not None and len({c["part_number"] for c in hyps}) > 1 else None
     if sh_fn is not None:
-        cands = [{"part_number": c.part_number, "hand": c.hand, "model": c, "pose": r.pose, "iou": float(i)}
-                 for i, c, r in tried if not isinstance(r, Exception)]
+        cands = [{k: c[k] for k in ("part_number", "hand", "model", "pose", "iou", "side", "source", "edge_fit_px")}
+                 for c in hyps]
         try:
             try:
-                sh = sh_fn(img, cands, mask=mask, texts=texts, fast=fast and bool(start_used))
+                sh = sh_fn(img, cands, mask=mask, texts=texts, fast=False)
             except TypeError:
                 try:
                     sh = sh_fn(img, cands, mask=mask, texts=texts)
@@ -483,6 +481,26 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
             # module that still calls it confident is overruled
             if by == "outline":
                 decision["confident"] = False
+    # geometry (pose, silhouette, holes): the decided hypothesis (its part number and side); unsure -> the best
+    # outline overlap (a mirror twin at the mirrored pose has nearly the same silhouette, so short shot / flash are
+    # judged the same whichever hand the part is)
+    geo = None
+    if decision.get("confident") and decision.get("part_number"):
+        mine = [c for c in hyps if c["part_number"] == decision["part_number"]]
+        same_side = [c for c in mine if c["side"] == decision.get("side")]
+        geo = max(same_side or mine, key=lambda c: c["iou"]) if (same_side or mine) else None
+    if geo is None:
+        geo = max(hyps, key=lambda c: c["iou"])
+    by_pn: dict[str, dict[str, Any]] = {}
+    for c in sorted(hyps, key=lambda c: -c["iou"]):
+        by_pn.setdefault(c["part_number"], c)
+    by_pn[geo["part_number"]] = geo
+    tried = sorted(((float(c["iou"]), c["model"], _Fit(c)) for c in by_pn.values()), key=lambda x: -x[0])
+    own = next((x for x in tried if x[1] is model), (0.0, model, RegistrationError("not lined up")))
+    best_iou, best_model, reg = float(geo["iou"]), geo["model"], _Fit(geo)
+    pose = reg.pose
+    if twin is None:
+        decision["side"] = geo["side"]
     if decision["method"] == "silhouette":
         decision["hand"] = best_model.hand if twin is not None else None
         if twin is not None:
@@ -504,6 +522,23 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                             "check the part.")
             decision["confident"] = False
     timings["hand_ms"] = round((time.perf_counter() - t_h) * 1000.0, 1)
+    if decision["confident"] and decision.get("hand") and geo["hand"] != decision["hand"]:
+        # lane HAND: the hand came from text on the part after the side check: the geometry follows it (the hand's
+        # best hypothesis among the outlines that fit, by its inside)
+        mine = [c for c in hyps if c["hand"] == decision["hand"]]
+        if mine:
+            top_iou = max(c["iou"] for c in hyps)
+            inside = {(s.get("part_number"), s.get("side")): float(s.get("structure") or 0.0)
+                      for s in decision.get("scores") or [] if isinstance(s, dict)}
+            geo = max(mine, key=lambda c: (c["iou"] >= top_iou - handmod.OUTLINE_BAND,
+                                           inside.get((c["part_number"], c["side"]), 0.0), c["iou"]))
+            by_pn[geo["part_number"]] = geo
+            tried = sorted(((float(c["iou"]), c["model"], _Fit(c)) for c in by_pn.values()), key=lambda x: -x[0])
+            own = next((x for x in tried if x[1] is model), own)
+            best_iou, best_model, reg = float(geo["iou"]), geo["model"], _Fit(geo)
+            pose = reg.pose
+            if not decision.get("side"):
+                decision["side"] = geo["side"]
     hand_found = decision.get("hand") if decision["confident"] else None
     wrong_hand = twin is not None and hand_found is not None and hand_found != model.hand
     if twin is not None and not decision["confident"]:
@@ -543,6 +578,10 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
             area_info["outside_grown_pct"] = round(100.0 * out_grown, 2)
             if out_grown > 0.005:
                 ignore = [_outside_polygon(grown, (w, h))]
+        drawn_px = float((_area_mask(user_area, (w, h)) > 0).sum())
+        if drawn_px > 0 and sil_px / drawn_px < WIDE_AREA:
+            warnings.append(f"The drawn area is about {drawn_px / sil_px:.0f} times the part: furniture next to the part "
+                            "can be judged as flash and the hand may not be told - draw the area closer round the part.")
         if out_user > CUT_SHARE:
             area_info["cuts_part"] = True
             msg = (f"The area cuts the part: draw it a little wider ({100.0 * out_user:.0f} % of the drawing's "
@@ -631,12 +670,26 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     out = [s for s in seg_out if s["status"] == "out"]
     # the verdict is the station's silhouette check (inspect.silhouette default limits); the per-edge deviations of a
     # 3D part are shown for information (a 3D edge at another depth than the part's centre reads a few mm off)
-    if stats["missing_pct"] > 2.0:
-        reasons.append(f"Short shot: {stats['missing_pct']:.1f} % of the drawing area has no material.")
-    elif stats["largest_missing_pct"] > 1.0:
-        reasons.append(f"Short shot: one area of {stats['largest_missing_mm2']:.0f} mm\u00b2 has no material.")
-    if stats["extra_pct"] > 3.0:
-        reasons.append(f"Flash: {stats['extra_pct']:.1f} % material outside the drawing.")
+    # lane HAND: judged on what BOTH the station's silhouette check and the part cut-out (inspect/hand.part_mask)
+    # call missing / extra, and only on areas thicker than an edge band: on the live black RH panel the dark side
+    # walls and flanges against the dark cabinet read as "no material" (8 % short shot on the good part)
+    judged = _judge_material(stats, hand_mask, sil, ppm, ignore, _side_walls(best_model, pose, (w, h)))
+    lim = JUDGE_LIMITS
+    if judged["missing_pct"] > lim["missing_pct"]:
+        reasons.append(f"Short shot: {judged['missing_pct']:.1f} % of the drawing area has no material.")
+    elif judged["largest_missing_pct"] > lim["largest_missing_pct"]:
+        reasons.append(f"Short shot: one area of {judged['largest_missing_mm2']:.0f} mm\u00b2 has no material.")
+    if judged["extra_pct"] > lim["extra_pct"]:
+        reasons.append(f"Flash: {judged['extra_pct']:.1f} % material outside the drawing.")
+    elif judged["largest_extra_pct"] > lim["largest_extra_pct"]:
+        reasons.append(f"Flash: one area of {judged['largest_extra_mm2']:.0f} mm\u00b2 of material outside the drawing.")
+    if judged["band_missing_pct"] + judged["band_extra_pct"] + judged.get("side_wall_missing_pct", 0.0) >= 0.5:
+        warnings.append(f"Not judged: thin bands along the edge (up to {BAND_MM:g} mm wide: "
+                        f"{judged['band_missing_pct']:.1f} % 'missing', {judged['band_extra_pct']:.1f} % 'extra') and "
+                        f"side walls seen edge-on ({judged.get('side_wall_missing_pct', 0.0):.1f} % 'missing') - dark "
+                        "walls and flanges against a dark background read as background, and the moulding is not the "
+                        "drawing to the millimetre. Small defects need the program's taught good outline (Silhouette "
+                        "tool).")
     if stats["out_of_view_pct"] > 1.0:
         reasons.append(f"{stats['out_of_view_pct']:.0f} % of the part is outside the picture.")
     verdict = "NG" if reasons else "OK"
@@ -681,6 +734,7 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                  "evidence": decision["evidence"], "scores": _plain(decision.get("scores") or [])},
         "silhouette": {k: (round(float(v), 3) if isinstance(v, (int, float)) and math.isfinite(float(v)) else None)
                        for k, v in stats.items() if not k.endswith("_contours")},
+        "judged": judged,
         "area": area_info,
         "part": {"source": part.source, "outline_px": np.round(part.outer[np.linspace(0, len(part.outer) - 1,
                  min(800, len(part.outer))).astype(int)], 1).tolist(), "holes_px": [], "area": None,
@@ -698,6 +752,112 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                     "max_dev": round(float(np.abs(devs).max()), 3), "mean_dev": round(float(np.abs(devs).mean()), 3)},
         "warnings": warnings, "timings_ms": timings, "image_size": [int(w), int(h)],
     }
+
+
+WIDE_AREA = 0.33         # lane HAND: the drawing covers less than this share of the drawn area -> 'draw it closer'
+BAND_MM = 10.0           # lane HAND: missing / extra areas no thicker than this along the edge are not judged
+# lane HAND, measured on the black RH arch panel: the good part (live HD Camera x 3 pictures x 2 areas, reference photo
+# rh_good) judges at most 3.1 % / 1.44 % missing and 2.3 % / 1.64 % extra; a corner cut of 70 px radius
+# (testing.cut_corner) gives a 1.96 % area, 110 px 2.71 %. Smaller defects need the program's taught good outline.
+JUDGE_LIMITS = {"missing_pct": 4.0, "largest_missing_pct": 1.8, "extra_pct": 3.0, "largest_extra_pct": 2.0}
+
+
+SIDE_WALL = 0.35         # drawing surfaces seen this edge-on (|normal . view axis| below it) are side walls
+
+
+def _side_walls(model: CadModel, pose: CameraPose, size: tuple[int, int]) -> np.ndarray | None:
+    """Full-frame mask of the drawing's surfaces seen nearly edge-on (side walls, the flange's rim): dark and in
+    shadow on a real part, they read as background (lh_good: a 4.6 % 'short shot' along the left wall)."""
+    try:
+        from ..auto_cad import shade
+        w, h = size
+        sc = min(1.0, 960.0 / float(w))
+        r = shade(model, pose, (w, h), sc, light=np.array([0.0, 0.0, 1.0]))
+        wall = ((r.mask > 0) & (r.intensity < SIDE_WALL)).astype(np.uint8) * 255
+        wall = cv2.dilate(wall, np.ones((3, 3), np.uint8))
+        return cv2.resize(wall, (w, h), interpolation=cv2.INTER_NEAREST)
+    except Exception:  # noqa: BLE001 - without the render every missing area is judged
+        return None
+
+
+def _judge_material(stats: dict[str, Any], hand_mask: np.ndarray | None, sil: np.ndarray, ppm: float,
+                    ignore: list[np.ndarray] | None = None, walls: np.ndarray | None = None) -> dict[str, Any]:
+    """Missing / extra material the verdict judges (% of the drawing's area): the station's silhouette check's areas,
+    kept only where the part cut-out agrees (when there is one), split into edge bands (thickness <= BAND_MM) that
+    are reported only, and thicker areas that are judged."""
+    h, w = sil.shape[:2]
+    area = float((sil > 0).sum()) or 1.0
+    ppm = float(ppm) if ppm and math.isfinite(float(ppm)) and ppm > 0 else 1.0
+    out: dict[str, Any] = {"method": "station check AND part cut-out" if hand_mask is not None else "station check",
+                           "band_mm": BAND_MM, "limits": dict(JUDGE_LIMITS)}
+    skip = None
+    if ignore:
+        skip = np.zeros((h, w), np.uint8)
+        for q in ignore:
+            q = np.asarray(q, np.float64).reshape(-1, 2)
+            if len(q) >= 3:
+                cv2.fillPoly(skip, [np.round(q).astype(np.int32)], 255)
+    for kind, key in (("missing", "missing_contours"), ("extra", "extra_contours")):
+        m = np.zeros((h, w), np.uint8)
+        for c in stats.get(key) or []:
+            c = np.asarray(c, np.float64).reshape(-1, 2)
+            if len(c) >= 3:
+                cv2.fillPoly(m, [np.round(c).astype(np.int32)], 255)
+        if hand_mask is not None:
+            agree = ((sil > 0) & (hand_mask == 0)) if kind == "missing" else ((sil == 0) & (hand_mask > 0))
+            m[~agree] = 0
+        if skip is not None:
+            m[skip > 0] = 0
+        wall_px = 0.0
+        if kind == "missing" and walls is not None:
+            on_wall = (m > 0) & (walls > 0)
+            wall_px = float(on_wall.sum())
+            m[on_wall] = 0
+        judged_px, band_px, largest = 0.0, 0.0, 0.0
+        n, lab, st, _ = cv2.connectedComponentsWithStats((m > 0).astype(np.uint8))
+        for i in range(1, n):
+            x, y, bw, bh, a = (int(v) for v in st[i])
+            one = (lab[y:y + bh, x:x + bw] == i).astype(np.uint8)
+            dt = cv2.distanceTransform(np.pad(one, 1), cv2.DIST_L2, 3)
+            thick_mm = 2.0 * float(dt.max()) / ppm
+            if thick_mm <= BAND_MM:
+                band_px += a
+            else:
+                judged_px += a
+                largest = max(largest, float(a))
+        out[f"{kind}_pct"] = round(100.0 * judged_px / area, 3)
+        out[f"largest_{kind}_pct"] = round(100.0 * largest / area, 3)
+        out[f"largest_{kind}_mm2"] = round(largest / (ppm * ppm), 1)
+        out[f"band_{kind}_pct"] = round(100.0 * band_px / area, 3)
+        if kind == "missing":
+            out["side_wall_missing_pct"] = round(100.0 * wall_px / area, 3)
+    return out
+
+
+class _Fit:
+    """A hypothesis of inspect/hand in the shape of a cad.register result (pose, iou, edge_fit_px)."""
+
+    def __init__(self, c: dict[str, Any]) -> None:
+        self.pose = c["pose"]
+        self.iou = float(c["iou"])
+        e = c.get("edge_fit_px")
+        self.edge_fit_px = float(e) if e is not None else float("nan")
+
+
+def _shape_from_mask(mask: np.ndarray, info: dict[str, Any]) -> PartShape | None:
+    """PartShape (outer outline + openings) from a part mask (inspect/hand.part_mask)."""
+    cs, hier = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if not cs or hier is None:
+        return None
+    hier = hier[0]
+    outer_i = max((i for i in range(len(cs)) if hier[i][3] < 0), key=lambda i: cv2.contourArea(cs[i]), default=None)
+    if outer_i is None or cv2.contourArea(cs[outer_i]) < 100:
+        return None
+    holes = [cs[i].reshape(-1, 2).astype(np.float64) for i in range(len(cs))
+             if hier[i][3] == outer_i and cv2.contourArea(cs[i]) >= 12 and len(cs[i]) >= 4]
+    return PartShape(cs[outer_i].reshape(-1, 2).astype(np.float64), holes, "segmentation",
+                     {"method": "grabcut (wide ring, lane HAND)", "part_share": info.get("share"),
+                      "border": info.get("border")})
 
 
 START_MIN_IOU = 0.9      # SPEED3: a refined start pose is kept when the drawing's outline overlap is at least this

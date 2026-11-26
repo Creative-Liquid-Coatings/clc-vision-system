@@ -270,6 +270,10 @@ def colour_word(lab: Any) -> str:
     c = math.hypot(a, b)
     if L > 78 and c < 22:                  # white under warm or cool light
         return "white"
+    if L < 34 and c < 24:
+        # lane HAND: the black RH arch panel under the station's warm light on the HD Camera reads L 28-30, a 18-19,
+        # b 7 (chroma 20): it was called 'red' / 'brown'. A truly dark red or brown part has far more colour than that.
+        return "black" if L < 31 else "dark grey"
     if c < 10.0 or (L < 22 and c < 16) or (L < 30 and c < 13) or (L > 62 and c < 14):
         # (L < 30, c < 13: black plastic under warm light, L 24 a 10 b 0 - lane PTZREAL's mosaic was called 'red')
         if L < 25:

@@ -132,23 +132,52 @@ def _near(features: list[dict[str, Any]], types: tuple[str, ...], xy: list[float
     return best
 
 
+def _mask_colour(image: np.ndarray, mask: np.ndarray) -> dict[str, Any] | None:
+    """Median colour of the part's own pixels (lane HAND: the part map's colour of a too-wide area is the cabinet's)."""
+    from .base import colour_word
+    if image.ndim != 3 or mask is None or int((mask > 0).sum()) < 200:
+        return None
+    k = cv2.erode((mask > 0).astype(np.uint8), np.ones((7, 7), np.uint8))
+    if int(k.sum()) < 100:
+        k = (mask > 0).astype(np.uint8)
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)[k > 0].astype(np.float64)
+    L, a, b = np.median(lab, axis=0)
+    lab_real = [round(float(L) * 100.0 / 255.0, 1), round(float(a) - 128.0, 1), round(float(b) - 128.0, 1)]
+    return {"word": colour_word(lab_real), "lab": lab_real, "source": "the part's pixels (3D check)"}
+
+
 def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[str], *, focal: float | None = None,
                    progress: Callable[[float, str], None] | None = None, fast: bool = False) -> dict[str, Any] | None:
-    """3D registration of the part map's outline with the drawings 'parts' (a mirror pair is checked by hand).
+    """3D registration of the part with the drawings 'parts' (a mirror pair is checked by hand).
 
-    Returns {"ok", "message", "candidates": {part: {hand, iou, edge_fit_px, pose, sites, holes, hand_score,
-    evidence [..], against [..]}}, "best", "timings_ms"} or None when there is no outline / no drawing.
-    Lane SPEED3: cad.register fits the candidate views side by side in worker processes (identical results);
-    fast=True would refine the twin with the approximate fast path."""
-    from ...cad.model import mirror_axis
-    from ...cad.register import RegistrationError, hypotheses, register
+    Returns {"ok", "message", "candidates": {part: {hand, iou, edge_fit_px, pose, sites, holes, hand_score, side,
+    structure, evidence [..], against [..]}}, "best", "decided", "decided_by", "part_colour", "timings_ms"} or None
+    when there is no outline / no drawing.
+    Lane HAND: the part is cut out of the drawn area the way the wizard does it (inspect/hand.part_mask - the part
+    map's outline of a too-wide area was the drawer cabinet), both sides of both hands are lined up and the hand is
+    decided by inspect/hand.decide (label text, then the ribs / clip towers inside the outline) - the same decision
+    as the one-click wizard and Drawing compare. Clip sites and mounting holes stay as supporting evidence."""
+    from ...cad.register import hypotheses
+    from .. import hand as handmod
     prog = progress or (lambda f, t: None)
     h, w = image.shape[:2]
-    got = _outline_mask(pm, (w, h))
-    if got is None or lib is None or not parts:
+    if lib is None or not parts:
         return None
-    mask, box = got
     t0 = time.perf_counter()
+    region = pm.get("region")
+    mask_info: dict[str, Any] | None = None
+    if region is not None and len(region) >= 3 and image.ndim == 3:
+        mask, mask_info = handmod.part_mask(image, region)
+        if mask_info["loose"]:
+            return {"ok": False, "message": f"{handmod.DRAW_CLOSER} for the 3D check: {mask_info['why']}.",
+                    "candidates": {}, "best": None, "decided": False, "coarse": {}, "mask": mask_info,
+                    "timings_ms": {"total_ms": round((time.perf_counter() - t0) * 1000.0, 1)}}
+        box = handmod.mask_box(mask)
+    else:
+        got = _outline_mask(pm, (w, h))
+        if got is None:
+            return None
+        mask, box = got
     models = {}
     for pn in parts:
         try:
@@ -167,54 +196,56 @@ def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[
             hy = []
         coarse[pn] = float(hy[0]["coarse_iou"]) if hy else 0.0
     first = max(coarse, key=lambda k: coarse[k])
-    prog(0.2, f"Lining up drawing {first} in 3D")
+    order = [models[first]] + [m for pn, m in models.items() if pn != first]
     timings = {"coarse_ms": round((time.perf_counter() - t0) * 1000.0, 1)}
     t1 = time.perf_counter()
     try:
-        reg = register(image, models[first], box, focal=f, mask=mask, fast=fast)
-    except RegistrationError as exc:
+        hyps = handmod.hypotheses(image, mask, box, order, focal=f, fast=fast,
+                                  progress=lambda fr, t: prog(0.2 + 0.5 * fr, t))
+    except handmod.HandError as exc:
         return {"ok": False, "message": f"The drawing could not be lined up with the outline: {exc}",
-                "candidates": {}, "best": None, "coarse": coarse, "timings_ms": timings}
+                "candidates": {}, "best": None, "decided": False, "coarse": coarse, "mask": mask_info,
+                "timings_ms": timings}
     timings["register_ms"] = round((time.perf_counter() - t1) * 1000.0, 1)
-    regs = {first: reg}
-    for pn, m in models.items():
-        if pn == first:
-            continue
-        axis = mirror_axis(models[first], m)
-        prog(0.6, f"Checking the other hand ({pn})")
-        t2 = time.perf_counter()
-        try:
-            hint = twin_pose(reg.pose, models[first], axis) if axis is not None else reg.pose
-            regs[pn] = register(image, m, box, focal=f, hint=hint, mask=mask, fast=fast)
-        except RegistrationError:
-            pass
-        timings[f"twin_{pn}_ms"] = round((time.perf_counter() - t2) * 1000.0, 1)
+    summ = pm.get("summary") or {}
+    text_list = ([str(x) for x in summ.get("part_numbers") or []] + [str(c) for c in summ.get("codes") or []]
+                 + [str(t) for t in summ.get("texts") or []]
+                 + [str(ft.get("content")) for ft in pm.get("features") or [] if ft.get("type") == "label"
+                    and ft.get("content")])
+    prog(0.8, "Deciding the side and the hand")
+    t2 = time.perf_counter()
+    decision = handmod.decide(image, hyps, texts=text_list, fast=fast)
+    timings["hand_ms"] = round((time.perf_counter() - t2) * 1000.0, 1)
+    chosen = decision["chosen"]
+    regs = {chosen["part_number"]: chosen}
+    for c in sorted(hyps, key=lambda c: -c["iou"]):
+        regs.setdefault(c["part_number"], c)
     feats = pm.get("features") or []
-    part_size = float(max(np.ptp(np.asarray(pm["outline"])[:, 0]), np.ptp(np.asarray(pm["outline"])[:, 1])))
+    outline_pts = np.asarray(pm["outline"]) if pm.get("outline") else None
+    if mask_info is not None or outline_pts is None or len(outline_pts) < 3:
+        x0, y0, x1, y1 = box
+        part_size = float(max(x1 - x0, y1 - y0))
+    else:
+        part_size = float(max(np.ptp(outline_pts[:, 0]), np.ptp(outline_pts[:, 1])))
     radius = max(25.0, 0.05 * part_size)
-    texts = " ".join([str(x) for x in (pm.get("summary") or {}).get("part_numbers") or []]
-                     + [str(c) for c in (pm.get("summary") or {}).get("codes") or []]
-                     + [str(t) for t in (pm.get("summary") or {}).get("texts") or []]).upper()
+    texts = " ".join(text_list).upper()
+    decided = bool(decision["confident"]) and len(models) > 1
     cands = {}
     for pn, r in regs.items():
         m = models[pn]
-        sites = project_sites(m, r.pose, (w, h), radius)
-        holes = project_holes(m, r.pose, (w, h))
+        sites = project_sites(m, r["pose"], (w, h), radius)
+        holes = project_holes(m, r["pose"], (w, h))
         ev, ag = [], []
-        score = 0.0
         for s in sites:
             clip = _near(feats, ("clip", "fastener"), s["center"], s["radius"])
             s["clip_seen"] = clip is not None
             if not s["in_view"]:
                 continue
             if s["visible"] and clip is not None:
-                score += 1.0
                 ev.append(f"Clip site {s['id']} faces the camera and a clip is there.")
             elif s["visible"]:
-                score -= 0.3
                 ag.append(f"Clip site {s['id']} faces the camera but no clip was found there.")
             elif clip is not None:
-                score -= 1.0
                 ag.append(f"A clip is seen where {pn}'s clip site {s['id']} would face away from the camera.")
         seen_holes = sum(1 for hh in holes if _near(feats, ("hole", "slot"), hh["center"], max(15.0, 2.5 * hh["radius_px"])))
         if holes:
@@ -222,32 +253,42 @@ def register_hands(image: np.ndarray, pm: dict[str, Any], lib: Any, parts: list[
                 f"{seen_holes} of {len(holes)} mounting holes are at their drawing positions.")
         label = pn.upper() in texts.replace(" ", "")
         if label:
-            score += 3.0
             ev.insert(0, f"The label reads part number {pn}.")
         said = hand_word(texts)
         if said and m.hand:                       # a label printed "RH MIDNIGHT ..." (lane PTZREAL)
-            if said == m.hand.upper():
-                score += 2.0
-                ev.insert(0, f"The label says {said}.")
-            else:
-                score -= 2.0
-                ag.insert(0, f"The label says {said}, not {m.hand}.")
-        cands[pn] = {"part_number": pn, "hand": m.hand, "iou": round(float(r.iou), 4),
-                     "edge_fit_px": None if not math.isfinite(r.edge_fit_px) else round(float(r.edge_fit_px), 2),
-                     "pose": r.pose.to_dict(), "sites": sites, "holes": holes, "holes_seen": seen_holes,
+            (ev if said == m.hand.upper() else ag).insert(
+                0, f"The label says {said}." if said == m.hand.upper() else f"The label says {said}, not {m.hand}.")
+        is_best = pn == chosen["part_number"]
+        said_by_decision = " ".join(decision["evidence"])
+        if is_best:
+            ev = list(decision["evidence"]) + [e for e in ev if e not in said_by_decision]
+        elif decided:      # identify.score_entry puts "Not <hand>: " in front
+            ag = [said_by_decision] + [e for e in ag if e.split(",")[0].rstrip(".") not in said_by_decision]
+        score = float(r.get("structure", 0.0)) + (3.0 if (is_best and decided) else 0.0)
+        cands[pn] = {"part_number": pn, "hand": m.hand, "iou": round(float(r["iou"]), 4),
+                     "edge_fit_px": None if r.get("edge_fit_px") is None else round(float(r["edge_fit_px"]), 2),
+                     "pose": r["pose"].to_dict(), "side": r["side"], "structure": round(float(r.get("structure", 0.0)), 4),
+                     "sites": sites, "holes": holes, "holes_seen": seen_holes,
                      "hand_score": round(score, 3), "label": label, "evidence": ev, "against": ag}
-    best = max(cands.values(), key=lambda c: (c["hand_score"], c["iou"]))
+    best = cands[chosen["part_number"]]
     others = [c for c in cands.values() if c is not best]
-    margin = best["hand_score"] - max((c["hand_score"] for c in others), default=0.0)
-    decided = bool(others) and margin >= 1.0
     if decided:
-        msg = (f"{best['part_number']} {best['hand']}: the drawing lines up in 3D (overlap {best['iou']:.2f}) and "
-               f"the clip towers are on the side the camera sees.")
+        msg = (f"{best['part_number']} {best['hand']} seen from side {best['side']}: the drawing lines up in 3D "
+               f"(overlap {best['iou']:.2f}) and " + (
+                   "the label says so." if decision["decided_by"] == "label" else
+                   "the ribs and clip towers inside the outline match it."))
     elif others:
         msg = (f"The outline fits {', '.join(sorted(cands))} equally; the hand is not decided "
                "(read the part number on the label, or show the clip side).")
     else:
         msg = f"The drawing {best['part_number']} lines up in 3D (overlap {best['iou']:.2f})."
     timings["total_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
-    return {"ok": True, "message": msg, "candidates": cands, "best": best["part_number"], "decided": decided,
-            "margin": round(margin, 3), "coarse": coarse, "timings_ms": timings, "radius_px": round(radius, 1)}
+    out = {"ok": True, "message": msg, "candidates": cands, "best": best["part_number"], "decided": decided,
+           "decided_by": decision["decided_by"], "side": best["side"], "hypotheses": decision["scores"],
+           "margin": round(best["hand_score"] - max((c["hand_score"] for c in others), default=0.0), 3),
+           "coarse": coarse, "timings_ms": timings, "radius_px": round(radius, 1), "mask": mask_info}
+    if mask_info is not None:
+        colour = _mask_colour(image, mask)
+        if colour:
+            out["part_colour"] = colour
+    return out
