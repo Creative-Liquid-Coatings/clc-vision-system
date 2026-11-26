@@ -880,9 +880,9 @@ def _good_outline(prog: Program, sets: list[dict[str, np.ndarray]], runs: list[A
         if t.id in pos_flag:
             for k in ("missing_pct", "extra_pct", "largest_missing_pct", "largest_extra_pct"):
                 if cad.get(k):
-                    lim[k] = Limits(hi=round(min(100.0, max(cad[k]) + GOOD_CAD_GROSS), 2))
+                    lim[k] = Limits(hi=round(min(100.0, max(cad[k]) + GOOD_CAD_GROSS), 2), unit="%")
             if cad.get("out_of_view_pct"):
-                lim["out_of_view_pct"] = Limits(hi=round(max(1.0, max(cad["out_of_view_pct"]) + 1.0), 2))
+                lim["out_of_view_pct"] = Limits(hi=round(max(1.0, max(cad["out_of_view_pct"]) + 1.0), 2), unit="%")
             out["kept"].append(t.id)
         t.limits = lim
         res = dict(prog.resources.get(GOOD_KEY) or {})

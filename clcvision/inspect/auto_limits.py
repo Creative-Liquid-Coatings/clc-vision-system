@@ -637,7 +637,7 @@ def good_outline_limits(learned: dict[str, Any]) -> tuple[dict[str, Limits], lis
                 notes.append(f"{name}: one good picture measured {ranked[0]:.0f} mm2 against the others (a one-off: "
                              f"it is part of the taught outline now); the limit rests on the second worst.")
             worst = ranked[1]
-        limits[name] = Limits(hi=round(worst * (1.0 + rule["rel"]) + margin, 1))
+        limits[name] = Limits(hi=round(worst * (1.0 + rule["rel"]) + margin, 1), unit="mm2")
         if not xs:
             notes.append(f"{name}: no leave-one-out values (fewer than 2 good pictures) - the limit is the margin only "
                          f"({margin:.0f} mm2).")

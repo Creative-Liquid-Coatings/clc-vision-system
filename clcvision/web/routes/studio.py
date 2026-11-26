@@ -1015,9 +1015,9 @@ def studio_teach_outline(request: Request, number: int, body: dict[str, Any] = B
         cad = dict(new_spec.limits)
         for name in ("missing_pct", "extra_pct", "largest_missing_pct", "largest_extra_pct"):
             worst = max((float(x[name]) for x in rows_cad), default=0.0)
-            cad[name] = {"hi": round(min(100.0, worst + OUTLINE_CAD_GROSS), 2)}
+            cad[name] = {"hi": round(min(100.0, worst + OUTLINE_CAD_GROSS), 2), "unit": "%"}
         oov = max((float(x["out_of_view_pct"]) for x in rows_cad), default=0.0)
-        cad["out_of_view_pct"] = {"hi": round(max(1.0, oov + 1.0), 2)}
+        cad["out_of_view_pct"] = {"hi": round(max(1.0, oov + 1.0), 2), "unit": "%"}
         new_spec = ToolSpec.model_validate({**new_spec.model_dump(mode="json"), "limits": {
             k: (v.model_dump(mode="json", exclude_none=True) if hasattr(v, "model_dump") else v)
             for k, v in cad.items()}})
