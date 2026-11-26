@@ -112,6 +112,8 @@ def test_outline_ceiling_is_a_step_beyond_the_worst_good():
     assert max(good) < c["hi"] <= max(good) + 4.0
     c = al.propose_value([0.0] * 6, "outline_pct", old={"hi": 1.0})
     assert c["hi"] == pytest.approx(1.0) and c["cv"] is None and not c["unstable"]
+    c = al.propose_value([0.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.05, 0.0], "outline_pct", old={"hi": 1.0})
+    assert c["cv"] > 1.5 and not c["unstable"]               # a huge CV round zero is no spread worth a flag
     c = al.propose_value([2.0, 9.0, 1.0, 5.0], "outline_pct", old={"hi": 5.0})
     assert c["hi"] == pytest.approx(13.0) and "at_ceiling" in c["flags"]
 

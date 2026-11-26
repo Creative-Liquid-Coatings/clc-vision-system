@@ -289,7 +289,13 @@ def propose_value(values: list[Any], kind_name: str, *, old: Limits | dict[str, 
                 "hardly tell this good part from the fault here.")
     out["rule"] = "; ".join(rule_text)
     out["margin"] = min(margins) if margins else None
-    if cv is not None and kind.cv_max is not None and cv > kind.cv_max:
+    # "spreads too much": the variation is above the kind's limit AND the spread is larger than the kind's minimum
+    # margin - 0.00-0.05 % of outline difference has a huge CV but is no spread worth a flag
+    side_rule = next((getattr(kind, s) for s in sides if getattr(kind, s) is not None), None)
+    min_spread = 0.0
+    if side_rule is not None:
+        min_spread = side_rule.abs_margin * (float(window_px) if kind.rel_window and window_px else 1.0)
+    if cv is not None and kind.cv_max is not None and cv > kind.cv_max and (max(vals) - min(vals)) > min_spread:
         out["flags"].append("spread")
         out["reasons"].insert(0, f"The {kind.words} spreads {_fmt(min(vals), kind)}-{_fmt(max(vals), kind)} on the good "
                                  f"part (variation {cv * 100:.0f} %, more than {kind.cv_max * 100:.0f} %).")
