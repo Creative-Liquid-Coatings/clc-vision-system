@@ -245,8 +245,14 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                   author: str = "", home_features: dict[str, Any] | None = None, twin: str | None = None,
                   label_content: str | None = None, part_mask: np.ndarray | None = None,
                   source: str = "", shot_focus: dict[str, float | None] | None = None,
-                  focus_overshoot: int = 0) -> tuple[Program, dict[str, Any]]:
-    """The draft program and a report (per-site rows for the Review step, dropped tools, verification run)."""
+                  focus_overshoot: int = 0,
+                  rounds: list[dict[str, np.ndarray]] | None = None) -> tuple[Program, dict[str, Any]]:
+    """The draft program and a report (per-site rows for the Review step, dropped tools, verification run).
+
+    rounds (lane TUNE): the pictures of rounds 2..N of the same good part (role -> image; "main" = that round's
+    overview, "shot_NN" = its close-ups). The checks are taught on round 1; every limit is then set from the values of
+    ALL rounds with the documented rules of auto_limits (report["tune"]: per check min / mean / max, the limit, the
+    margin to the nearest good value, unstable checks with reason and suggestion, checks off by default)."""
     h, w = overview.shape[:2]
     notes: list[str] = []
     dropped: list[dict[str, str]] = []
@@ -459,6 +465,11 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     for alt in ident.get("alternatives") or []:
         hands.setdefault(alt["part_number"], alt.get("hand") or "")
     report = _settle(prog, imgs, notes, dropped, rows, part_numbers=parts)
+    report["rounds"] = 1 + len(rounds or [])
+    report["tune"] = _tune(prog, imgs, rounds, rows, notes, report) if rounds else None
+    if not rounds:
+        notes.append("Limits taught on one picture of the good part: use 3 or more rounds (Capture and teach) or "
+                     "'Set limits from good results' after test runs before approval.")
     prog.max_cycle_ms = int(min(120000, max(5000, plan.get("estimate_s", 10) * 1600 + 4000)))
     if plan.get("shots") or ptz_model is not None:
         how = f"{len(plan.get('shots') or [])} aimed shots"
@@ -466,8 +477,10 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
         on = sum(1 for st in sites if st.get("enabled", True)) - len(left_out)
         how = f"fixed camera, {on} site checks on the overview" + (f", {len(left_out)} sites need more detail"
                                                                     if left_out else "")
+    taught = (f"limits from {report['rounds']} rounds of pictures of the good part (rules "
+              f"{report['tune']['rules']})" if report.get("tune") else "limits from one picture")
     prog.notes = (f"Built by 'Build a full program' from {source or 'an overview'}: {pn} {ident.get('hand') or ''} "
-                  f"seen from side {ident.get('side')}, {how}. Draft: teach on more good "
+                  f"seen from side {ident.get('side')}, {how}, {taught}. Draft: teach on more good "
                   "parts and check every limit before approval.")
     label_texts = report.pop("label_texts", [])
     report.update({"notes": notes, "dropped": dropped, "rows": list(rows.values()), "placements": placements,
@@ -691,6 +704,103 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
             "verification": {"total": final.total.name, "ok": final.total == TotalStatus.OK,
                              "tools": [{"id": r.tool_id, "status": r.status.name, "message": r.message,
                                         "time_ms": round(r.time_ms, 1)} for r in final.tools]}}
+
+
+def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.ndarray]],
+          rows: dict[str, dict[str, Any]], notes: list[str], report: dict[str, Any]) -> dict[str, Any]:
+    """Limits from several rounds of the good part (lane TUNE): run the program taught on round 1 on every round, set
+    each judged value's limits from all rounds (auto_limits rules), run again, and mark checks that are unstable here
+    (reason + suggestion) or that were not OK on a good round (off by default in the Review step)."""
+    from .auto_limits import apply, propose_program, tool_samples
+    sets = [imgs] + [dict(r) for r in rounds]
+    samples = [tool_samples(execute(prog, s)) for s in sets]
+    prop = propose_program(prog, samples)
+    tuned, changes = apply(prog, prop["checks"])
+    prog.tools = tuned.tools
+    finals = [execute(prog, s) for s in sets]
+    failed: dict[str, list[int]] = {}
+    verdicts: list[dict[str, Any]] = []
+    for i, ex in enumerate(finals, start=1):
+        bad = [r.tool_id for r in ex.tools if r.gating and r.status not in (ToolStatus.OK, ToolStatus.DISABLED,
+                                                                            ToolStatus.REPORT_ONLY)]
+        for tid in bad:
+            failed.setdefault(tid, []).append(i)
+        verdicts.append({"round": i, "total": ex.total.name, "not_ok": bad})
+    off: list[str] = []
+    for tid, rs in failed.items():
+        spec = prog.tool(tid)
+        if spec is None or tid == "locator":
+            continue
+        if spec.fixture and spec.fixture in failed and set(rs) <= set(failed[spec.fixture]):
+            continue                                       # follows its close-up's "picture in place"
+        off.append(tid)
+    by_tool: dict[str, list[dict[str, Any]]] = {}
+    for c in prop["checks"]:
+        name = c["value"]
+        vals = [(i + 1, (s.get(c["tool_id"]) or {}).get("values", {}).get(name)) for i, s in enumerate(samples)]
+        vals = [(i, float(v)) for i, v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        lo, hi = c.get("lo"), c.get("hi")
+        if vals and (lo is not None or hi is not None):
+            dist = [(min(v - lo if lo is not None else math.inf, hi - v if hi is not None else math.inf), i)
+                    for i, v in vals]
+            c["worst_round"] = min(dist)[1]
+        c["values_by_round"] = [[i, round(v, 4)] for i, v in vals]
+        by_tool.setdefault(c["tool_id"], []).append(c)
+    for t in prog.tools:                                   # every judged check gets a review row ("picture in place")
+        if t.id in by_tool and not any((r.get("tool") or r["id"]) == t.id for r in rows.values()):
+            rows[t.id] = {"id": t.id, "name": t.name or t.id, "shot": t.camera_role if t.camera_role != MAIN
+                          else "overview", "check": "Close-up shows the taught area" if t.type == "locate.pattern"
+                          else (t.name or t.type), "tool": t.id}
+    first = {r.tool_id: r for r in finals[0].tools}
+    for tid, row in rows.items():
+        t = prog.tool(row.get("tool") or tid)
+        if t is None:
+            continue
+        checks = by_tool.get(t.id, [])
+        row["stats"] = checks
+        row["rounds_failed"] = failed.get(t.id, [])
+        row["off_default"] = t.id in off
+        reasons = [x for c in checks for x in c.get("reasons") or []]
+        if row["rounds_failed"]:
+            reasons.append(f"Not OK on the good part in round{'s' if len(row['rounds_failed']) > 1 else ''} "
+                           f"{', '.join(str(x) for x in row['rounds_failed'])} of {len(sets)}.")
+        row["unstable"] = bool(reasons) or any(c.get("unstable") for c in checks)
+        row["reasons"] = reasons
+        row["suggestion"] = next((c["suggestion"] for c in checks if c.get("suggestion")), None) or (
+            "Check this tool's window and settings in Program Studio - or leave it out." if row["unstable"] else None)
+        r = first.get(t.id)
+        if r is not None:
+            row["status"] = r.status.name
+            row["values"] = {k: (round(x, 3) if isinstance(x, float) else x) for k, x in (r.values or {}).items()
+                             if isinstance(x, (int, float, str))}
+        row["limits"] = {k: {"lo": lim.lo, "hi": lim.hi} for k, lim in (t.limits or {}).items()}
+    report["verification"] = {"total": finals[0].total.name, "ok": finals[0].total == TotalStatus.OK,
+                              "tools": [{"id": r.tool_id, "status": r.status.name, "message": r.message,
+                                         "time_ms": round(r.time_ms, 1)} for r in finals[0].tools]}
+    ok_rounds = sum(1 for v in verdicts if v["total"] == "OK")
+    unstable = sorted({c["tool_id"] for c in prop["checks"] if c.get("unstable")} | set(off))
+    notes.append(f"Limits set from {len(sets)} rounds of the good part ({prop['rules']} rules): OK on {ok_rounds} of "
+                 f"{len(sets)} rounds" + (f"; unstable here: {', '.join(unstable)}" if unstable else "") + ".")
+    return {"rules": prop["rules"], "rounds": len(sets), "checks": prop["checks"], "changes": changes,
+            "verdicts": verdicts, "off_default": off, "unstable": unstable, "ok_rounds": ok_rounds}
+
+
+def leave_out(prog: Program, ids: list[str] | set[str]) -> tuple[Program, list[str]]:
+    """A copy of the program without the given checks, the checks that follow them (fixture) and aimed close-up roles
+    with no check left. Returns (program, ids removed). The locator always stays."""
+    out = prog.model_copy(deep=True)
+    gone = {i for i in ids if i != "locator" and out.tool(i) is not None}
+    changed = True
+    while changed:
+        changed = False
+        for t in out.tools:
+            if t.id not in gone and t.fixture in gone:
+                gone.add(t.id)
+                changed = True
+    out.tools = [t for t in out.tools if t.id not in gone]
+    used = {t.camera_role or MAIN for t in out.tools}
+    out.cameras = [c for c in out.cameras if c.aim is None or c.role in used]
+    return out, sorted(gone)
 
 
 def verify(prog: Program, imgs: dict[str, np.ndarray]) -> dict[str, Any]:
