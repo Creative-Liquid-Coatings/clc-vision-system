@@ -61,6 +61,7 @@ def test_good_rh_part_is_ok_for_any_sensible_area(live, area):
     assert rep["judged"]["focal"]["source"] == "start pose"
     assert rep["judged"]["focal"]["focal_px"] == pytest.approx(live["doc"]["focal_px"], abs=1.0)
     assert 1.40 < rep["scale"]["px_per_mm"] < 1.50
+    # whatever area is drawn, the part is cut out round the pose Identify found (the same cut-out for every area)
     assert rep["area"]["cut_out"]["source"] == "round the pose found before"
     # the limits in plain words, with the scale
     can = rep["judged"]["can_see"]

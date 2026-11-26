@@ -322,7 +322,8 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
                 use_partmap: Any = "auto", area_margin: float = AREA_MARGIN,
                 hint_text: str | list[str] | None = None, start_poses: dict[str, Any] | None = None,
                 fast: bool = True, cancel_check: Callable[[], None] | None = None,
-                _second_pass: bool = False, _focal_source: str | None = None) -> dict[str, Any]:
+                _second_pass: bool = False, _focal_source: str | None = None,
+                _min_start_iou: float | None = None) -> dict[str, Any]:
     """Compare the part in 'image' with a 3D drawing (see the module doc).
 
     region: the area drawn round the part (picture px) - grown by 'area_margin' x its size before the part is
@@ -450,7 +451,7 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         hyps = handmod.hypotheses(img, mask, box, models, focal=focal_px, fast=fast,
                                   check=cancel_check,
                                   start_poses={pn: sp for pn, (sp, _how) in starts.items() if sp is not None},
-                                  min_start_iou=START_MIN_IOU, register_fn=lambda *a, **k: register(*a, **k),
+                                  min_start_iou=START_MIN_IOU if _min_start_iou is None else _min_start_iou, register_fn=lambda *a, **k: register(*a, **k),
                                   progress=lambda fr, t: prog(0.2 + 0.35 * fr, t))
     except handmod.HandError as exc:
         raise DrawingError(f"The 3D drawing could not be lined up with the part: {exc}",
@@ -564,6 +565,24 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
     # ------------------------------------------------------------------ lane COMPARE: area and focal length
     started = any(c.get("started") for c in hyps)
     border = float((reseg.get("hand_mask") or {}).get("border") or 0.0)
+
+    def second_pass(poses: dict[str, Any]) -> dict[str, Any] | None:
+        """The compare again, cut out round 'poses' (this picture's first fit, kept as the start at >= SECOND_START_MIN
+        overlap); None (go on with the first pass) when it fails or lines the drawing up worse (25c476: a dropped
+        first fit and a fresh search gave overlap 0.75 and 2.2 px/mm)."""
+        try:
+            rep2 = compare_cad(
+                image, model, region=region, partmap=partmap, tolerance_mm=tolerance_mm, twin=twin,
+                focal=focal_px if focal_source != "assumed" else focal, progress=progress, capture_kind=capture_kind,
+                use_partmap=use_partmap, area_margin=area_margin, hint_text=hint_text, start_poses=poses, fast=fast,
+                cancel_check=cancel_check, _second_pass=True, _focal_source=focal_source,
+                _min_start_iou=SECOND_START_MIN)
+        except DrawingError:
+            return None
+        if float(rep2["transform"].get("iou") or 0.0) < best_iou - SECOND_WORSE:
+            return None
+        return _again(t0, rep2)
+
     if not _second_pass and cut_out.get("source") == "round the pose found before":
         # the pose found before placed the cut-out; when the drawing lines up elsewhere (a rough start pose: the box
         # clipped the part's tip on 25c476 and it read 'missing') cut the part out again round the fit
@@ -572,11 +591,11 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
         nb = _start_box({pn: (CameraPose.from_dict(v["pose"]), v["source"]) for pn, v in fitted.items()}, fitted,
                         models_all, (w, h), region)
         if nb is not None and max(abs(a - b) for a, b in zip(nb["box"], cut_out["box"])) > RECUT_MOVE_PX:
-            return _again(t0, compare_cad(
-                image, model, region=region, partmap=partmap, tolerance_mm=tolerance_mm, twin=twin,
-                focal=focal_px if focal_source != "assumed" else focal, progress=progress, capture_kind=capture_kind,
-                use_partmap=use_partmap, area_margin=area_margin, hint_text=hint_text, start_poses=fitted, fast=fast,
-                cancel_check=cancel_check, _second_pass=True, _focal_source=focal_source))
+            rep2 = second_pass(fitted)
+            if rep2 is not None:
+                return rep2
+            warnings.append("Cutting the part out again round the fitted drawing did not line it up better: the "
+                            "first cut-out is judged.")
     if user_area is not None and cut_out.get("source") == "drawn area" and not started:
         fit_box = _pose_box(best_model, pose, (w, h))
         drawn_px = float(cv2.contourArea(user_area.astype(np.float32)))
@@ -585,11 +604,9 @@ def compare_cad(image: np.ndarray, model: CadModel, *, region: Any = None, partm
             # a wide area without a pose found before: cut the part out again round the drawing as it lined up
             again = {c["part_number"]: {"pose": c["pose"].to_dict(), "iou": round(float(c["iou"]), 4),
                                         "source": "the first fit in the drawn area"} for c in by_pn.values()}
-            return _again(t0, compare_cad(
-                image, model, region=region, partmap=partmap, tolerance_mm=tolerance_mm, twin=twin,
-                focal=focal_px if focal_source != "assumed" else focal, progress=progress, capture_kind=capture_kind,
-                use_partmap=use_partmap, area_margin=area_margin, hint_text=hint_text, start_poses=again, fast=fast,
-                cancel_check=cancel_check, _second_pass=True, _focal_source=focal_source))
+            rep2 = second_pass(again)
+            if rep2 is not None:
+                return rep2
         if border > LOOSE_AREA_BORDER and (best_iou < FIT_GOOD or not decision["confident"]):
             raise DrawingError(
                 f"The drawn area holds more than the part: what stands out runs along the drawn line for "
@@ -1166,12 +1183,17 @@ FOCAL_SWEEP = (0.8, 1.15, 1.36, 1.6, 1.9)   # x the assumed one: lenses from ~90
 FOCAL_GAIN = 0.01          # a swept focal length is kept when the outline overlap gains at least this
 START_BOX_MARGIN = 0.15    # the part is cut out in the start pose's drawing box grown by this share of its size
 START_BOX_MIN_PAD = 24     # ... and by at least this many px
-START_BOX_MIN_IOU = 0.70   # start poses that fitted worse than this do not place the cut-out (a rough pose, even
-                           # the twin's, places the box; 25c476: Identify's poses 0.83 / 0.63)
+START_BOX_MIN_IOU = 0.85   # start poses that fitted worse than this do not place the cut-out (25c476: an old
+                           # Identify's wrong-hand pose at 0.83 placed a box that clipped the part, and the fit went wrong)
+# The box round a good pose found before replaces ANY drawn area, also a close one: then every area judges the same
+# cut-out (measured: with Casey's box as the cut-out the 110 px corner cut near the box's corner read only 1034 mm2 and
+# was OK; with the box round Identify's pose 2666 mm2, NG).
 LOOSE_AREA_BORDER = 0.10   # the cut-out runs along the drawn line for this share of its outline: the area holds more
 FIT_GOOD = 0.85            # ... and a fit below this overlap (or an unsure hand) is refused, not judged
 SECOND_PASS_WIDE = 1.30    # drawn area > this x the fitted drawing's box (no start pose): cut out again round the fit
 RECUT_MOVE_PX = 8.0        # the box round the fitted drawing moved more than this from the cut-out: cut out again
+SECOND_START_MIN = 0.75    # ... and the first fit is the second pass's start pose down to this overlap
+SECOND_WORSE = 0.01        # a second pass that lines the drawing up worse than the first by more than this is dropped
 
 
 def _again(t0: float, rep: dict[str, Any]) -> dict[str, Any]:
