@@ -118,6 +118,13 @@ class SimMotion:
     wobble_tau: float = 0.08            # s
     af_tau: float = 0.20                # s, autofocus convergence time constant
     af_delay: float = 0.10              # s after the zoom stops
+    # test-only faults of the real HD Camera (lane LENS, 2026-11-25; all off by default, see lane-lens/REPORT.md):
+    zoom_tracking: bool = False         # manual focus follows the zoom (the lens keeps its offset from the sharp curve)
+    drop_focus_while_zoom: bool = False  # a focus-only write while the zoom motor moves is dropped
+    runaway_writes: tuple[int, ...] = ()  # these focus-only writes (1 = the first) send the zoom off to the wide end
+    runaway_rate: float = 0.0           # ... or each focus-only write with this probability (seeded)
+    runaway_speed: float = 1000.0       # zoom units/s of such a runaway (live: ~1000, the focus dragged ~1700 u/s)
+    runaway_latency: float = 0.05       # s from the focus write to the zoom running off (live: climbing at the 1st read)
 
 
 @dataclass
@@ -426,6 +433,11 @@ class SimCamera:
         self.focus = _Axis(round(f0), m.focus_speed, m.focus_latency)
         self.autofocus = True
         self._af_t = now
+        self._fbase_t = now                   # zoom_tracking: when the focus was last set
+        self.focus_writes = 0                 # focus-only writes received (test-only fault counters)
+        self.dropped_focus = 0
+        self.runaways = 0
+        self._fault_rng = np.random.default_rng(seed + 100)
         self.frames = 0
         self.renders_ms: list[float] = []
         self._view_cache: tuple[Any, np.ndarray] | None = None
@@ -463,9 +475,49 @@ class SimCamera:
             if zoom is not None:
                 self.zoom.command(float(min(max(round(zoom), 0), o.zoom_max)), t)
             if autofocus is not None:
+                if self.autofocus and not autofocus and self.motion.zoom_tracking:
+                    self._rebase_focus(t, self.focus.at(t))
                 self.autofocus = bool(autofocus)
             if focus is not None and not self.autofocus:
-                self.focus.command(float(min(max(round(focus), o.focus_range[0]), o.focus_range[1])), t)
+                self._focus_command(float(focus), t, only=pan is None and tilt is None and zoom is None)
+
+    def _focus_at(self, t: float) -> float:
+        """The lens's focus position: the focus motor, plus (zoom_tracking) what the zoom dragged it since the focus
+        motor stopped (a focus sent with a move lands about where it was sent; live 8111 -> 7856-7913, phys1: a zoom
+        alone drags it fully, +1000 zoom moved it 10117 -> 8568)."""
+        f = self.focus.at(t)
+        if self.motion.zoom_tracking and not self.autofocus:
+            o = self.optics
+            ref = min(t, max(self.focus.arrived, self._fbase_t))
+            f += o.sharp_focus(self.zoom.at(t)) - o.sharp_focus(self.zoom.at(ref))
+            f = min(max(f, o.focus_range[0]), o.focus_range[1])
+        return f
+
+    def _rebase_focus(self, t: float, value: float) -> None:
+        """zoom_tracking: the focus motor holds value now (the drag so far becomes its position)."""
+        ax = self.focus
+        ax.pos = ax.p0 = ax.target = float(value)
+        ax.t0 = ax.arrived = t - 1e-9
+        self._fbase_t = t
+
+    def _focus_command(self, value: float, t: float, *, only: bool) -> None:
+        """A manual focus write. only = a focus-only write (not part of a move): the test-only faults apply to it."""
+        o, m = self.optics, self.motion
+        value = float(min(max(round(value), o.focus_range[0]), o.focus_range[1]))
+        if only:
+            self.focus_writes += 1
+            if m.drop_focus_while_zoom and self.zoom.moving(t):
+                self.dropped_focus += 1                    # the camera is busy zooming: the write is lost
+                return
+            if self.focus_writes in m.runaway_writes or (m.runaway_rate and self._fault_rng.random() < m.runaway_rate):
+                self.runaways += 1                         # the zoom drives off to the wide end
+                z = self.zoom
+                z.speed, z.latency = m.runaway_speed, m.runaway_latency
+                z.command(0.0, t)
+                z.speed, z.latency = m.zoom_speed, m.latency
+        if m.zoom_tracking:
+            self._rebase_focus(t, self._focus_at(t))
+        self.focus.command(value, t)
 
     def _advance_af(self, t: float) -> None:
         """Autofocus: the focus motor follows the sharp value with a first-order lag once the zoom is still."""
@@ -501,7 +553,7 @@ class SimCamera:
             else:
                 pan, tilt = int(round(self.pan.at(t))), int(round(self.tilt.at(t)))
             return {"pan": pan, "tilt": tilt,
-                    "zoom": int(round(self.zoom.at(t))), "focus": int(round(self.focus.at(t))),
+                    "zoom": int(round(self.zoom.at(t))), "focus": int(round(self._focus_at(t))),
                     "autofocus": self.autofocus}
 
     def moving(self) -> bool:
@@ -530,7 +582,7 @@ class SimCamera:
             out["pan"] += bp
             out["tilt"] += bt
             out["zoom"] = z
-            out["focus"] = self.focus.at(t) - o.backlash_focus / 2.0 * self.focus.dir
+            out["focus"] = self._focus_at(t) - o.backlash_focus / 2.0 * self.focus.dir
             out["speed"] = math.hypot(self.pan.velocity(t), self.tilt.velocity(t))
             out["zoom_speed"] = abs(self.zoom.velocity(t))
             return out
