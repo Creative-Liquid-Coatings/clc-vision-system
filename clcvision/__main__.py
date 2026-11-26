@@ -14,7 +14,6 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__
 from .config import Settings
 from .runtime.power import disable_power_throttling
 
@@ -30,27 +29,13 @@ def _settings(args: argparse.Namespace) -> Settings:
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
-    from .app_context import build_runtime
-    from .web.app import create_app, serve
+    """The same start-up as the watchdog's server entry (clcvision.ops.serve.run): logs and crash dumps, a staged
+    restore applied first, the ops services (picture janitor, daily backup, camera lost / back audit), the camera
+    keeper, and a restart without a watchdog that starts the server again by itself."""
+    from .ops.serve import run
 
-    settings = _settings(args)
-    if disable_power_throttling():          # Windows EcoQoS made the station 3-5x slower (runtime/power.py)
-        logging.getLogger("clcvision").info("Windows power throttling disabled for the station process")
-    rt = build_runtime(settings)
-    try:
-        from .acquisition.registry import dev_cameras_enabled
-        if not args.no_seed and dev_cameras_enabled():      # demo content on development instances only
-            from .seed import seed_demo
-            summary = seed_demo(rt.ctx)
-            logging.getLogger("clcvision").info("demo seed: %s", summary.get("status"))
-        app = create_app(rt.ctx, version=__version__)
-        rt.start()
-        logging.getLogger("clcvision").info("CLC Vision %s on http://%s:%s (data %s)", __version__, settings.host,
-                                            settings.port, settings.data_dir)
-        serve(app, host=settings.host, port=settings.port)
-    finally:
-        rt.stop()
-    return 0
+    # power: Windows EcoQoS made the station 3-5x slower (runtime/power.py); passed in so it runs before the runtime
+    return run(_settings(args), no_seed=bool(args.no_seed), power=disable_power_throttling)
 
 
 def cmd_import_legacy(args: argparse.Namespace) -> int:
