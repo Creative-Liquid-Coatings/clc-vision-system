@@ -68,6 +68,19 @@ LENS_WAIT_MS = 3000.0        # longest wait for the lens after a focus write (th
 LENS_DELAY_S = 0.18          # a focus write to the lens moving (focusprobe: 282 units 0.29 s, 80 units 0.24 s) ...
 LENS_SPEED = 1900.0          # ... then this many units/s (3000 units ~1.9 s, phys1), counted from the write
 ZOOM_ARRIVE_MS = 3000.0      # a still picture with the zoom read-back short of the target: wait this long for it
+# lane LENS (2026-11-25): live, 6 of 60 No.102 close-ups had the camera's zoom drive off to the wide end - 3 during the
+# move, 3 right after a focus write, the zoom-tracking lens then dragged the focus up ~1700 units/s and the focus waits
+# saw 'the focus does not arrive' (7-8 s, a blank bracket, not sharp). The zoom read-back is checked with the focus.
+ZOOM_STEADY = 3.0            # two zoom read-backs this close: the zoom motor has stopped
+ZOOM_AT = 40.0               # a zoom sent back is there within this many units (the read-back is good to ~3 units)
+ZOOM_REST_S = 0.4            # a zoom reading steady but further off than ZOOM_AT counts as stopped after this long
+ZOOM_LEFT = 150.0            # the zoom read-back this far from its target while focusing: the zoom ran off
+ZOOM_BACK_MS = 4000.0        # longest wait for a zoom sent back to its target (from the wide end: ~2.5 s)
+ZOOM_FIXES = 2               # at most this many run-offs are put right in one shot; then it fails with a plain reason
+LENS_POLL_S = 0.02           # between two control reads while watching the lens or the zoom
+LENS_AWAY = 150.0            # the focus read-back this much further from the value sent than it already was: runs away
+LENS_AGAIN = 2               # manual focus sent again at most this often for one focus write
+TRACE_MAX = 80               # AimShot.lens_trace entries kept (a read gives Zoom and Focus)
 NOISE_MARGIN = 2.0           # still = frame change below this many times the camera's change at rest ...
 NOISE_LEVEL_MAX = 1.5        # ... but never above this (grey levels): a noisy or flickering picture still settles
 MOVE_SEEN = 2.0              # change against the picture at the command (grey levels): the head has started moving
@@ -335,6 +348,8 @@ class AimShot:
     lens_ms: float | None = None # waited for the lens to finish its focus moves (live focus read-back), all writes
     still_note: str = ""         # how the wait for a still picture ended when not plainly (flicker taken as still)
     lens_trace: list[tuple[str, float, float]] = field(default_factory=list)  # (control, read-back, ms) this shot
+    zoom_fixes: int = 0          # the zoom ran off its target while focusing and was sent back (lane LENS)
+    lens_note: str = ""          # how a lens wait ended when not plainly (zoom sent back, focus re-sent, gave up)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -364,6 +379,13 @@ class AimShooter:
         self._still_why: dict[str, str] = {}    # camera role -> why its last wait for a still picture ended as it did
         self._lens_at: dict[str, float] = {}    # camera role -> where its focus read back last (lens waits)
         self._lens_done: dict[str, bool] = {}   # camera role -> the lens was waited for since its last focus write
+        # camera role -> (Pan/Tilt/Zoom of the shot being taken, that shot, its camera role): the lens waits check the
+        # zoom with the focus and send a zoom that ran off back (lane LENS)
+        self._move: dict[str, tuple[dict[str, Any], AimShot, CameraRole]] = {}
+        self._zoom_rest: dict[str, float] = {}  # camera role -> where its zoom came to rest for this shot
+        self.lens_again = LENS_AGAIN             # manual focus sent again at most this often per focus write
+        self._settle_ran_off: dict[str, float] = {}  # camera role -> zoom read-back when it ran off while settling
+        self.zoom_watch = True                   # the settle's read-backs end the wait when the zoom runs off
 
     # ------------------------------------------------------------------ public
     def homing(self) -> list[str]:
@@ -497,6 +519,7 @@ class AimShooter:
         try:
             self._apply(aim.camera_role, cam, features)
             moved = True
+            self._move[aim.camera_role] = ({k: features[k] for k in HOME_KEYS}, shot, cam)
             # the command delay is no longer slept through: the picture is watched from the command on and counts once
             # it has visibly moved (or once the calibrated delay has passed without that; lane AIMLIVE)
             min_ms = float(aim.settle_ms)
@@ -509,7 +532,10 @@ class AimShooter:
                 return None, shot
             applied = self._apply(aim.camera_role, cam, features)     # same values: confirms where it stopped
             missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
-            if set(missed) == {"Zoom"} and self._zoom_arrives(aim.camera_role, features["Zoom"]):
+            ran_off = self._settle_ran_off.pop(aim.camera_role, None)   # the zoom left: no waiting for it (LENS)
+            if ran_off is not None and not missed:
+                missed = {"Zoom": (features["Zoom"], ran_off)}
+            if set(missed) == {"Zoom"} and ran_off is None and self._zoom_arrives(aim.camera_role, features["Zoom"]):
                 missed = {}                     # the zoom was finishing its last bit: wait for it, do not resend
                 frame = self._fresh(aim.camera_role) or frame
             if missed:
@@ -540,6 +566,11 @@ class AimShooter:
                 if isinstance(at, (int, float)) and not isinstance(at, bool):
                     self._lens_at[aim.camera_role] = float(at)
                     shot.lens_trace.append(("Focus", float(at), round((self._clock() - t0) * 1000.0)))
+                # the first focus write only once the zoom is at its target and has stopped; a zoom that ran off is
+                # sent back first (lane LENS). Its read gives where the lens is now.
+                at = self._zoom_ready(aim.camera_role, (applied.read_back or {}).get("Zoom"))
+                if at is not None:
+                    self._lens_at[aim.camera_role] = at
             if not steps:
                 # no focus bracket: the camera's autofocus (or its fixed focus) decides. A picture can be still while
                 # the autofocus is still hunting (a blurred close-up, lane AUTO): wait until it has settled
@@ -584,6 +615,10 @@ class AimShooter:
             if aim.average > 1:
                 best = self._average(aim, cam, steps, shot) or best
             return best, shot
+        except _LensLost as exc:  # the zoom kept running off the close-up: a plain reason, never a blurred picture
+            log.warning("aimed shot %s: %s", cam.role, exc)
+            shot.error = str(exc)
+            return None, shot
         except Exception as exc:  # camera service errors become a NOT_EVALUATED reason
             log.exception("aimed shot for role %s failed", cam.role)
             shot.error = f"{type(exc).__name__}: {exc}"
@@ -596,6 +631,8 @@ class AimShooter:
                 self._tour_focus.pop(aim.camera_role, None)     # where the focus is is not known for sure
             shot.total_ms = round((self._clock() - t0) * 1000.0, 1)
             self._trace = None
+            self._move.pop(aim.camera_role, None)
+            self._zoom_rest.pop(aim.camera_role, None)
             self.last[cam.role] = shot
             log.info("aimed shot %s", shot.to_dict())
 
@@ -731,8 +768,13 @@ class AimShooter:
             if i == 0 and first is not None:
                 frame, s = first, sharpness(first.image)
             else:
+                fixes = shot.zoom_fixes
                 if value is not None:
                     self._focus_to(role, cam, value, shot)
+                if i > 0 and shot.zoom_fixes != fixes:
+                    # the zoom ran off during the bracket and was sent back: the steps before may have been taken
+                    # on a zoom already on its way out - the bracket starts again (bounded by ZOOM_FIXES; lane LENS)
+                    return self._sweep(aim, cam, steps, shot, None)
                 frame, s = self._focused(role)
                 if frame is None:
                     continue
@@ -874,6 +916,8 @@ class AimShooter:
         thumbs: list[np.ndarray] = []    # the last FLICKER_PAIRS + 1 thumbnails (flicker vs slow motion)
         run: list[np.ndarray] = []       # the thumbnails of the current run of still pairs
         last_rb: tuple[float, float, float] | None = None    # (clock, zoom, focus) of the last read-back check
+        zoom_gap: float | None = None    # the zoom read-back's closest approach to zoom_target so far (lane LENS)
+        self._settle_ran_off.pop(role, None)
         while True:
             frame = self._grab(role)
             waited = (self._clock() - t0) * 1000.0
@@ -921,6 +965,18 @@ class AimShooter:
                         if low and zoom_target is not None and (last_rb is None or self._clock() - last_rb[0] >= 0.5):
                             z, f = self._readback(role, "Zoom"), self._readback(role, "Focus")
                             if z is not None and f is not None:
+                                gap = abs(z - float(zoom_target))
+                                if (self.zoom_watch and zoom_gap is not None and gap > ZOOM_LEFT
+                                        and gap > zoom_gap + ZOOM_LEFT):
+                                    # the zoom moves AWAY from its target (live: on to the wide end, ~1000 units/s,
+                                    # 10-14 s until the picture was still there): no use waiting - shoot() sends the
+                                    # move again at once (lane LENS)
+                                    self._settle_ran_off[role] = z
+                                    self._still_why[role] = (f"the zoom ran off its target while settling (it reports "
+                                                             f"{z:.0f} for {float(zoom_target):.0f})")
+                                    log.info("role %s: %s", role, self._still_why[role])
+                                    return frame, waited
+                                zoom_gap = gap if zoom_gap is None else min(zoom_gap, gap)
                                 if (last_rb is not None and abs(z - last_rb[1]) <= 3 and abs(f - last_rb[2]) <= 3
                                         and abs(z - float(zoom_target)) <= POSITION_TOLERANCE["Zoom"]):
                                     self._still_why[role] = (
@@ -971,7 +1027,7 @@ class AimShooter:
             value = (((read(b.serial) or {}).get("controls") or {}).get(key) or {}).get("value")
             value = None if value is None or isinstance(value, bool) else float(value)
             trace = getattr(self, "_trace", None)
-            if trace is not None and value is not None and len(trace[0]) < 40:
+            if trace is not None and value is not None and len(trace[0]) < TRACE_MAX:
                 trace[0].append((key, value, round((self._clock() - trace[1]) * 1000.0)))
             return value
         except Exception:  # noqa: BLE001 - only a hint; the picture decides on its own
@@ -986,7 +1042,12 @@ class AimShooter:
         it (~0.05-0.1 s). Not there, or the start unknown: the live focus read-back is watched until it is within
         LENS_TOLERANCE and steady (at most LENS_WAIT_MS); a lens that stopped elsewhere gets the command once more,
         one unit off (the camera ignores a value it already has, focusprobe). Returns the ms waited, None when the
-        camera's focus cannot be read at all (the pictures alone decide, as before)."""
+        camera's focus cannot be read at all (the pictures alone decide, as before).
+
+        Lane LENS: every read also brings the zoom. When the focus has not arrived because the zoom ran off its target
+        (the zoom-tracking lens follows it: live the focus climbed ~1700 units/s for 3 s after a write, 'the focus
+        read-back is 12220 3046 ms after sending 8211'), the zoom is sent back and waited for, then the focus is sent
+        again (_refocus) - at most ZOOM_FIXES times a shot, then the shot fails with a plain reason (_LensLost)."""
         try:
             want = float(value)
         except (TypeError, ValueError):
@@ -1001,32 +1062,218 @@ class AimShooter:
                 self._sleep(rest)
         # one read confirms it (live, a time-only wait missed twice: the start read while the zoom still dragged the
         # focus, or a write the camera ignored); off target -> watch the read-back and send once more
-        prev = self._readback(role, "Focus")
+        rb = self._readbacks(role)
+        prev = rb.get("Focus")
         if prev is None:
             return None
         self._lens_at[role] = prev
-        if last is not None and abs(prev - want) <= LENS_TOLERANCE:
+        ran_off = self._ran_off(role, rb.get("Zoom"))    # then the focus read-back means nothing (it is dragged)
+        if last is not None and abs(prev - want) <= LENS_TOLERANCE and not ran_off:
             return (self._clock() - t0) * 1000.0
+        if ran_off:
+            prev = self._refocus(role, want, cam, rb.get("Zoom"))
+            if prev is None:
+                return (self._clock() - t0) * 1000.0
+            if abs(prev - want) <= LENS_TOLERANCE:
+                return (self._clock() - t0) * 1000.0
         same = 0
         resent = False
+        t_watch = self._clock()
+        closest = abs(prev - want)       # the lens's closest approach to want since it was (re)sent
+        again = 0                        # manual focus sent again because the lens ran away from it
         while True:
-            waited = (self._clock() - t0) * 1000.0
+            waited = (self._clock() - t_watch) * 1000.0
             if waited > LENS_WAIT_MS:
                 log.info("role %s: the focus read-back is %.0f %.0f ms after sending %.0f", role, prev, waited, want)
-                return waited
-            now = self._readback(role, "Focus")
+                self._lens_note(role, f"the focus read-back was {prev:.0f} {waited:.0f} ms after sending {want:.0f}")
+                return (self._clock() - t0) * 1000.0
+            self._sleep(LENS_POLL_S)
+            rb = self._readbacks(role)
+            now = rb.get("Focus")
             if now is None:
-                return waited
+                return (self._clock() - t0) * 1000.0
             self._lens_at[role] = now
+            if self._ran_off(role, rb.get("Zoom")):
+                fixed = self._refocus(role, want, cam, rb.get("Zoom"))
+                if fixed is None:
+                    return (self._clock() - t0) * 1000.0
+                now, same, resent, t_watch = fixed, 0, False, self._clock()
+                closest = abs(now - want)
+                if abs(now - want) <= LENS_TOLERANCE:
+                    return (self._clock() - t0) * 1000.0
+                prev = now
+                continue
             if abs(now - want) <= LENS_TOLERANCE and abs(now - prev) <= LENS_STEADY:
                 return (self._clock() - t0) * 1000.0
+            dist = abs(now - want)
+            closest = min(closest, dist)
+            auto = bool(rb.get("FocusAuto"))
+            if cam is not None and again < self.lens_again and (auto or dist - closest > LENS_AWAY):
+                # the lens runs AWAY from the value sent (live 21:12:19: +1700 units/s with the zoom steady at its
+                # target, like an autofocus search) - manual focus at once, not after the 3 s cap (lane LENS)
+                again += 1
+                why = "the autofocus came on" if auto else f"the lens ran away from it (at {now:.0f})"
+                log.info("role %s: %s while focusing to %.0f; manual focus sent again", role, why, want)
+                self._lens_note(role, f"focus {want:.0f}: {why}; manual focus sent again")
+                t_w = self._clock()
+                self._apply(role, cam, {"FocusAuto": "Off", "Focus": round(want)})
+                rest = t_w + LENS_DELAY_S + dist / LENS_SPEED - self._clock()
+                if rest > 0:
+                    self._sleep(rest)
+                closest, same, resent, t_watch = float("inf"), 0, False, self._clock()
+                prev = now
+                continue
             same = same + 1 if abs(now - prev) <= LENS_STEADY else 0
             if same >= 3 and not resent and cam is not None and waited > 300.0:
                 # stopped elsewhere: the camera ignored the command (a value it already had); send it once more
                 resent = True
                 self._apply(role, cam, {"Focus": round(want) + 1})
+                self._lens_note(role, f"focus {want:.0f} sent again one unit off (the lens stopped at {now:.0f})")
                 same = 0
             prev = now
+
+    # ------------------------------------------------------------------ the zoom under the lens (lane LENS)
+    def _readbacks(self, role: str) -> dict[str, float]:
+        """Zoom and Focus as the camera reports them now, from ONE read of its controls ({} when it cannot be read)."""
+        read = getattr(self._fleet, "controls", None)
+        binding = getattr(self._fleet, "binding", None)
+        if not callable(read) or not callable(binding):
+            return {}
+        try:
+            b = binding(self._station, role)
+            if b is None:
+                return {}
+            ctl = (read(b.serial) or {}).get("controls") or {}
+        except Exception:  # noqa: BLE001 - only a hint; the picture decides on its own
+            return {}
+        out: dict[str, float] = {}
+        trace = getattr(self, "_trace", None)
+        if isinstance(ctl.get("Focus"), dict) and ctl["Focus"].get("auto") is True:
+            out["FocusAuto"] = 1.0                       # the camera says its autofocus is on (traced only then)
+            if trace is not None and len(trace[0]) < TRACE_MAX:
+                trace[0].append(("FocusAuto", 1.0, round((self._clock() - trace[1]) * 1000.0)))
+        for key in ("Zoom", "Focus"):
+            value = (ctl.get(key) or {}).get("value") if isinstance(ctl.get(key), dict) else None
+            if value is None or isinstance(value, bool):
+                continue
+            try:
+                out[key] = float(value)
+            except (TypeError, ValueError):
+                continue
+            if trace is not None and len(trace[0]) < TRACE_MAX:
+                trace[0].append((key, out[key], round((self._clock() - trace[1]) * 1000.0)))
+        return out
+
+    def _zoom_target(self, role: str) -> float | None:
+        move = self._move.get(role)
+        try:
+            return float(move[0]["Zoom"]) if move and "Zoom" in move[0] else None
+        except (TypeError, ValueError):
+            return None
+
+    def _ran_off(self, role: str, zoom: float | None) -> bool:
+        """The zoom read-back is far from where the shot's zoom came to rest (else its target): the zoom drive ran off
+        (live: towards the wide end)."""
+        want = self._zoom_target(role)
+        if want is None or zoom is None:
+            return False
+        return abs(zoom - self._zoom_rest.get(role, want)) > ZOOM_LEFT
+
+    def _lens_note(self, role: str, text: str) -> None:
+        move = self._move.get(role)
+        if move is not None:
+            shot = move[1]
+            shot.lens_note = f"{shot.lens_note}; {text}" if shot.lens_note else text
+
+    def _zoom_ready(self, role: str, first: Any) -> float | None:
+        """Before the first focus write of a shot: the zoom read-back at the shot's zoom and stopped (two reads within
+        ZOOM_STEADY; the confirming write's read-back is the first, so a zoom at rest costs one read). A zoom still
+        arriving is watched (at most ZOOM_ARRIVE_MS); one that ran off (moving away, or stopped far from it) is sent
+        back (_zoom_back). Returns the focus read with it (where the lens is now), None without live read-backs."""
+        want = self._zoom_target(role)
+        if want is None:
+            return None
+        prev = float(first) if isinstance(first, (int, float)) and not isinstance(first, bool) else None
+        t0 = self._clock()
+        still_since: float | None = None      # a zoom resting short of the target must stay there ZOOM_REST_S
+        while True:
+            self._sleep(LENS_POLL_S)          # two reads must be apart in time to tell a stopped zoom
+            rb = self._readbacks(role)
+            z, f = rb.get("Zoom"), rb.get("Focus")
+            if z is None:
+                return f
+            steady = prev is not None and abs(z - prev) <= ZOOM_STEADY
+            still_since = (still_since or self._clock()) if steady else None
+            if steady and (abs(z - want) <= ZOOM_AT or (abs(z - want) <= POSITION_TOLERANCE["Zoom"] and still_since
+                                                        is not None and self._clock() - still_since >= ZOOM_REST_S)):
+                self._zoom_rest[role] = z
+                return f
+            if prev is not None and abs(z - want) > ZOOM_LEFT and (
+                    abs(z - prev) <= ZOOM_STEADY or abs(z - want) > abs(prev - want) + ZOOM_STEADY):
+                f = self._zoom_back(role, z, "before focusing")
+                if f is not None:
+                    return f
+                prev, t0 = None, self._clock()
+                continue
+            if (self._clock() - t0) * 1000.0 > ZOOM_ARRIVE_MS:
+                self._lens_note(role, f"the zoom was still moving ({z:.0f} for {want:.0f}) when focusing started")
+                return f
+            prev = z
+
+    def _zoom_back(self, role: str, zoom: float, when: str) -> float | None:
+        """Send a zoom that ran off back to the shot's Pan/Tilt/Zoom (no focus with it: the focus goes after the zoom
+        has stopped) and wait until its read-back is there and steady (ZOOM_BACK_MS). Returns the focus read then.
+        _LensLost after ZOOM_FIXES run-offs in this shot, or when the zoom does not come back."""
+        move, shot, cam = self._move[role]
+        want = float(move["Zoom"])
+        if shot.zoom_fixes >= ZOOM_FIXES:
+            raise _LensLost(f"the camera's zoom kept running off the close-up {when} (it reports Zoom {zoom:.0f}, "
+                            f"sent {want:.0f}; sent back {shot.zoom_fixes} times already)")
+        shot.zoom_fixes += 1
+        log.warning("aimed shot %s: the zoom ran off %s (it reports %.0f for %.0f); sending it back", shot.role, when,
+                    zoom, want)
+        self._apply(role, cam, dict(move))
+        t0 = self._clock()
+        prev: float | None = None
+        z = zoom
+        while (self._clock() - t0) * 1000.0 <= ZOOM_BACK_MS:
+            self._sleep(LENS_POLL_S)
+            rb = self._readbacks(role)
+            z_now = rb.get("Zoom")
+            if z_now is None:
+                return rb.get("Focus")
+            z = z_now
+            took = (self._clock() - t0) * 1000.0
+            # there and stopped: close to the target (a reading frozen where it ran off is not 'there'), or after 1 s
+            # within the move tolerance like any confirmed move
+            if prev is not None and abs(z - prev) <= ZOOM_STEADY and (
+                    abs(z - want) <= ZOOM_AT or (took >= 1000.0 and abs(z - want) <= POSITION_TOLERANCE["Zoom"])):
+                self._zoom_rest[role] = z
+                self._lens_note(role, f"the zoom ran off {when} ({zoom:.0f} for {want:.0f}) and was sent back "
+                                      f"({(self._clock() - t0) * 1000.0:.0f} ms)")
+                return rb.get("Focus")
+            prev = z
+        raise _LensLost(f"the camera's zoom ran off the close-up {when} and did not come back (it reports Zoom {z:.0f}, "
+                        f"sent {want:.0f}, {ZOOM_BACK_MS / 1000.0:.0f} s after sending it again)")
+
+    def _refocus(self, role: str, want: float, cam: CameraRole | None, zoom: float | None) -> float | None:
+        """The zoom ran off under a focus move: zoom back first, then the focus again (exactly; the zoom dragged the
+        lens away, so the camera does not take it for a value it already has), its travel time waited and read."""
+        f = self._zoom_back(role, float(zoom if zoom is not None else 0.0), "while focusing")
+        if f is None or cam is None:
+            return f
+        if abs(f - want) <= LENS_STEADY:
+            return f
+        t_write = self._clock()
+        self._apply(role, cam, {"Focus": round(want)})
+        rest = t_write + LENS_DELAY_S + abs(want - f) / LENS_SPEED - self._clock()
+        if rest > 0:
+            self._sleep(rest)
+        rb = self._readbacks(role)
+        got = rb.get("Focus")
+        if got is not None:
+            self._lens_at[role] = got
+        return got
 
     def _zoom_arrives(self, role: str, want: Any) -> bool:
         """A still picture but the live zoom read-back short of the target: the zoom drive slows down at the end and
@@ -1076,6 +1323,11 @@ class AimShooter:
             self._ahead[role] = (thread, outcome)
             thread.start()
         return ""
+
+
+class _LensLost(RuntimeError):
+    """The camera's zoom kept running off the close-up while it was being focused (lane LENS): the shot fails with
+    this plain reason instead of a bracket of blurred pictures."""
 
 
 def _clear_peak(bracket: list[tuple[int, float]]) -> bool:
