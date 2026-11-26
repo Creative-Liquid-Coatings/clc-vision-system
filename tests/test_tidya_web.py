@@ -64,3 +64,19 @@ def test_no_native_confirm_left_in_programs_and_challenge():
     for page in ("page-programs.js", "page-challenge.js"):
         src = (JS / page).read_text(encoding="utf-8")
         assert "confirmBox(" in src and "!confirm(" not in src, page
+
+
+def test_fake_demo_program_uses_real_engine_tool_types_where_it_can():
+    from clcvision.engine import catalog
+    from clcvision.web.fakes import demo_program
+    real = {t["type"] for t in catalog.tool_types()}
+    types = {t.id: t.type for t in demo_program().tools}
+    assert types["locator"] == "locate.pattern" and types["brightness"] == "quality.image"
+    assert {v for k, v in types.items() if k != "color"} <= real
+
+
+def test_studio_parameter_labels_and_limits_table_fit():
+    tools = (ROOT / "clcvision" / "web" / "static" / "studio" / "tools.js").read_text(encoding="utf-8")
+    assert "export function plainParam" in tools and "p.label || plainParam(p.name)" in tools
+    css = (ROOT / "clcvision" / "web" / "static" / "studio" / "studio.css").read_text(encoding="utf-8")
+    assert ".pf-limits:not(.pf-reasons) { table-layout: fixed; }" in css

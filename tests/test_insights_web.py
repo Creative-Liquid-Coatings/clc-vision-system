@@ -100,7 +100,8 @@ def test_baselines_cycle_times_and_program_report(client):
     rep = client.get("/api/ai/program-report?number=117").json()
     assert rep["program"]["number"] == 117 and rep["checks"] and "how_to_apply" in rep
     assert isinstance(rep["findings"], list) and isinstance(rep["suggested_changes"], list)
-    assert rep["identification"]["locator"] is None          # the fake's demo locator type is not a real tool
+    # TIDYA (QA2 #8): the fake's demo locator is now a real tool type (locate.pattern), so it is identified
+    assert (rep["identification"]["locator"] or {}).get("type") == "locate.pattern"
     assert client.get("/api/ai/program-report?number=4242").status_code == 404
 
 

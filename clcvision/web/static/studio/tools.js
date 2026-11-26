@@ -509,12 +509,22 @@ function paramsSection(t, info, dis) {
   return section("Detection parameters", null, rows.length ? el("div", { class: "pf-grid" }, rows) : el("div", { class: "pf-small" }, "This tool type has no parameters."));
 }
 
+// TIDYA (QA2 #29): a parameter without a catalogue label gets a readable one ("min_length_mm" -> "Min length (mm)")
+const PARAM_UNIT = { mm: "mm", px: "px", pct: "%", deg: "deg", ms: "ms", s: "s", mm2: "mm²", px2: "px²" };
+export function plainParam(name) {
+  const parts = String(name || "").split("_").filter(Boolean);
+  const unit = parts.length > 1 && PARAM_UNIT[parts[parts.length - 1]] ? PARAM_UNIT[parts.pop()] : "";
+  const words = parts.join(" ");
+  const s = words.charAt(0).toUpperCase() + words.slice(1);
+  return unit ? s + " (" + unit + ")" : s;
+}
+
 function paramField(t, p, dis) {
   const ty = String(p.type || "").toLowerCase();
   const has = !!t.params && Object.prototype.hasOwnProperty.call(t.params, p.name);
   const cur = has ? t.params[p.name] : p.default;
   const key = "param." + p.name;
-  const label = p.label || p.name;
+  const label = p.label || plainParam(p.name);
   const hint = p.description || null;
   const setv = (v) => upd(t.id, "parameter " + p.name, (x) => {
     x.params = x.params || {};
