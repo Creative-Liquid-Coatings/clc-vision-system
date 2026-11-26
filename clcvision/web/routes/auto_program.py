@@ -14,8 +14,10 @@ POST /api/auto/plan      {capture_id, serial?, detail?, off?, label?, moves?}  t
 POST /api/auto/build     {capture_id, serial?, name?}  technician+ -> job: moves through the shots (close-ups
                                            arrive as partial results), teaches the checks, builds the DRAFT program
                                            (artifacts auto-build + auto-program); start pose restored; Cancel works
-POST /api/auto/save      {capture_id, name?, number?}  engineer+, audited -> {number, revision, url}: the draft
-                                           is saved (never approved or activated). "Try it now" then uses the
+POST /api/auto/save      {capture_id, name?, number?, revise?}  engineer+, audited -> {number, revision, url}:
+                                           the draft is saved (never approved or activated). revise=true builds an
+                                           existing number again: allowed only while all its revisions are drafts,
+                                           the latest draft revision is replaced in place (lane CADFIX). "Try it now" then uses the
                                            existing POST /api/station/trial + POST /api/station/trigger (Test mode).
 GET  /api/auto/captures/{cid}              everything stored so far (resume the wizard)
 """
@@ -74,6 +76,9 @@ class SaveBody(BaseModel):
     capture_id: str
     name: str = Field(default="", max_length=80)
     number: int | None = Field(default=None, ge=1, le=9999)
+    # lane CADFIX: build an existing number again. Its latest revision must be a draft (nothing of it approved): the
+    # new build replaces that draft revision in place (a new revision only follows an approved one - save_draft)
+    revise: bool = False
 
 
 def _store(request: Request):
@@ -471,14 +476,20 @@ def auto_save(body: SaveBody, request: Request) -> dict[str, Any]:
     from ...model.program import Program
     from .studio import _next_number, _revisions, program_problems
     number = body.number or _next_number(ctx)
-    if body.number and _revisions(ctx, number):
+    revs = _revisions(ctx, number) if body.number else []
+    if revs and not body.revise:
         raise ServiceError("program-exists", f"Program No.{int(number):03d} already exists.",
                            "Leave the number empty to take the next free one, or pick another number.")
+    if revs and any(getattr(p, "state", "draft") != "draft" for p in revs):
+        raise ServiceError("program-approved", f"Program No.{int(number):03d} has an approved revision: a new build "
+                           "cannot replace it.", "Save under a new number, or edit the program in Program Studio.")
     raw = {**raw, "number": int(number)}
     if body.name.strip():
         raw["name"] = body.name.strip()
     for k in ("state", "approved_by", "approved_at", "revision"):
         raw.pop(k, None)
+    if revs:
+        raw["revision"] = int(revs[-1].revision)          # the draft revision this build replaces
     prog = Program.model_validate(raw)
     errors, _warnings = program_problems(prog)
     if errors:
@@ -487,7 +498,8 @@ def auto_save(body: SaveBody, request: Request) -> dict[str, Any]:
     num, rev = int(getattr(saved, "number", number)), int(getattr(saved, "revision", 1))
     build = st.load_json(body.capture_id, BUILD) or {}
     _audit(ctx, "auto.save_program", user["name"],
-           {"capture_id": body.capture_id, "number": num, "revision": rev, "tools": [t.id for t in prog.tools],
+           {"capture_id": body.capture_id, "number": num, "revision": rev, "replaced_draft": bool(revs),
+            "tools": [t.id for t in prog.tools],
             "aimed_shots": [c.role for c in prog.cameras if c.aim is not None],
             "verification": (build.get("verification") or {}).get("total")})
     st.update(body.capture_id, extra={"program": {"number": num, "revision": rev}})

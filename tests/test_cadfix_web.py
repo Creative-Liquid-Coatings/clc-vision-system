@@ -128,3 +128,42 @@ def test_with_no_failure_the_first_limited_value_stays():
     rows = [_row(i, 4.0, 1.0) for i in range(3)]
     chosen, out = _pick_failing(_program(), {"silhouette": ["missing_pct", "extra_pct", "largest_missing_pct"]}, rows)
     assert chosen == {"silhouette": "missing_pct"} and [r[7] for r in out] == [4.0, 4.0, 4.0]
+
+
+# ---------------------------------------------------------------- item 6: build an all-draft number again
+def _save_client(tmp_path):
+    from urllib.parse import quote
+
+    from fastapi.testclient import TestClient
+
+    from clcvision.inspect import get_captures
+    from clcvision.web.app import create_app
+    from clcvision.web.fakes import build_fake_context
+    ctx = build_fake_context(data_dir=tmp_path)
+    st = get_captures(ctx)
+    cid = st.create(np.zeros((120, 160, 3), np.uint8), kind="frame", user="t")["id"]
+    raw = ctx.programs.get(117, 12).model_dump(mode="json")
+    st.save_json(cid, "auto-program", raw)
+    c = TestClient(create_app(ctx, version="test"))
+    c.cookies.set("clcv_user", quote("t|engineer", safe=""))
+    return ctx, c, cid
+
+
+def test_save_again_replaces_the_draft_of_the_same_number(tmp_path):
+    ctx, c, cid = _save_client(tmp_path)
+    first = c.post("/api/auto/save", json={"capture_id": cid, "name": "first", "number": 555})
+    assert first.status_code == 200 and first.json()["revision"] == 1
+    again = c.post("/api/auto/save", json={"capture_id": cid, "name": "again", "number": 555})
+    assert again.status_code in (400, 409) and "already exists" in again.text           # unchanged without revise
+    again = c.post("/api/auto/save", json={"capture_id": cid, "name": "again", "number": 555, "revise": True})
+    assert again.status_code == 200, again.text
+    assert (again.json()["number"], again.json()["revision"], again.json()["state"]) == (555, 1, "draft")
+    assert ctx.programs.get(555, 1).name == "again"
+
+
+def test_save_again_never_touches_an_approved_program(tmp_path):
+    ctx, c, cid = _save_client(tmp_path)
+    if all(getattr(p, "state", "draft") == "draft" for p in [ctx.programs.get(117, 12)]):
+        pytest.skip("the fake program 117 is a draft here")
+    r = c.post("/api/auto/save", json={"capture_id": cid, "number": 117, "revise": True})
+    assert r.status_code in (400, 409) and "approved revision" in r.text
