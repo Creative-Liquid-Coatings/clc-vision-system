@@ -67,7 +67,6 @@ LENS_STEADY = 3.0            # two focus read-backs this close: the lens has sto
 LENS_WAIT_MS = 3000.0        # longest wait for the lens after a focus write (then the picture decides, as before)
 LENS_DELAY_S = 0.18          # a focus write to the lens moving (focusprobe: 282 units 0.29 s, 80 units 0.24 s) ...
 LENS_SPEED = 1900.0          # ... then this many units/s (3000 units ~1.9 s, phys1), counted from the write
-LENS_CHECK = 600.0           # a focus travel longer than this is confirmed by a read-back (large moves are erratic)
 ZOOM_ARRIVE_MS = 3000.0      # a still picture with the zoom read-back short of the target: wait this long for it
 NOISE_MARGIN = 2.0           # still = frame change below this many times the camera's change at rest ...
 NOISE_LEVEL_MAX = 1.5        # ... but never above this (grey levels): a noisy or flickering picture still settles
@@ -985,11 +984,11 @@ class AimShooter:
         """Wait for the lens to finish a focus move, so that the frames judged next are newer than it.
 
         Where the lens starts is known (a read-back since the move): the measured travel time is waited from the
-        write (LENS_DELAY_S + distance / LENS_SPEED: 80 units 0.24 s, 280 units 0.35 s on the real HD Camera) and
-        no read is spent (each costs ~0.1 s); a long travel (> LENS_CHECK) is confirmed by a read. Unknown start:
-        the live focus read-back is watched until it is within LENS_TOLERANCE and steady (at most LENS_WAIT_MS; a
-        command the camera ignored is sent once more). Returns the ms waited, None when the camera's focus cannot be
-        read at all (the pictures alone decide, as before)."""
+        write (LENS_DELAY_S + distance / LENS_SPEED; the write itself takes 0.1-0.2 s of it), then ONE read confirms
+        it (~0.05-0.1 s). Not there, or the start unknown: the live focus read-back is watched until it is within
+        LENS_TOLERANCE and steady (at most LENS_WAIT_MS); a lens that stopped elsewhere gets the command once more,
+        one unit off (the camera ignores a value it already has, focusprobe). Returns the ms waited, None when the
+        camera's focus cannot be read at all (the pictures alone decide, as before)."""
         try:
             want = float(value)
         except (TypeError, ValueError):
@@ -1002,9 +1001,8 @@ class AimShooter:
             rest = start + LENS_DELAY_S + travel / LENS_SPEED - self._clock()
             if rest > 0:
                 self._sleep(rest)
-            if travel <= LENS_CHECK:
-                self._lens_at[role] = want
-                return (self._clock() - t0) * 1000.0
+        # one read confirms it (live, a time-only wait missed twice: the start read while the zoom still dragged the
+        # focus, or a write the camera ignored); off target -> watch the read-back and send once more
         prev = self._readback(role, "Focus")
         if prev is None:
             return None
@@ -1028,7 +1026,7 @@ class AimShooter:
             if same >= 3 and not resent and cam is not None and waited > 300.0:
                 # stopped elsewhere: the camera ignored the command (a value it already had); send it once more
                 resent = True
-                self._apply(role, cam, {"Focus": int(round(want))})
+                self._apply(role, cam, {"Focus": int(round(want)) + 1})
                 same = 0
             prev = now
 
