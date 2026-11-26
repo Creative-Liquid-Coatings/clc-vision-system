@@ -171,12 +171,15 @@ class FeaturePtz:
 
     def __init__(self, serial: str, backend: Backend, *, home: dict[str, Any] | None = None,
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.perf_counter,
-                 motion: dict[str, Any] | None = None) -> None:
+                 motion: dict[str, Any] | None = None, wall: Callable[[], float] = time.time) -> None:
         self.serial = serial
         self.backend = backend
         self._home = dict(home or {})
         self._sleep = sleep
         self._clock = clock
+        # wall-clock seconds (frame timestamps, command times). Tests that run a simulator on a virtual clock pass the
+        # simulator's own wall clock here, so "taken after the command" compares times of the same clock
+        self._wall = wall
         self._ranges: dict[str, Any] | None = None
         self.readback: str | None = None
         self.delay_s: float | None = None
@@ -200,6 +203,10 @@ class FeaturePtz:
                 self.delay_s = max(0.0, min(5.0, float(motion["delay_s"])))
             except (TypeError, ValueError):
                 pass
+
+    def wall_time(self) -> float:
+        """Wall-clock seconds on the clock the camera's frame timestamps use (time.time unless a test injects one)."""
+        return float(self._wall())
 
     def motion(self) -> dict[str, Any]:
         return {"readback": self.readback, "delay_s": self.delay_s, "min_wait_s": round(self.min_wait_s(), 3)}
@@ -305,7 +312,7 @@ class FeaturePtz:
                 except Exception:  # noqa: BLE001 - learning only
                     pass
             moving = any(a in target and before.get(a) != float(target[a]) for a in ("pan", "tilt", "zoom"))
-            t_wall = time.time()
+            t_wall = self._wall()
             back = self.backend.write(feats)
             if moving:
                 self._cmd_wall = t_wall
@@ -332,7 +339,7 @@ class FeaturePtz:
         split = meta.get("split") if isinstance(meta, dict) else None
         if isinstance(split, dict) and split.get("taken_s") is not None:
             return float(split["taken_s"])
-        now = time.time()
+        now = self._wall()
         ts = float(getattr(frame, "timestamp_ns", 0) or 0) / 1e9
         if ts and abs(ts - now) < 3600.0 and ts <= now + 1.0:
             return ts - lat
@@ -459,7 +466,7 @@ class FeaturePtz:
         frame = self.grab()
         for _ in range(max(1, int(max_frames))):
             ts = int(getattr(frame, "timestamp_ns", 0) or 0)
-            if abs(ts - time.time_ns()) > 3_600_000_000_000:        # not wall-clock time: drop one frame
+            if abs(ts - int(self._wall() * 1e9)) > 3_600_000_000_000:        # not wall-clock time: drop one frame
                 return self.grab()
             if ts - lat_ns >= after_ns:
                 return frame
@@ -484,7 +491,7 @@ class FeaturePtz:
         r = self.ranges().get("focus")
         if r and r.get("auto_capable"):
             self.command(autofocus=True)
-            return self.stable_frame(max_frames, after_ns=time.time_ns())
+            return self.stable_frame(max_frames, after_ns=int(self._wall() * 1e9))
         return self.stable_frame(max_frames)
 
     def focus_bracket(self, center: float, span: float, steps: int = 5, overshoot: float = 0.0) -> tuple[Frame, float, float, list[tuple[float, float]]]:
@@ -504,7 +511,7 @@ class FeaturePtz:
         for v in values:
             self.command(focus=v)
             self.wait_focus(v)                       # the drive has arrived ...
-            frame, s = self.stable_frame(6, after_ns=time.time_ns())    # ... and the picture is from after that
+            frame, s = self.stable_frame(6, after_ns=int(self._wall() * 1e9))   # ... and the picture is from after that
             curve.append((v, round(s, 2)))
             if best is None or s > best[1]:
                 best = (frame, s, v)

@@ -21,6 +21,13 @@ it has WEAK identity, production_allowed False and NON_PRODUCTION frames; the re
 instances with CLCV_PTZ_SIM=1 (and CLCV_DEV_CAMERAS=1).
 
 time_scale > 1 runs the camera's clock faster than real time (tests): motion, settling and frame intervals shrink.
+
+clock= / sleep= / wall= (tests, lane FLAKY 2026-11-25): the camera's time base. By default the camera runs on
+time.monotonic() x time_scale and stamps frames with time.time(), so a CPU stall on a busy PC moves the camera on and
+changes which frames a controller sees. A test passes one virtual clock instead: clock() = simulated seconds,
+sleep(s) = wait s simulated seconds for the next frame (advance the virtual clock), wall() = the matching wall-clock
+seconds for frame timestamps (give the same wall() to FeaturePtz(wall=...)). The whole capture is then the same at
+any CPU load.
 """
 from __future__ import annotations
 
@@ -28,6 +35,7 @@ import copy
 import math
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -394,8 +402,12 @@ class SimCamera:
 
     def __init__(self, scene: PtzScene, *, optics: SimOptics | None = None, motion: SimMotion | None = None,
                  time_scale: float = 1.0, fps: float = 30.0, home: tuple[int, int, int] = (-2, -12, 2000),
-                 seed: int = 1) -> None:
+                 seed: int = 1, clock: Callable[[], float] | None = None,
+                 sleep: Callable[[float], None] | None = None, wall: Callable[[], float] | None = None) -> None:
         self.scene = scene
+        self._clock = clock
+        self._sleeper = sleep
+        self._wall = wall
         self.optics = optics or SimOptics()
         self.motion = motion or SimMotion()
         self.time_scale = max(1e-3, float(time_scale))
@@ -420,11 +432,21 @@ class SimCamera:
 
     # -- time
     def now(self) -> float:
+        if self._clock is not None:
+            return float(self._clock())
         return (time.monotonic() - self._mono0) * self.time_scale
 
     def sleep(self, sim_seconds: float) -> None:
-        if sim_seconds > 0:
+        if self._sleeper is not None:
+            self._sleeper(sim_seconds)
+        elif sim_seconds > 0:
             time.sleep(sim_seconds / self.time_scale)
+
+    def wall_ns(self) -> int:
+        """Frame timestamp (wall clock, ns): time.time_ns(), or the injected wall clock of a virtual time base."""
+        if self._wall is not None:
+            return int(float(self._wall()) * 1e9)
+        return time.time_ns()
 
     # -- control
     def command(self, *, pan: float | None = None, tilt: float | None = None, zoom: float | None = None,
@@ -585,7 +607,7 @@ class PtzSimHandle:
         settings_hash = self._applied.settings_sha256 if self._applied else None
         ptz = {k: rep[k] for k in ("pan", "tilt", "zoom", "focus")}
         h, w = img.shape[:2]
-        return Frame(image=img, frame_id=rep["seq"], timestamp_ns=time.time_ns(), camera_serial=self.identity.serial,
+        return Frame(image=img, frame_id=rep["seq"], timestamp_ns=self.cam.wall_ns(), camera_serial=self.identity.serial,
                      status=FrameStatus.NON_PRODUCTION, settings_hash=settings_hash,
                      meta={"source": "ptzsim", "device": "PTZ simulator", "size": f"{w}x{h}", "defect": None,
                            "ptz": ptz, "autofocus": rep["autofocus"], "sim_truth": rep.get("truth")})
@@ -684,8 +706,11 @@ class PtzSimDriver:
 
     def __init__(self, *, serials: tuple[str, ...] = (DEFAULT_SERIAL,), width: int = 1280, height: int = 720,
                  time_scale: float = 1.0, fps: float = 30.0, scene: PtzScene | None = None,
-                 optics: SimOptics | None = None, motion: SimMotion | None = None, seed: int = 7) -> None:
+                 optics: SimOptics | None = None, motion: SimMotion | None = None, seed: int = 7,
+                 clock: Callable[[], float] | None = None, sleep: Callable[[float], None] | None = None,
+                 wall: Callable[[], float] | None = None) -> None:
         self._serials = tuple(serials)
+        self._time_base = {"clock": clock, "sleep": sleep, "wall": wall}     # see the module text (tests)
         self._width, self._height = int(width), int(height)
         self._time_scale, self._fps = float(time_scale), float(fps)
         self._scene = scene
@@ -706,7 +731,7 @@ class PtzSimDriver:
                                                                                     height=self._height)
                 cam = self._cams[serial] = SimCamera(scene, optics=optics, motion=copy.deepcopy(self._motion),
                                                      time_scale=self._time_scale, fps=self._fps,
-                                                     seed=len(self._cams) + 1)
+                                                     seed=len(self._cams) + 1, **self._time_base)
             return cam
 
     def identity(self, serial: str) -> CameraIdentity:

@@ -26,49 +26,19 @@ from clcvision.ptz.scour import (
 )
 from clcvision.ptz.sim import PtzSimDriver, SimOptics
 from clcvision.ptz.stitch import phase_shift
+from tests.sim_clock import VirtualClock
 
 W, H = 480, 270
-
-
-class VirtualClock:
-    """Simulated seconds that pass only when someone waits (lane SPEED2, 2026-11-25).
-
-    The simulator's own clock is wall time x time_scale, so a CPU stall on a loaded PC moved the camera on between
-    'settled' and the grab, and panorama tiles landed up to 4 px off (max 2.45-4.04 px under 80 % CPU, ~1.3 median;
-    fine on an idle PC). Here the camera advances 1/fps per grabbed frame and by every sleep of the controller (its
-    own clock= / sleep= hooks), so the whole capture is the same at any CPU load. The motion, settling, backlash and
-    autofocus models are unchanged - only the time base is no longer the wall clock.
-
-    frame_s: simulated time one grabbed frame costs besides its frame interval (rendering + processing): ~5 ms of
-    wall time on an idle PC x time_scale 20 = 0.1 s, the conditions these limits were set under. Checked: 0.1 and 0.2
-    pass; 0.05 (frames ~2.5 ms of wall time apart) fails the panorama and scour checks - the settle detection then
-    calls a still-creeping camera settled (reported to lane PTZ2)."""
-
-    def __init__(self, frame_s: float = 0.1) -> None:
-        self.t = 0.0
-        self.frame_s = float(frame_s)
-
-    def now(self) -> float:
-        return self.t
-
-    def sleep(self, seconds: float) -> None:
-        self.t += max(0.0, float(seconds))
-
-    def frame(self, seconds: float) -> None:
-        """The simulator's wait for the next frame (1/fps) plus the work of one frame."""
-        self.t += max(0.0, float(seconds)) + self.frame_s
 
 
 @pytest.fixture(scope="module")
 def rig():
     optics = SimOptics(width=W, height=H, hfov0=55.0, mag_max=9.0, noise=1.5)
-    drv = PtzSimDriver(time_scale=20, width=W, height=H, optics=optics, fps=60)
+    clock = VirtualClock(float(os.environ.get("CLCV_TEST_PTZ_FRAME_S", "0.1")), time_scale=20)
+    drv = PtzSimDriver(time_scale=20, width=W, height=H, optics=optics, fps=60,
+                       clock=clock.now, sleep=clock.frame, wall=clock.wall)
     handle = drv.open("PTZSIM-01")
-    clock = VirtualClock(float(os.environ.get("CLCV_TEST_PTZ_FRAME_S", "0.1")))
-    cam = drv.camera("PTZSIM-01")
-    cam.now = clock.now                  # instance overrides: the simulator code is not changed
-    cam.sleep = clock.frame
-    ptz = FeaturePtz("PTZSIM-01", HandleBackend.of(handle), sleep=clock.sleep, clock=clock.now)
+    ptz = FeaturePtz("PTZSIM-01", HandleBackend.of(handle), sleep=clock.sleep, clock=clock.now, wall=clock.wall)
     prior = default_model("CAM-X", ptz.ranges(), W, H, name="generic")
     model = calibrate(ptz, prior)
     pano = build_panorama(ptz, model, pan_range=(-40, 40), tilt_range=(-30, 0))

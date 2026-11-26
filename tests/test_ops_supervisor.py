@@ -4,6 +4,8 @@ server on a port someone else holds, and an orderly stop."""
 from __future__ import annotations
 
 import json
+import os
+import random
 import socket
 import sys
 import threading
@@ -53,9 +55,23 @@ while True:
 
 
 def free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A free port OUTSIDE the dynamic range (Windows: 49152-65535). A bind(0) port is handed out again by the
+    system - to another suite's test server or as the local end of any outgoing connection - and the watchdog then
+    finds 'its' port busy between two server starts (lane FLAKY). Random over 20000-32999, so parallel suites on
+    this PC do not pick the same one."""
+    rng = random.Random(f"{os.getpid()}-{time.perf_counter_ns()}")
+    for _ in range(200):
+        port = rng.randrange(20000, 33000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue                                    # in use, or reserved by the system
+        with socket.socket() as c:
+            c.settimeout(0.2)
+            if c.connect_ex(("127.0.0.1", port)) != 0:      # and nobody listens there on another address
+                return port
+    raise RuntimeError("no free port in 20000-32999")
 
 
 def make(tmp_path: Path, mode: str, **kw) -> Supervisor:
@@ -64,8 +80,11 @@ def make(tmp_path: Path, mode: str, **kw) -> Supervisor:
     logs = tmp_path / "logs"
     logs.mkdir(exist_ok=True)
     port = kw.pop("port", None) or free_port()
-    opts = {"health_timeout": 1.0, "startup_timeout": 5.0, "poll": 0.1, "backoff": (0.3, 0.6, 1.2),
-            "stable_after": 30.0, "stop_grace": 3.0, "probe_timeout": 0.3, "requested_delay": 0.1}
+    # lane FLAKY: startup_timeout and probe_timeout are only upper bounds here (no test waits for them to run out),
+    # but a fresh Python fake server on a PC at 100 % CPU can take more than 5 s to answer, and a probe more than
+    # 0.3 s: the watchdog then killed and restarted a healthy server and "running" never came within 20 s.
+    opts = {"health_timeout": 1.0, "startup_timeout": 30.0, "poll": 0.1, "backoff": (0.3, 0.6, 1.2),
+            "stable_after": 30.0, "stop_grace": 3.0, "probe_timeout": 1.0, "requested_delay": 0.1}
     opts.update(kw)
     return Supervisor([sys.executable, str(script), str(port), str(logs), mode], port=port, logs_dir=logs, **opts)
 
@@ -82,6 +101,16 @@ def state(sup: Supervisor) -> dict:
         return json.loads(sup.state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
+
+
+def diag(sup: Supervisor) -> str:
+    """What the watchdog saw, for a failure message: its state, the end of its log and of the server's error log."""
+    def tail(name: str, n: int = 2000) -> str:
+        try:
+            return (sup.logs / name).read_text(encoding="utf-8", errors="replace")[-n:]
+        except OSError as exc:
+            return f"<{exc}>"
+    return f"state={state(sup)}\nsupervisor.log:\n{tail('supervisor.log')}\nserver.err.txt:\n{tail('server.err.txt')}"
 
 
 def wait_for(pred, timeout: float = 20.0) -> bool:
@@ -136,7 +165,8 @@ def test_a_restart_the_station_asks_for_is_immediate_and_counted_apart(tmp_path)
     sup = make(tmp_path, "restart3")
     t, _ = run_bg(sup)
     try:
-        assert wait_for(lambda: state(sup).get("requested_restarts") == 1 and state(sup).get("state") == "running", 20)
+        assert wait_for(lambda: state(sup).get("requested_restarts") == 1 and state(sup).get("state") == "running",
+                        60), diag(sup)
         st = state(sup)
         assert st["restarts"] == 0 and st["last_restart"]["requested"] and st["last_restart"]["delay_s"] == 0.1
         assert not list(sup.logs.glob("crash-*.err.txt"))
@@ -157,7 +187,7 @@ def test_backoff_returns_to_the_first_step_after_a_stable_run(tmp_path):
 def test_stop_asks_the_server_for_an_orderly_stop(tmp_path):
     sup = make(tmp_path, "ok")
     t, _ = run_bg(sup)
-    assert wait_for(lambda: state(sup).get("state") == "running", 20)
+    assert wait_for(lambda: state(sup).get("state") == "running", 60), diag(sup)
     pid = state(sup)["server_pid"]
     stop(sup, t)
     assert (sup.logs / "graceful.txt").exists()                      # it saw logs/server.stop and exited by itself
@@ -169,7 +199,7 @@ def test_only_one_watchdog_per_data_folder(tmp_path):
     sup = make(tmp_path, "ok")
     t, _ = run_bg(sup)
     try:
-        assert wait_for(lambda: state(sup).get("state") == "running", 20)
+        assert wait_for(lambda: state(sup).get("state") == "running", 60), diag(sup)
         second = make(tmp_path, "ok", port=sup.port)
         assert second.run() == 4
         assert (tmp_path / "logs" / "starts.txt").read_text() == "1"   # no second server was started

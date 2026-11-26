@@ -20,7 +20,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
-import itertools
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -34,7 +34,6 @@ from pathlib import Path
 from typing import Any
 
 RESTART_EXIT = 3
-_LOG_SEQ = itertools.count(1)   # one logger per supervisor: never id(self) - ids are reused after an object is freed
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
@@ -67,19 +66,18 @@ class Supervisor:
         self.server_stop = self.logs / "server.stop"
         self.state_path = self.logs / "supervisor.json"
         self.proc: subprocess.Popen[bytes] | None = None
-        # A logger of its own that writes to THIS supervisor's logs folder. (2026-11-25: the name used to be built from
-        # id(self); a later supervisor that got a freed id reused the earlier logger and wrote into the earlier folder.)
-        self.log = logging.getLogger(f"clcvision.supervisor.{os.getpid()}.{next(_LOG_SEQ)}")
+        # one logger per data folder, not per object: a name from id(self) was reused by a later Supervisor once the
+        # earlier one was collected, and the later one then logged into the earlier folder's file (lane FLAKY)
+        log_file = (self.logs / "supervisor.log").resolve()
+        key = hashlib.sha1(str(log_file).lower().encode("utf-8"), usedforsecurity=False).hexdigest()[:12]
+        self.log = logging.getLogger(f"clcvision.supervisor.{key}")
         self.log.propagate = False
         self.log.setLevel(logging.INFO)
-        for old in list(self.log.handlers):
-            self.log.removeHandler(old)
-            with contextlib.suppress(Exception):
-                old.close()
-        h = logging.handlers.RotatingFileHandler(self.logs / "supervisor.log", maxBytes=2 * 1024 * 1024,
-                                                 backupCount=3, encoding="utf-8")
-        h.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%Y-%m-%d %H:%M:%S"))
-        self.log.addHandler(h)
+        if not any(Path(getattr(h, "baseFilename", "")) == log_file for h in self.log.handlers):
+            h = logging.handlers.RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024,
+                                                     backupCount=3, encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%Y-%m-%d %H:%M:%S"))
+            self.log.addHandler(h)
         self.state: dict[str, Any] = {}
         self._lock_file: Any = None
 

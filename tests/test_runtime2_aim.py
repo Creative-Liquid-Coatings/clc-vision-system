@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import math
+import os
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -25,7 +26,19 @@ from clcvision.ptz.model import PtzModel, ZoomPoint
 from clcvision.ptz.sim import PtzSimDriver, real_like, shared_scene
 from clcvision.runtime import aim as aimmod
 from clcvision.runtime.station import StationServiceImpl
-from tests.test_runtime_aim import BEST_FOCUS, HOME, LABEL_AT, OV_H, OV_W, PAN_PX, TILT_PX, PtzFleet, aim_spec, world
+from tests.sim_clock import VirtualClock
+from tests.test_runtime_aim import (
+    BEST_FOCUS,
+    HOME,
+    LABEL_AT,
+    OV_H,
+    OV_W,
+    PAN_PX,
+    TILT_PX,
+    PtzFleet,
+    aim_spec,
+    world,
+)
 
 CAL = "2026-11-25T15:00:00+00:00"
 
@@ -266,22 +279,36 @@ class SimFleet:
         return self.h.controls()
 
 
-def test_a_shot_without_a_focus_bracket_waits_for_the_autofocus():
-    drv = PtzSimDriver(scene=shared_scene(7), width=640, height=360, time_scale=1.0)
+AF_FAST_FRAMES = pytest.mark.xfail(strict=True, reason=(
+    "aim.py _settle_focus judges the autofocus settled on per-frame changes (sharpness within FOCUS_STABLE, focus "
+    "read-back within 3 units, 2 pairs): with frames ~43 ms apart a slowly creeping autofocus passes both while the "
+    "focus is still ~130 units off (0.835 of the final sharpness). Lane FLAKY report; fix in aim.py, then drop this."))
+
+
+@pytest.mark.parametrize("frame_s", [0.03, pytest.param(0.01, marks=AF_FAST_FRAMES)])
+def test_a_shot_without_a_focus_bracket_waits_for_the_autofocus(frame_s):
+    # lane FLAKY: on the virtual clock (simulated seconds pass per frame and per sleep of the shooter), not on the wall
+    # clock - under load a stalled frame loop changed which frames the autofocus wait compared (one full suite at
+    # 100 % CPU: got 864 < 0.85 x 1022). Same camera, same autofocus lag, same limits. frame_s = the work of one
+    # frame besides the 1/30 s frame interval: 0.03 passes (0.88 of the final sharpness), 0.02-0.08 pass; 0.01 and
+    # 0.005 do not (see AF_FAST_FRAMES) - the same every run now.
+    clock = VirtualClock(float(os.environ.get("CLCV_TEST_AIM_FRAME_S", frame_s)), time_scale=1.0)
+    drv = PtzSimDriver(scene=shared_scene(7), width=640, height=360, time_scale=1.0, clock=clock.now,
+                       sleep=clock.frame, wall=clock.wall)
     h = drv.open("PTZSIM-01")
     cam_sim = drv.camera("PTZSIM-01")
     cam_sim.motion.af_tau = 0.45                     # a slow autofocus, still hunting when the picture is still
     fleet = SimFleet(h)
     home = CameraRole(role="main", features={"Pan": 0, "Tilt": -12, "Zoom": 2000, "FocusAuto": "Continuous"})
     fleet.apply_profile("station-1", "main", SimpleNamespace(features=home.features))
-    time.sleep(1.5)
+    clock.sleep(1.5)
     aim = AimSpec(target_tool="t", zoom=12000, focus=None, pan_px_per_deg=10.0, tilt_px_per_deg=-10.0,
                   settle_ms=0, max_settle_ms=8000)
-    shooter = aimmod.AimShooter(fleet, "station-1")
+    shooter = aimmod.AimShooter(fleet, "station-1", sleep=clock.sleep, clock=clock.now)
     frame, shot = shooter.shoot(CameraRole(role="close", aim=aim), home, (320.0, 180.0), (360, 640), go_home=False)
     assert frame is not None and not shot.error, shot
     assert shot.af_settled is True and shot.focus_wait_ms is not None
-    time.sleep(2.0)                                  # long after: the autofocus has certainly finished
+    clock.sleep(2.0)                                 # long after: the autofocus has certainly finished
     ref = aimmod.sharpness(fleet.grab("station-1", "main").image)
     got = aimmod.sharpness(frame.image)
     truth = frame.meta.get("truth") or {}
