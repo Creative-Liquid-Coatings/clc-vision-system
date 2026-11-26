@@ -316,10 +316,14 @@ def test_station_without_a_label_is_ng_and_never_moves(make_station):
     assert not any(a.get("Zoom") == 12000 for a in rig.fleet.applied)
 
 
-def test_station_out_of_focus_window_is_ng(make_station):
-    rig = make_station(world(), ptz_program(focus=5000))
+def test_station_out_of_focus_window_is_not_judged(make_station):
+    # a focus window that misses the label: the whole bracket is blurred. Lane AIMLIVE (2026-11-25): such a close-up
+    # is retaken once and then refused as "close-up not sharp" (NOT_EVALUATED), never judged as a false NG
+    # (a long max settle: the fake's heavy blur makes each grab slow under load, 150-400 ms)
+    rig = make_station(world(), ptz_program(focus=5000, max_settle_ms=10000))
     res = rig.station.trigger(user="alice")
-    assert res.total == TotalStatus.NG and res.first_fail == "code"
+    assert res.total == TotalStatus.NOT_EVALUATED
+    assert any("not sharp" in t.message for t in res.tools), [t.message for t in res.tools]
 
 
 def test_station_camera_that_never_settles_is_not_evaluated_and_still_goes_home(make_station):
