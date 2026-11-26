@@ -133,8 +133,14 @@ def build_library(ctx: Any, *, analyse_missing: bool = True, budget_s: float = 6
         programs = ctx.programs.list()
     except Exception:  # noqa: BLE001
         programs = []
+    try:    # OPSFIX: a retired program is never offered as the part's program
+        retired = set(ctx.programs.retired())
+    except Exception:  # noqa: BLE001
+        retired = set()
     latest: dict[int, Program] = {}
     for p in programs:
+        if p.number in retired:
+            continue
         if p.number not in latest or p.revision > latest[p.number].revision:
             latest[p.number] = p
     t0 = time.monotonic()

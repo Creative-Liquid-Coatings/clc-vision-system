@@ -287,7 +287,7 @@ def auto_identify(body: IdentifyBody, request: Request) -> dict[str, Any]:
 
         try:
             res = identify(image, lib, part_number=body.part_number, focal=focal, region=body.polygon, texts=texts,
-                           progress=progress)
+                           progress=progress, picked_by=user["name"] if body.part_number else None)   # HAND: name who picked
         except AutoRouteError as exc:
             raise ServiceError("not-identified", str(exc), "Draw the area round the part, or pick the part.") from exc
         if label is not None and res.get("outline"):    # only a label ON the identified part (not beside it)
