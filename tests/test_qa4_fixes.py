@@ -213,3 +213,8 @@ def test_polish_batch_headings_tooltips_names_and_search():
     assert '"No results. Try other words, or open the glossary."' in src("js/help.js")
     assert '"Making the PDF (up to 20 s)..."' in src("js/page-reports.js")
 
+
+def test_result_page_leaves_out_empty_values():
+    js = src("js/page-result.js")
+    assert "Object.entries(t.values || {}).filter(([, v]) => v !== null && v !== undefined)" in js
+

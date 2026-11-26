@@ -39,7 +39,8 @@ function checksTable(r) {
     { label: "Status", render: (t) => badge(t.status_name) },
     { label: "Gating", render: (t) => t.gating ? "yes" : "report only" },
     { label: "Value vs limits", render: (t) => t.checks.length ? el("div", { style: { minWidth: "220px" } }, t.checks.map(checkView))
-        : el("span", { class: "small" }, Object.entries(t.values || {}).map(([k, v]) => k + " " + (typeof v === "number" ? fmtNum(v) : v)).join(", ") || "-") },
+        : el("span", { class: "small" }, Object.entries(t.values || {}).filter(([, v]) => v !== null && v !== undefined)   // QA4: no "margin null" (live #1017)
+          .map(([k, v]) => k + " " + (typeof v === "number" ? fmtNum(v) : v)).join(", ") || "-") },
     { label: "Message / action", cls: "wrap", render: (t) => t.message || t.action ? el("div", {}, t.message, t.action && t.status_name !== "OK" ? el("div", { class: "small muted" }, "Action: " + t.action) : null) : "" },
     { label: "CP char.", render: (t) => t.cp_char || "" },
     { label: "ms", cls: "num", render: (t) => t.time_ms === null ? "-" : fmtNum(t.time_ms, 1) },
