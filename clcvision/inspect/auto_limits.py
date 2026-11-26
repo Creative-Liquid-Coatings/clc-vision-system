@@ -500,8 +500,9 @@ def rejudge(result: Any, old_prog: Program, new_prog: Program) -> dict[str, Any]
 def suspects(samples: list[tuple[Any, dict[str, dict[str, Any]]]], program: Program,
              z: float = 6.0) -> dict[Any, list[str]]:
     """Results that look unlike the others (an out-of-focus close-up reads a hole at 0 % while the others read 70 %):
-    a ruled value further than z robust sigmas (1.4826 x median absolute deviation, at least 2 % of the median) from
-    the median of all results, or a value that reads like the known fault (at or below the floor, e.g. a hole under
+    a ruled value further than z robust sigmas (1.4826 x median absolute deviation, at least 2 % of the median and
+    half the kind's minimum margin - so 0.04 % against a typical 0.00 % is not "unlike") from the median of all
+    results, or a value that reads like the known fault (at or below the floor, e.g. a hole under
     5 % open) while the median is well clear of it. Counts are not used. Returns {result id: [reasons in plain
     words]}; needs 4 results."""
     out: dict[Any, list[str]] = {}
@@ -521,7 +522,12 @@ def suspects(samples: list[tuple[Any, dict[str, dict[str, Any]]]], program: Prog
             devs = sorted(abs(v - med) for v in xs)
             mad = (devs[m] if len(devs) % 2 else (devs[m - 1] + devs[m]) / 2.0) * 1.4826
             k = KINDS[kind]
-            scale = max(mad, 0.02 * abs(med), 1e-6)
+            rule = k.lo or k.hi
+            floor_abs = rule.abs_margin / 2.0 if rule is not None else 0.0
+            if k.rel_window:
+                win = window_px(program, spec)
+                floor_abs = floor_abs * win if win else 25.0
+            scale = max(mad, 0.02 * abs(med), floor_abs, 1e-6)
             lo_rule = k.lo if k.lo is not None and k.lo.fault is not None and not k.rel_window else None
             floor = lo_rule.fault + lo_rule.guard if lo_rule is not None else None
             for rid, v in col:
@@ -529,6 +535,6 @@ def suspects(samples: list[tuple[Any, dict[str, dict[str, Any]]]], program: Prog
                     continue
                 like_fault = floor is not None and v <= floor and med > floor + lo_rule.guard
                 if abs(v - med) / scale > z or like_fault:
-                    out.setdefault(rid, []).append(f"{spec.name or spec.id}: {k.words} {_fmt(v, k)} "
+                    out.setdefault(rid, []).append(f"{spec.name or spec.id}: {name.replace('_', ' ')} {_fmt(v, k)} "
                                                    f"(typical {_fmt(med, k)})")
     return out

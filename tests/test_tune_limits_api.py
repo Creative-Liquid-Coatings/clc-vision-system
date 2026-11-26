@@ -66,7 +66,7 @@ def test_candidates_are_the_last_test_results_and_out_of_focus_start_unticked(en
     ids = [x["id"] for x in d["items"]]
     assert ids == list(range(860, 840, -1))                                 # newest first, Test mode, rev 1 only
     off = {x["id"]: x for x in d["items"] if not x["good"]}
-    assert set(off) == {852, 855} and "open area 0.00" in off[852]["suspect"][0]
+    assert set(off) == {852, 855} and "area pct 0.00" in off[852]["suspect"][0]
     ng = [x for x in d["items"] if x["total"] == "NG" and x["good"]]
     assert len(ng) == 5 and all(x["not_ok"][0]["measured"]["value"] == "area_pct" for x in ng)
     allr = c.get(f"/api/limits/{NUM}/1/results?limit=50&flag=all").json()

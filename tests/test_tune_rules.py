@@ -212,9 +212,17 @@ def test_suspects_find_the_out_of_focus_runs():
     prog = _prog()
     vals = [70.0, 71.2, 69.5, 0.0, 70.4, 68.9, 0.0, 70.8]
     s = al.suspects([(i, al.tool_samples(_res(i, v))) for i, v in enumerate(vals)], prog)
-    assert set(s) == {3, 6} and "Hole open: open area 0.00" in s[3][0]
+    assert set(s) == {3, 6} and "Hole open: area pct 0.00" in s[3][0]
     assert al.suspects([(i, al.tool_samples(_res(i, v))) for i, v in enumerate(vals[:3])], prog) == {}
     assert al.suspects([(i, al.tool_samples(_res(i, v))) for i, v in enumerate(HOLE1)], prog) == {}
+    # a tiny wobble round a median of 0 (outline 0.04 % against 0.00 %) is not "unlike the others"
+    sil = Program(number=303, revision=1, name="s", tools=[ToolSpec(id="sil", type="inspect.silhouette", name="Outline",
+                                                                      limits={"missing_pct": Limits(hi=1.0)})])
+    rows = [(i, {"sil": {"status": ToolStatus.OK, "values": {"missing_pct": v}, "gating": True}})
+            for i, v in enumerate([0.0, 0.04, 0.0, 0.0, 0.04, 0.0, 0.0])]
+    assert al.suspects(rows, sil) == {}
+    rows.append((9, {"sil": {"status": ToolStatus.OK, "values": {"missing_pct": 6.0}, "gating": True}}))
+    assert set(al.suspects(rows, sil)) == {9}
 
 
 def test_tool_samples_reads_the_json_view():

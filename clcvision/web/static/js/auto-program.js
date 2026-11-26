@@ -443,27 +443,31 @@ function stepReview() {
   const capOf = (r, rnd) => (b.round_captures && b.round_captures[String(rnd)] && b.round_captures[String(rnd)][r.shot]) || null;
   // lane TUNE: per check the spread over the rounds (min / mean / max), the limit and the margin to the nearest good value;
   // "unstable here" with the reason and a suggestion; "Use" switches a check off before saving
+  const limOf = (c) => (c.lo !== null && c.lo !== undefined ? ">= " + fmtNum(c.lo, 3) : "") + (c.hi !== null && c.hi !== undefined ? (c.lo !== null && c.lo !== undefined ? " " : "") + "<= " + fmtNum(c.hi, 3) : "");
   const spread = (r) => (r.stats || []).filter((c) => c.n).map((c) => el("div", { class: "ap-spread" + (c.unstable ? " warn" : "") },
-    el("span", {}, c.value.replaceAll("_", " ") + " " + fmtNum(c.min, 2) + " / " + fmtNum(c.mean, 2) + " / " + fmtNum(c.max, 2)),
-    el("span", { class: "muted" }, "  limit " + (c.lo !== null && c.lo !== undefined ? ">= " + fmtNum(c.lo, 3) : "") + (c.hi !== null && c.hi !== undefined ? " <= " + fmtNum(c.hi, 3) : "") +
-      (c.margin !== null && c.margin !== undefined ? ", margin " + fmtNum(c.margin, 2) : ""))));
-  const rows = (b.rows || []).map((r) => {
+    el("span", {}, c.value.replaceAll("_", " ") + ": " + fmtNum(c.min, 2) + " / " + fmtNum(c.mean, 2) + " / " + fmtNum(c.max, 2)),
+    el("span", { class: "muted" }, "  limit " + limOf(c) + (c.margin !== null && c.margin !== undefined ? ", margin " + fmtNum(c.margin, 2) : ""))));
+  // each check: its row (close-up, check, value, result, Use) and - after a multi-round build - a full-width row under it
+  // with min / mean / max over the rounds, the limit, the margin, and why it is unstable here
+  const rows = (b.rows || []).flatMap((r) => {
     const t = r.tool || r.id;
     const use = tune && r.status !== "left out" && t !== "locator" ? el("input", { type: "checkbox", checked: S.leave.has(t) ? null : true, "aria-label": "Use " + r.name }) : null;
-    if (use) use.addEventListener("change", () => { if (use.checked) S.leave.delete(t); else S.leave.add(t); tr.classList.toggle("ap-off", !use.checked); });
     const worst = (r.stats || []).map((c) => c.worst_round).find((x) => x);
     const wcap = r.unstable && worst ? capOf(r, worst) : null;
-    const tr = el("tr", { class: (r.unstable ? "ap-unstable" : "") + (S.leave.has(t) ? " ap-off" : "") },
+    const cls = (r.unstable ? "ap-unstable" : "") + (S.leave.has(t) ? " ap-off" : "");
+    const tr = el("tr", { class: cls + (tune && (r.stats || []).length ? " ap-has-sub" : "") },
       el("td", {}, r.capture_id ? el("img", { src: prev(r.capture_id, 240), alt: "Close-up of " + r.name, loading: "lazy" }) : el("span", { class: "muted small" }, "overview")),
-      el("td", {}, el("div", {}, r.name), el("div", { class: "muted" }, r.check),
-        r.unstable ? el("div", {}, el("span", { class: "ap-flag" }, "unstable here")) : null,
-        ...((r.reasons || []).map((x) => el("div", { class: "ap-why" }, x))),
-        r.unstable && r.suggestion ? el("div", { class: "ap-sug" }, "Suggestion: " + r.suggestion) : null,
-        wcap ? el("a", { class: "small", href: prev(wcap, 1280), target: "_blank", rel: "noopener" }, "picture of round " + worst + " (nearest the limit)") : null),
-      el("td", { class: "ap-num" }, el("div", {}, val(r)), tune && (r.stats || []).length ? el("div", { class: "small ap-tol" }, ...spread(r)) : r.limits ? el("div", { class: "small muted ap-tol" }, lim(r.limits)) : null),
+      el("td", {}, el("div", {}, r.name), el("div", { class: "muted" }, r.check), r.unstable ? el("div", {}, el("span", { class: "ap-flag" }, "unstable here")) : null),
+      el("td", { class: "ap-num" }, el("div", {}, val(r)), !tune && r.limits ? el("div", { class: "small muted ap-tol" }, lim(r.limits)) : null),
       el("td", {}, el("span", { class: "ap-st " + (r.status === "left out" ? "left" : r.status) }, r.status || "-")),
       tune ? el("td", {}, use) : null);
-    return tr;
+    const sub = tune && ((r.stats || []).length || (r.reasons || []).length) ? el("tr", { class: "ap-sub " + cls },
+      el("td", { colspan: "5" }, el("div", { class: "small ap-tol" }, ...spread(r)),
+        ...((r.reasons || []).map((x) => el("div", { class: "ap-why" }, x))),
+        r.unstable && r.suggestion ? el("div", { class: "ap-sug" }, "Suggestion: " + r.suggestion) : null,
+        wcap ? el("a", { class: "small", href: prev(wcap, 1280), target: "_blank", rel: "noopener" }, "picture of round " + worst + " (nearest the limit)") : null)) : null;
+    if (use) use.addEventListener("change", () => { if (use.checked) S.leave.delete(t); else S.leave.add(t); for (const x of [tr, sub]) if (x) x.classList.toggle("ap-off", !use.checked); });
+    return sub ? [tr, sub] : [tr];
   });
   const okRounds = tune ? tune.verdicts.filter((x) => x.total === "OK").length : null;
   mount(panel,
@@ -476,7 +480,7 @@ function stepReview() {
         : el("div", { class: "small ap-warn" }, "Limits taught on one picture: use 3 or more rounds, or 'Set limits from good results' after test runs, before approval."),
       b.capture && b.capture.elapsed_s ? el("div", { class: "small muted" }, (tune ? "Pictures" : "Close-ups") + " took " + secs(b.capture.elapsed_s) + " (plan " + secs(b.estimate_s) + (tune ? " a round" : "") + ").") : null),
     el("div", { class: "ap-card" }, el("table", { class: "ap-review" + (tune ? " tuned" : "") }, el("colgroup", {}, el("col", { class: "c-img" }), el("col", {}), el("col", { class: "c-val" }), el("col", { class: "c-st" }), tune ? el("col", { class: "c-use" }) : null),
-      el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, tune ? "Value / min, mean, max / limit" : "Value / tolerance"), el("th", { "aria-label": "Result" }, ""), tune ? el("th", {}, "Use") : null)), el("tbody", {}, ...rows))),
+      el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, tune ? "Value" : "Value / tolerance"), el("th", { "aria-label": "Result" }, ""), tune ? el("th", {}, "Use") : null)), el("tbody", {}, ...rows))),
     (b.dropped || []).length ? el("div", { class: "ap-card" }, el("h2", {}, "Left out"), el("ul", { class: "ap-ev" }, ...b.dropped.map((d) => el("li", {}, (d.name || d.id) + ": " + d.why)))) : null,
     (b.notes || []).length ? el("div", { class: "ap-card" }, el("ul", { class: "ap-ev" }, ...b.notes.map((n) => el("li", {}, n)))) : null,
     el("div", { class: "ap-row" }, button("Next: save the draft", () => go("save"), { kind: "primary" })));
