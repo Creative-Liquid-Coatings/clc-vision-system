@@ -268,7 +268,13 @@ async function identify(partNumber) {
   if (!r) { if (had && !S.ident) { S.ident = had; stepIdentify(); draw(); } return; }
   resetFrom("sites");
   const res = await runJob(r.job_id, "Identifying the part", S.identBox);
-  if (res) { S.ident = res; draw(); stepIdentify(); renderSteps(); }
+  if (res) { S.ident = res; draw(); stepIdentify(); renderSteps(); return; }
+  // lane CADFIX: on the whole picture the station would not name a part it is not sure of - go straight to drawing
+  if (!S.poly.length && S.identBox && /Draw the area round the part/.test(S.identBox.textContent || "")) {
+    S.drawing = true; $("view").classList.add("draw");
+    toast("Click round the part; double-click to close the area, then press Identify.", "info");
+    const msg = S.identBox.textContent; stepIdentify(); S.identBox.textContent = msg; draw();
+  }
 }
 
 function showIdent(out) {
