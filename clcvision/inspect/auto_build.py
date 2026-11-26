@@ -203,6 +203,7 @@ def _teach_why(notes: list[str], tid: str, what: str) -> str:
 
 
 _WORDS = {"missing_pct": "outline missing", "extra_pct": "outline extra", "largest_missing_pct": "largest gap",
+          "largest_extra_pct": "largest flash",
           "out_of_view_pct": "part out of view", "defect_area_px": "difference from the good part",
           "score": "match score", "count": "count", "area_pct": "area", "de": "colour difference"}
 
@@ -668,7 +669,7 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
         elif t.type == "inspect.silhouette":
             lim = {}
             for k, base in (("missing_pct", 2.0), ("extra_pct", 3.0), ("largest_missing_pct", 1.0),
-                            ("out_of_view_pct", 1.0)):
+                            ("largest_extra_pct", 1.0), ("out_of_view_pct", 1.0)):
                 if isinstance(v.get(k), (int, float)):
                     lim[k] = Limits(hi=round(max(base, float(v[k]) * 1.5 + 1.0), 2))
             if lim:
@@ -728,12 +729,19 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
     """Limits from several rounds of the good part (lane TUNE): run the program taught on round 1 on every round, set
     each judged value's limits from all rounds (auto_limits rules), run again, and mark checks that are unstable here
     (reason + suggestion) or that were not OK on a good round (off by default in the Review step)."""
-    from .auto_limits import apply, propose_program, rejudge, tool_samples
+    from .auto_limits import (
+        apply,
+        pose_ambiguity,
+        propose_program,
+        rejudge,
+        tool_samples,
+    )
     sets = [imgs] + [dict(r) for r in rounds]
     runs = [execute(prog, s) for s in sets]
     samples = [tool_samples(ex) for ex in runs]
     old = prog.model_copy(deep=True)
     prop = propose_program(prog, samples)
+    position, pos_flag = _position_check(prog, sets, samples, prop, pose_ambiguity(samples), propose_program)
     tuned, changes = apply(prog, prop["checks"])
     prog.tools = tuned.tools
     # the measured values do not depend on the limits: every round is judged again from its values (as the engine's
@@ -761,6 +769,7 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
         if spec.fixture and spec.fixture in failed and set(rs) <= set(failed[spec.fixture]):
             continue                                       # follows its close-up's "picture in place"
         off.append(tid)
+    off += [tid for tid in sorted(pos_flag) if tid != "locator" and tid not in off]
     by_tool: dict[str, list[dict[str, Any]]] = {}
     for c in prop["checks"]:
         name = c["value"]
@@ -791,9 +800,12 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
         if row["rounds_failed"]:
             reasons.append(f"Not OK on the good part in round{'s' if len(row['rounds_failed']) > 1 else ''} "
                            f"{', '.join(str(x) for x in row['rounds_failed'])} of {len(sets)}.")
+        if t.id in pos_flag:
+            reasons.append(position["reason"])
         row["unstable"] = bool(reasons) or any(c.get("unstable") for c in checks)
         row["reasons"] = reasons
-        row["suggestion"] = next((c["suggestion"] for c in checks if c.get("suggestion")), None) or (
+        row["suggestion"] = (position["suggestion"] if t.id in pos_flag else None) or next(
+            (c["suggestion"] for c in checks if c.get("suggestion")), None) or (
             "Check this tool's window and settings in Program Studio - or leave it out." if row["unstable"] else None)
         r = first.get(t.id)
         if r is not None:
@@ -805,11 +817,61 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
                               "tools": [{"id": r.tool_id, "status": r.status.name, "message": r.message,
                                          "time_ms": round(r.time_ms, 1)} for r in first_ex.tools]}
     ok_rounds = sum(1 for v in verdicts if v["total"] == "OK")
-    unstable = sorted({c["tool_id"] for c in prop["checks"] if c.get("unstable")} | set(off))
+    unstable = sorted({c["tool_id"] for c in prop["checks"] if c.get("unstable")} | set(off) | pos_flag)
     notes.append(f"Limits set from {len(sets)} rounds of the good part ({prop['rules']} rules): OK on {ok_rounds} of "
                  f"{len(sets)} rounds" + (f"; unstable here: {', '.join(unstable)}" if unstable else "") + ".")
+    if position.get("ambiguous"):
+        notes.append(position["reason"] + (" The outline check's limits were learned over both poses."
+                                           if position.get("learned_over_both") else
+                                           " The outline check is left out by default."))
     return {"rules": prop["rules"], "rounds": len(sets), "checks": prop["checks"], "changes": changes,
-            "verdicts": verdicts, "off_default": off, "unstable": unstable, "ok_rounds": ok_rounds}
+            "verdicts": verdicts, "off_default": off, "unstable": unstable, "ok_rounds": ok_rounds,
+            "position": position}
+
+
+def _position_check(prog: Program, sets: list[dict[str, np.ndarray]], samples: list[dict[str, dict[str, Any]]],
+                    prop: dict[str, Any], position: dict[str, Any], propose: Any) -> tuple[dict[str, Any], set[str]]:
+    """Lane STABLE: when the CAD locator's position is not unique on the teaching rounds (auto_limits.pose_ambiguity),
+    the outline checks (inspect.silhouette) are measured at the other pose of each such round as well and their
+    limits learned over both poses (prop["checks"] is updated in place). If that is not stable - or there is no other
+    pose to measure - the outline checks are flagged 'position not unique here' and left out by default; the locator
+    row always carries the reason. Never a limit the other pose breaks. Returns (position, flagged tool ids)."""
+    if not position.get("ambiguous"):
+        return position, set()
+    sil = [t for t in prog.tools if t.type == "inspect.silhouette" and t.limits]
+    ids = {t.id for t in sil}
+    extra: list[dict[str, dict[str, Any]]] = []
+    if sil and position.get("alt"):
+        from ..tools.cad_tools import silhouette_values_at
+        for rnd, alt in sorted(position["alt"].items()):
+            img = sets[rnd - 1].get(MAIN)
+            if img is None or not alt.get("part_number"):
+                continue
+            got: dict[str, dict[str, Any]] = {}
+            for t in sil:
+                try:
+                    vals = silhouette_values_at(prog.resources, t, img, str(alt["part_number"]), alt["x_px"],
+                                                alt["y_px"], alt["angle_deg"], alt["scale"])
+                except Exception:                           # noqa: BLE001, S112 - not measurable there: not learned over both
+                    continue
+                got[t.id] = {"status": ToolStatus.OK, "values": vals, "gating": True}
+            if got:
+                extra.append(got)
+    stable = False
+    if sil and extra:
+        both = {c["key"]: c for c in propose(prog, samples + extra, only=ids)["checks"]}
+        for c in both.values():
+            c.setdefault("notes", []).append(f"Learned over both poses of the part ({len(extra)} round(s) measured at "
+                                             "the locator's second pose too).")
+        prop["checks"] = [both.get(c["key"], c) if c["tool_id"] in ids else c for c in prop["checks"]]
+        stable = not any(c.get("unstable") for c in both.values())
+    elif sil and not position.get("close_rounds"):
+        # the rounds themselves landed in different poses: their samples already cover both
+        stable = not any(c.get("unstable") for c in prop["checks"] if c["tool_id"] in ids)
+    position = dict(position, learned_over_both=bool(sil) and stable, alt={str(k): v for k, v in
+                                                                           position.get("alt", {}).items()})
+    flagged = {"locator"} | (set() if stable else ids)
+    return position, flagged
 
 
 def leave_out(prog: Program, ids: list[str] | set[str]) -> tuple[Program, list[str]]:
