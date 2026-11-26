@@ -11,9 +11,9 @@ import time
 
 import pytest
 
+from clcvision.acquisition import dshow
 from clcvision.runtime import aim as aimmod
 from tests.test_pin3_aim import _rig, _trigger_once, judged, program
-from clcvision.acquisition import dshow
 
 
 @pytest.fixture

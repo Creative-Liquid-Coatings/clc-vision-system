@@ -19,7 +19,13 @@ from clcvision.acquisition.common import CameraNotFoundError
 from clcvision.acquisition.registry import DriverRegistry
 from clcvision.acquisition.replay import ReplayDriver, SyntheticDriver
 from clcvision.fleet import FleetServiceImpl
-from clcvision.model.camera import CameraIdentity, CameraInfo, CameraProfile, DriverInfo, IdentityStrength
+from clcvision.model.camera import (
+    CameraIdentity,
+    CameraInfo,
+    CameraProfile,
+    DriverInfo,
+    IdentityStrength,
+)
 
 STATION = "station-1"
 

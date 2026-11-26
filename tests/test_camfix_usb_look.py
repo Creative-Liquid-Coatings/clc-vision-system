@@ -1,4 +1,4 @@
-"""Lane CAMFIX: the USB look never calls a connected camera unplugged (live station 2026-11-26 02:18).
+r"""Lane CAMFIX: the USB look never calls a connected camera unplugged (live station 2026-11-26 02:18).
 
 QA4 pressed Find cameras on the live station: 3.25 s later every USB camera was "absent", the bound, open, streaming
 main HD Camera too -> NOT READY 2001, Health yellow until the next Find. Root cause: reading every camera's modes

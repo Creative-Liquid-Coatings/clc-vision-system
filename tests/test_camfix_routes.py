@@ -15,10 +15,10 @@ STATION = "station-1"
 
 
 def _ctx(rows):
-    fleet = SimpleNamespace(cameras=lambda: rows, bindings=lambda: [], look_notes=lambda: [
+    fleet = SimpleNamespace(cameras=lambda: rows, bindings=list, look_notes=lambda: [
         {"driver_id": "uvc", "text": "The USB camera look failed (...). The camera list is kept as it was: no camera "
                                      "was marked unplugged. Press Find cameras again.", "failed": True}],
-                            discover=lambda: [])
+                            discover=list)
     return SimpleNamespace(fleet=fleet, settings=SimpleNamespace(station_id=STATION))
 
 

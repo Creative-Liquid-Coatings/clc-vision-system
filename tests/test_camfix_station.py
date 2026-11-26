@@ -10,7 +10,16 @@ import time
 
 from clcvision.fleet import imaging as pin
 from clcvision.model.status import TotalStatus
-from tests.test_pin_station import SERIAL, Audit, PinFleet, _program, _station, _taught, handle, world  # noqa: F401
+from tests.test_pin_station import (  # noqa: F401
+    SERIAL,
+    Audit,
+    PinFleet,
+    _program,
+    _station,
+    _taught,
+    handle,
+    world,
+)
 from tests.test_runtime_aim import make_station, ptz_program  # noqa: F401
 from tests.test_runtime_aim import world as aim_world
 
@@ -34,7 +43,7 @@ def _own_audits(audit):
     return [d for e, _, d in audit.entries if e == "station.camera_own_settings"]
 
 
-def test_a_switch_to_a_camera_without_the_programs_settings_uses_its_own_and_stays_ready_in_test_mode(world, handle):
+def test_a_switch_to_a_camera_without_the_programs_settings_uses_its_own_and_stays_ready_in_test_mode(world, handle):  # noqa: F811
     taught = _taught(handle)                  # this camera has no Hue (the Cognex has none of the UVC names)
     world.cam.stuck.add("Gamma")
     taught["Gamma"] = 150                     # ... and does not take this Gamma
@@ -59,7 +68,7 @@ def test_a_switch_to_a_camera_without_the_programs_settings_uses_its_own_and_sta
     assert fleet.writes[-1] == {"Gain": 3}
 
 
-def test_the_same_switch_in_production_is_not_ready_with_the_plain_reason(world, handle):
+def test_the_same_switch_in_production_is_not_ready_with_the_plain_reason(world, handle):  # noqa: F811
     taught = _taught(handle)
     st = _station(NoHueFleet(handle))
     problems = st._ensure_profiles(_taught_on(_program(taught), "UVC-HD-OLD"), "production")
@@ -69,13 +78,13 @@ def test_the_same_switch_in_production_is_not_ready_with_the_plain_reason(world,
     assert "taught on camera UVC-HD-OLD" in texts and "Save settings to program" in " ".join(p.action for p in problems)
 
 
-def test_the_teach_camera_itself_still_gets_its_settings(world, handle):
+def test_the_teach_camera_itself_still_gets_its_settings(world, handle):  # noqa: F811
     st = _station(PinFleet(handle))
     assert st._ensure_profiles(_taught_on(_program(_taught(handle)), SERIAL), "test") == []
     assert st.camera_notice() is None
 
 
-def test_a_camera_that_cannot_take_its_settings_is_not_rewritten_every_5_s(world, handle):
+def test_a_camera_that_cannot_take_its_settings_is_not_rewritten_every_5_s(world, handle):  # noqa: F811
     taught = _taught(handle)
     world.cam.stuck.add("Gain")
     taught["Gain"] = 40
