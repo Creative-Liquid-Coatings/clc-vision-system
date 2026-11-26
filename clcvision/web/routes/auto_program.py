@@ -504,7 +504,8 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
             report["notes"].append("The camera's picture settings changed while the close-ups were taken ("
                                    + ", ".join(sorted(changed)) + "): another program may be using the camera. "
                                    "Close it and build again.")
-        report.update({"capture": {k: v for k, v in cap.items() if k != "shots"},
+        report.update({"capture": {k: v for k, v in cap.items() if k not in ("shots", "rounds")},
+                       "capture_rounds": [_round_summary(r) for r in cap.get("rounds") or []],
                        "shots": [{k: v for k, v in s.items() if k != "image"} | {"capture_id": shot_caps.get(s["id"])}
                                  for s in cap["shots"]],
                        "estimate_s": plan.get("estimate_s"), "seconds": round(time.perf_counter() - t0, 2),
@@ -514,7 +515,7 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
             report["notes"].append(f"Only {report.get('rounds', 1)} of {rounds} rounds could be taken "
                                    + ("(no camera for this picture)." if not serial else "(the camera gave no picture)."))
         st.save_json(cid, PROGRAM, prog.model_dump(mode="json"))
-        st.save_json(cid, BUILD, report)
+        st.save_json(cid, BUILD, strip_pictures(report))
         jc.progress(1.0, "Draft ready")
         tune = report.get("tune") or {}
         return {"capture_id": cid, "verification": report["verification"]["total"], "tools": len(prog.tools),
@@ -532,6 +533,26 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
     return {"job_id": job.id, "estimate_s": est, "rounds": int(body.rounds),
             "estimate_all_s": round(float(est) * int(body.rounds) + 3.0 * (int(body.rounds) - 1), 1)
             if isinstance(est, (int, float)) else None}
+
+
+def strip_pictures(obj: Any) -> Any:
+    """The build report without pictures: every image array becomes its size only (2026-11-25: the report carried the
+    19 pictures of 5 teaching rounds as JSON pixel lists - a 2.4 GB file that took 333 s to write)."""
+    if hasattr(obj, "shape") and hasattr(obj, "dtype"):
+        return {"picture": [int(x) for x in getattr(obj, "shape", ())]}
+    if isinstance(obj, dict):
+        return {k: strip_pictures(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [strip_pictures(v) for v in obj]
+    return obj
+
+
+def _round_summary(r: Any) -> dict[str, Any]:
+    """One line per teaching round for the report (no pictures)."""
+    get = r.get if isinstance(r, dict) else (lambda k, d=None: getattr(r, k, d))
+    shots = get("shots") or []
+    return {"round": get("round"), "shots": len(shots), "overview": get("overview") is not None,
+            "overview_info": strip_pictures(get("overview_info"))}
 
 
 # ------------------------------------------------------------------------------------------------ save

@@ -93,6 +93,13 @@ drawing on the result image and checks the part's outline against the drawing fo
    position, rotation and scale. A mirror cannot be expressed by a 2D pose, so tools taught on an RH part do
    not mirror onto an LH part. Use one program per hand, or expected_part to reject the other hand.
 
+### Values added on 2026-11-25 (lane STABLE)
+
+* **locate.cad pose_margin**: the score lead of the chosen pose over the second-best pose found by the multi-start refinement. A small value means two poses fit almost equally (the part's outline does not fix its position well from this view). **alt_x_px / alt_y_px / alt_angle_deg / alt_scale** give that second pose. The locator refines several starting poses in a fixed order plus the taught pose; when two fit within a small margin, the taught pose is kept, so near-identical pictures give the same pose.
+* **inspect.silhouette largest_extra_pct**: the largest single region of extra material (flash), in % of the part's area, next to the total extra_pct. Use it to catch one flash blob that the total would hide.
+* **inspect.silhouette local_align** (option, default off): re-fit the drawing's pose locally against the part's outline before measuring. On the real arch panel it did not make the measurement steadier (the scatter comes from separating a dark part from a dark background), so it is off.
+* **One-click builder**: if the teaching rounds show two poses fitting about equally, the outline limits are learned over both poses, or the check is marked "Position not unique here" and left out - never a limit the other pose would break.
+
 ### How inspect.silhouette works
 The drawing outline of the part number found by the locator is placed by the locator pose. In a band round it,
 the part is segmented with a colour model learned on the same image. The model is a 16-level BGR histogram of
