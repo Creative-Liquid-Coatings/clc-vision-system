@@ -273,6 +273,12 @@ class SilhouetteInspect(BaseTool):
         if stats["largest_missing_pct"] > 0:
             x, y = stats["largest_missing_x_px"], stats["largest_missing_y_px"]
             out.draw("point", [[x, y]], f"missing {stats['largest_missing_pct']:.1f} %")
+        if stats["extra_pct"] > 0 and stats["extra_contours"]:
+            # the picture names the extra material too (2026-11-25, lane LIVE2: a part that failed on 'extra' only
+            # showed a 'missing' label)
+            big = max(stats["extra_contours"], key=lambda c: abs(polygon_area(np.asarray(c, np.float64).reshape(-1, 2))))
+            cx, cy = np.asarray(big, np.float64).reshape(-1, 2).mean(axis=0)
+            out.draw("point", [[float(cx), float(cy)]], f"extra {stats['extra_pct']:.1f} %")
 
 
 def silhouette_compare(img: FrameImage, poly: np.ndarray, px_per_mm: float, params: dict[str, Any],

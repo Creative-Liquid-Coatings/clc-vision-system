@@ -80,7 +80,10 @@ def run(only: str, repeat: int) -> dict:
             times = []
             for _ in range(repeat):
                 t = time.perf_counter()
-                ident = autoroute.identify(img, lib)
+                try:
+                    ident = autoroute.identify(img, lib)
+                except autoroute.AutoRouteError as exc:   # lane CADFIX: no drawn area and not sure -> it asks
+                    ident = {"needs_area": True, "message": str(exc)}
                 times.append((time.perf_counter() - t) * 1000.0)
             ident.pop("timings_ms", None)
             res["identify"][name] = ident
