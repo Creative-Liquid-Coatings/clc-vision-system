@@ -555,12 +555,19 @@ def save_to_program(serial: str, body: SaveSettingsBody, request: Request) -> di
     for key, name in (("width", "Width"), ("height", "Height"), ("pixel_format", "PixelFormat")):
         if fmt.get(key):
             features[name] = fmt[key]
+    from ...fleet.imaging import AUTO_OF, imaging_from_info, is_auto, pin_program
+    for value, auto in AUTO_OF.items():   # lane PIN: a value under an automatic mode is the camera's own, and
+        if value in features and auto in features and is_auto(features[auto]):   # writing it would turn auto off
+            features.pop(value)
     program = ctx.programs.get(int(body.program_number))
     if not any(c.role == role for c in program.cameras):
         raise ServiceError("role_not_in_program", f"No.{int(program.number):03d} has no camera role '{role}'.",
                            "Add the role in Program Studio or pick another program.")
     cams = [c.model_copy(update={"features": dict(features)}) if c.role == role else c for c in program.cameras]
-    saved = ctx.programs.save_draft(program.model_copy(update={"cameras": cams}), user["name"])
+    # lane PIN: the imaging part also goes to the role's aimed close-up roles (same camera), and the role is pinned
+    draft = pin_program(program.model_copy(update={"cameras": cams}), role, imaging_from_info(info),
+                        source="Save settings to program", serial=serial)
+    saved = ctx.programs.save_draft(draft, user["name"])
     return {"program": {"number": saved.number, "revision": saved.revision, "state": saved.state},
             "role": role, "features": jsonable(features)}
 

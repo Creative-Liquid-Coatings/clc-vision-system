@@ -262,8 +262,9 @@ function connection(c) {
 // camera settings for its role, so one program's settings never stay on the camera for the next.
 function defaultLine(c) {
   const s = c.station_default;
-  const title = "Programs without camera settings use the camera's station default. Change it in Live view: Save as station default.";
-  if (!s || s.pending || !s.count) return el("div", { class: "small muted cam-default", title }, s && s.pending ? "station default: taken at next open" : "no station default yet");
+  // lane PIN: every bound camera gets one at its first open; the station checks the picture settings before every inspection
+  const title = "The camera's station default: the picture settings (exposure, gain, white balance ...) for programs that set none of their own. The station writes them, checks them before every inspection and puts them back if another program changed them. Change it in Live view: Save as station default.";
+  if (!s || s.pending || !s.count) return el("div", { class: "small muted cam-default", title }, s && s.pending ? "station default: taken at next open" : "no station default yet: taken when the station next opens the camera");
   return el("div", { class: "small muted cam-default", title: title + "\n" + (s.how ? "Station default " + s.how + ".\n" : "") + Object.entries(s.features || {}).map(([k, v]) => k + " = " + v).join("\n") },
     "default: " + s.count + " setting" + (s.count === 1 ? "" : "s") + (s.made === "automatic" ? " (automatic)" : ""));
 }

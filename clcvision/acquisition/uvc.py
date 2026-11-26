@@ -693,6 +693,60 @@ class UVCStreamHandle:
                                         mismatches=mismatches, settings_sha256=settings_digest(read_back))
         return self._applied
 
+    # ------------------------------------------------------------------ the station's imaging check (lane PIN)
+    @property
+    def reconnects(self) -> int:
+        """How often this handle reopened the camera inside the driver (unplug / replug, another program let go):
+        each one makes the camera's settings unknown to the station."""
+        return int(self._reconnects)
+
+    def imaging_readback(self) -> dict[str, Any] | None:
+        """The camera's controls now, for the station's check before every inspection: one read through the reused
+        DirectShow device (lane DSHOW, ~3-10 ms), nothing written, the stream and the settings hash untouched.
+        {"features": SFNC-style values, "controls": the raw control list}; None when nothing can be read."""
+        if self._closed:
+            return None
+        try:
+            ctl = dshow.get_controls(self._path)
+        except Exception:  # noqa: BLE001 - cannot tell: nothing is judged changed
+            return None
+        if not ctl:
+            return None
+        return {"features": dshow.features_from_controls(ctl), "controls": ctl, "reconnects": int(self._reconnects)}
+
+    def restore_controls(self, features: Mapping[str, Any]) -> AppliedSettings:
+        """Write back settings someone else changed on the camera (lane PIN) without replacing the profile this handle
+        last applied: frames keep the settings hash of the program's own settings, exactly as when they were written.
+        Same DirectShow write order as apply_profile (auto mode before its value, WB temperature after BalanceWhiteAuto
+        Off). Returns the read-back and the mismatches of these keys only."""
+        requested = dict(features)
+        ctl = {k: v for k, v in requested.items() if k in CONTROL_FEATURES}
+        mismatches: dict[str, tuple[Any, Any]] = {}
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"camera handle {self.identity.serial} is closed")
+            if ctl:
+                self._remember_controls(ctl)
+                controls = dshow.set_controls(self._path, ctl)
+            else:
+                controls = dshow.get_controls(self._path) or {}
+            feats = dshow.features_from_controls(controls)
+            read_back = {k: feats.get(k) for k in requested}
+            for k, v in requested.items():
+                if k not in ctl or not _control_matches(k, v, feats.get(k), controls):
+                    mismatches[k] = (v, feats.get(k))
+            applied = self._applied
+            if applied is not None:
+                rb = dict(applied.read_back)
+                touched = [k for k in ctl if k in rb and k in feats]
+                for k in touched:
+                    rb[k] = feats[k]
+                if touched:
+                    self._applied = AppliedSettings(requested=applied.requested, read_back=rb,
+                                                    mismatches=applied.mismatches, settings_sha256=settings_digest(rb))
+        return AppliedSettings(requested=requested, read_back=read_back, mismatches=mismatches,
+                               settings_sha256=settings_digest(read_back))
+
     def close(self) -> None:
         with self._lock:
             if self._closed:
@@ -707,6 +761,8 @@ class UVCStreamHandle:
 
 
 def _control_matches(name: str, requested: Any, actual: Any, controls: dict[str, Any]) -> bool:
+    """A control read back equals the value asked for (auto modes exactly, ExposureTime by its log2 step, else
+    within half a step). Public as control_matches (lane PIN: the station's per-trigger imaging check)."""
     if actual is None:
         return False
     if name in ("ExposureAuto", "BalanceWhiteAuto", "FocusAuto", "GainAuto"):
@@ -721,6 +777,9 @@ def _control_matches(name: str, requested: Any, actual: Any, controls: dict[str,
         return abs(float(actual) - float(requested)) <= max(0.5, step / 2.0)
     except (TypeError, ValueError):
         return False
+
+
+control_matches = _control_matches
 
 
 class UVCDriver:

@@ -524,6 +524,63 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
             self._save()
         return applied
 
+    # ------------------------------------------------------------------ the station owns the image (lane PIN)
+    def camera_epoch(self, serial: str) -> tuple[int, int] | None:
+        """(opens of this camera by the fleet, reopens inside its driver) - changes whenever the camera was reopened
+        (keeper, reconnect, replacement): the station then writes its profile in full before the next inspection.
+        None when the camera is not open."""
+        with self._lock:
+            handle = self._handles.get(serial)
+            gen = int(self.__dict__.get("_open_gen", {}).get(serial, 0))
+        if handle is None or getattr(handle, "closed", False):
+            return None
+        rc = getattr(handle, "reconnects", None)
+        if not isinstance(rc, int):
+            rc = getattr(handle, "_reconnects", 0)
+        return gen, int(rc) if isinstance(rc, int) else 0
+
+    def imaging_readback(self, serial: str, *, open: bool = False) -> dict[str, Any] | None:
+        """The open camera's controls, cheaply (USB: one read on the reused DirectShow device), for the station's check
+        before every inspection: {"features", "controls"}. None when the camera is not open or its driver has no cheap
+        read-back (GenICam cameras: the station holds control of them, nobody else can write; they are written in
+        full after every reopen)."""
+        with self._lock:
+            handle = self._handles.get(serial)
+            known = serial in self._state.cameras
+        if open and known and (handle is None or getattr(handle, "closed", False)):
+            try:                    # before a full write the station looks at the camera as it found it
+                handle = self._open_serial(serial, serial)
+            except Exception:  # noqa: BLE001 - not open: nothing to compare; the write reports the camera
+                return None
+        fn = getattr(handle, "imaging_readback", None) if handle is not None else None
+        if not callable(fn) or getattr(handle, "closed", False):
+            return None
+        try:
+            got = fn()
+        except Exception:  # noqa: BLE001 - cannot tell: nothing is judged changed
+            log.debug("camera %s: imaging read-back failed", serial, exc_info=True)
+            return None
+        return dict(got) if isinstance(got, dict) else None
+
+    def restore_imaging(self, station: str, role: str, features: dict[str, Any]) -> AppliedSettings | None:
+        """Write back imaging settings someone else changed, keeping the profile the camera last got from the station
+        (and so the settings hash on its frames). None when the driver cannot do that: the station then writes the
+        role's whole profile again. ServiceError when the write fails (the handle is reopened next time)."""
+        binding = self._require_binding(station, role)
+        with self._lock:
+            handle = self._handles.get(binding.serial)
+        fn = getattr(handle, "restore_controls", None) if handle is not None else None
+        if not callable(fn) or getattr(handle, "closed", False):
+            return None
+        with self._serial_lock(binding.serial):
+            try:
+                applied = fn(dict(features))
+            except Exception as exc:  # noqa: BLE001
+                self._drop_handle(binding.serial, handle)
+                raise ServiceError("apply-failed", f"{binding.key}: camera settings could not be written back: {exc}",
+                                   "The camera is reopened and its settings are written again on the next trigger.")                     from exc
+        return applied
+
     def close_all(self) -> None:
         with self._lock:
             handles = list(self._handles.items())
@@ -1097,6 +1154,8 @@ class FleetServiceImpl(CameraSourcesMixin, StationDefaultsMixin):
             with self._lock:
                 self._handles[serial] = handle
                 self._held.pop(serial, None)
+                gens = self.__dict__.setdefault("_open_gen", {})
+                gens[serial] = int(gens.get(serial, 0)) + 1   # lane PIN: a reopened camera's settings are unknown
             try:
                 self._default_on_open(serial, handle)   # before any program setting is written (station_defaults.py)
             except Exception:  # noqa: BLE001 - a missing default never blocks the camera

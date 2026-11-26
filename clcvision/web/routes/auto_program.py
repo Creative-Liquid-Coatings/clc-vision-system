@@ -402,10 +402,12 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
     folder = str(getattr(lib, "folder", "") or "")
 
     def run(jc: Any) -> dict[str, Any]:
+        from ...fleet.imaging import differences, read_camera_imaging
         from ...inspect.auto_build import build_program
         from ...inspect.auto_capture import capture_rounds
         t0 = time.perf_counter()
         rounds = int(body.rounds)
+        imaging = read_camera_imaging(ctx.fleet, serial)     # lane PIN: the picture settings the program is taught with
         overview = st.image(cid)
         if overview.ndim == 2:
             overview = cv2.cvtColor(overview, cv2.COLOR_GRAY2BGR)
@@ -481,6 +483,7 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
                 hf["FocusAuto"] = "Continuous"
         label_content = next((t for t in ident.get("texts") or [] if isinstance(t, str) and len(t) >= 6), None)
         sites = [s for s in plan.get("sites") or [] if s.get("enabled")]
+        changed = differences(imaging, read_camera_imaging(ctx.fleet, serial)) if imaging else {}
         try:
             prog, report = build_program(overview=overview, ident=ident, plan=plan, sites=sites, shots=shots,
                                          ptz_model=ptz_model, cad_folder=folder, name=name, number=9999,
@@ -489,13 +492,18 @@ def auto_build(body: BuildBody, request: Request) -> dict[str, Any]:
                                          shot_focus={s["id"]: s.get("focus") for s in cap["shots"]},
                                          focus_overshoot=int(getattr(ptz_model, "backlash_focus", 0) or 0)
                                          if ptz_model is not None else 0,
-                                         rounds=[e for e in extra if e] or None)
+                                         rounds=[e for e in extra if e] or None,
+                                         imaging=imaging, imaging_camera=serial)
         except ValueError as exc:
             raise ServiceError("build-failed", str(exc), "Check the part is in view and identified, then retry.") \
                 from exc
         for row in report["rows"]:
             if row.get("shot") in shot_caps:
                 row["capture_id"] = shot_caps[row["shot"]]
+        if changed:
+            report["notes"].append("The camera's picture settings changed while the close-ups were taken ("
+                                   + ", ".join(sorted(changed)) + "): another program may be using the camera. "
+                                   "Close it and build again.")
         report.update({"capture": {k: v for k, v in cap.items() if k != "shots"},
                        "shots": [{k: v for k, v in s.items() if k != "image"} | {"capture_id": shot_caps.get(s["id"])}
                                  for s in cap["shots"]],

@@ -7,9 +7,10 @@ A camera keeps the last settings written to it, so "no settings" meant "whatever
 Design (kept small; the program path in runtime/station.py is unchanged):
 * Every camera record may hold a station default: {"features": {...}, "saved_at", "by", "source", "pending"}.
 * It is taken from the camera itself when the camera is bound to a role (bind / Use for this station / replacement):
-  at once when the camera is open, else on its next open, before any program setting is written. A camera bound
-  before this version gets one on its first open only if no program profile was ever written to it here (otherwise the
-  captured values could be a program's, so the Cameras page asks for "Save as station default" instead).
+  at once when the camera is open, else on its next open, before any program setting is written. Lane PIN: every bound
+  camera without one gets one on its first open after this version, also when a program profile was written to it
+  before (the live HD Camera had none, so a program without imaging settings judged whatever another program on the
+  PC had left on it). The values are the camera's own at that open; "Save as station default" replaces them.
 * "Save as station default" on the Cameras live view stores the camera's current settings (engineer+, audited).
 * The station applies it (runtime/station.py _ensure_profiles) for a camera role the program has no settings for.
   It never moves a camera: Pan / Tilt / Zoom are never part of it (nor Focus on a camera that can pan, tilt or zoom),
@@ -155,7 +156,7 @@ class StationDefaultsMixin:
             entry = record.station_default
             bound = any(b.serial == serial for b in self._state.bindings.values())
             pending = bool(entry and entry.get("pending") and not entry.get("features"))
-            legacy = entry is None and bound and record.last_profile is None
+            legacy = entry is None and bound          # lane PIN: every bound camera gets one (was: only if never written)
         if pending or legacy:
             self._capture_default(serial, handle, (entry or {}).get("by") or "system",
                                   "bound" if pending else "first open")

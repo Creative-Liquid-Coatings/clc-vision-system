@@ -54,6 +54,8 @@ STATION_TOOL_ID = "_station"
 KV_TRIAL = "station.trial_program"   # setup / trial: {number, revision, user, ts, state}
 KV_EVIDENCE_AFTER = "station.evidence_after"   # "Save pictures after the result" (lane SPEED2), default off
 FAULT_PICTURE_NOT_SAVED = 5004
+KV_IMAGING_PIN = "station.imaging_pin"   # lane PIN: serial -> imaging settings the station last left on that camera
+PIN_RETRY_S = 5.0                        # a camera that did not take its settings: retried this often (status poll)
 MODES = ("production", "test")
 MODE_ALIASES = {"run": "production", "setup": "test", "simulation": "test", "trial": "test"}
 DEFAULT_MODE = "test"           # a fresh install stays out of production until someone deliberately selects it
@@ -207,6 +209,26 @@ def _focus_close(got: Any, value: Any) -> bool:
         return False
 
 
+def _fleet_epoch(fleet: Any, serial: str) -> Any:
+    """fleet.camera_epoch(serial): changes whenever the camera was reopened (lane PIN); None: unknown / not open."""
+    fn = getattr(fleet, "camera_epoch", None)
+    if not callable(fn):
+        return None
+    try:
+        return fn(serial)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _short(value: Any) -> str:
+    """A setting value in a sentence (5000.0 -> 5000, 2.25 -> 2.25)."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    return str(value)
+
+
 def _ms(t0: float) -> float:
     return round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -356,7 +378,7 @@ class StationServiceImpl:
     # ------------------------------------------------------------------ status
     def status(self) -> dict[str, Any]:
         program, prog_reasons = self._resolve_program()
-        reasons = self._reasons(program, prog_reasons, PRODUCTION)
+        reasons = self._reasons(program, prog_reasons, PRODUCTION) + self._pin_fault_reasons(program)
         faults = self.faults()
         with self._lock:
             busy, last, cycle, mode = self._busy, self._last, list(self._cycle), self._mode
@@ -394,6 +416,7 @@ class StationServiceImpl:
             "pictures_pending": self._evidence_bg.pending() if hasattr(self, "_evidence_bg") else 0,
             "last_result": last,
             "challenge": self._challenge_due() if self._challenges is not None else None,
+            "camera_notice": self.camera_notice(),        # lane PIN: settings changed outside the station, put back
             "ts": iso(self._clock()),
         }
 
@@ -939,6 +962,8 @@ class StationServiceImpl:
         settings_ms = _ms(t_settings)
         if settings_ms >= 1.0:
             run.timings["settings"] = settings_ms
+        if self.__dict__.get("_pin_checked"):            # lane PIN: the camera's imaging read back and compared
+            run.timings["camera_check"] = round(float(self.__dict__.get("_pin_ms", 0.0)), 2)
         t_grab = time.perf_counter()
         grabs = self._grab_all(roles, timeout_ms=max(500, int(program.max_cycle_ms)))
         run.timings["grab"] = _ms(t_grab)
@@ -1169,11 +1194,15 @@ class StationServiceImpl:
         is a 2002 fault in production mode (retried on every trigger) and a logged warning in test mode."""
         keys: dict[str, tuple[Any, ...]] = self.__dict__.setdefault("_profile_keys", {})
         problems: list[Reason] = []
+        self.__dict__["_pin_events"] = {}
+        self.__dict__["_pin_ms"] = 0.0
+        self.__dict__["_pin_checked"] = False
         for cam in program.cameras:
             if cam.aim is not None:                          # aimed roles: settings per shot (runtime/aim.py)
                 continue
             if not cam.features:
-                self._ensure_station_default(cam, keys)      # no program settings: the camera's own (lane FIX)
+                # no program settings: the camera's own (lane FIX), kept like a program profile (lane PIN)
+                problems.extend(self._ensure_station_default(cam, keys, program, mode) or [])
                 continue
             try:
                 b = self._fleet.binding(self._station_id, cam.role)
@@ -1183,10 +1212,15 @@ class StationServiceImpl:
                 continue
             base = self._default_for(cam)
             key = (program.number, program.revision, cam.role, b.serial, _settings_key(cam), repr(sorted(base.items())))
-            if keys.get(cam.role) == key:
-                if self._camera_still_set(cam, b.serial):
+            # lane PIN: a camera reopened since (keeper, reconnect, restart) has unknown settings: written in full
+            outside: dict[str, tuple[Any, Any]] | None = None
+            if keys.get(cam.role) == key + (self._camera_epoch(b.serial),):
+                kept, outside = self._keep_image(cam, b.serial, program)
+                if kept and self._camera_still_set(cam, b.serial):
                     continue
                 keys.pop(cam.role, None)   # moved since: power cycle, another program or a change on the Cameras page
+            if outside is None:
+                outside = self._pin_before_write(b.serial)
             profile = CameraProfile(role=cam.role, imaging_class=cam.imaging_class, features=dict(cam.features),
                                     strobe=dict(cam.strobe))
             epoch = self.__dict__.get("_settings_epoch", 0)
@@ -1230,7 +1264,7 @@ class StationServiceImpl:
                     elif got is not None:              # lane REVIEW F6: a focus that never landed is a mismatch
                         applied.mismatches["Focus"] = (cam.features["Focus"], got)
             if (applied.ok or mode != "production") and self.__dict__.get("_settings_epoch", 0) == epoch:
-                keys[cam.role] = key
+                keys[cam.role] = key + (self._camera_epoch(b.serial),)
             if not applied.ok:
                 bad = "; ".join(f"{k}: asked {v[0]}, camera reports {v[1]}" for k, v in sorted(applied.mismatches.items()))
                 log.warning("camera settings for P%s r%s role %s read back differently: %s", program.number,
@@ -1239,6 +1273,10 @@ class StationServiceImpl:
                     problems.append(reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{cam.role}' "
                                            f"({bad})", "Open Cameras > Live view, check the settings, then retry.",
                                            cam.role))
+            pinned = self._pin_settle(program, cam, b.serial, mode, applied, outside)
+            if pinned:
+                problems.extend(pinned)
+                keys.pop(cam.role, None)               # written in full again on the next trigger
         return problems
 
     def _default_for(self, cam: Any) -> dict[str, Any]:
@@ -1273,7 +1311,8 @@ class StationServiceImpl:
             log.info("station default part for role %s read back differently: %s", cam.role,
                      ", ".join(sorted(applied.mismatches)))
 
-    def _ensure_station_default(self, cam: Any, keys: dict[str, Any]) -> None:
+    def _ensure_station_default(self, cam: Any, keys: dict[str, Any], program: Any = None,
+                                mode: str = "test") -> list[Reason]:
         """A program without camera settings for a role gets the camera's station default (fleet/station_defaults.py)
         instead of whatever the previous program left on the camera (real Cognex 2026-11-25: a USB-PTZ program's
         1920x1080 / 15.6 ms / gain 2 stayed for the next program). Written once per camera and default, like a
@@ -1281,34 +1320,275 @@ class StationServiceImpl:
         it is only logged, because the program asked for nothing."""
         fn = getattr(self._fleet, "station_default_profile", None)
         if not callable(fn):
-            return
+            return []
         try:
             b = self._fleet.binding(self._station_id, cam.role)
             profile = fn(self._station_id, cam.role) if b is not None else None
         except Exception:  # noqa: BLE001 - reported by the camera readiness reasons
             log.debug("station default of role %s not available", cam.role, exc_info=True)
-            return
+            return []
         if profile is None:
             self.__dict__.setdefault("_applied_profiles", {})[cam.role] = {
                 "features": {}, "program_keys": [], "default_keys": [], "note": "no station default: camera as it is"}
-            return
+            return []
         self.__dict__.setdefault("_applied_profiles", {})[cam.role] = {
             "features": {k: v for k, v in profile.features.items() if k not in _DEFAULT_NEVER}, "program_keys": [],
             "default_keys": sorted(k for k in profile.features if k not in _DEFAULT_NEVER)}
         key = ("station-default", cam.role, b.serial, profile.settings_sha256())
-        if keys.get(cam.role) == key:
-            return
+        outside: dict[str, tuple[Any, Any]] | None = None
+        if keys.get(cam.role) == key + (_fleet_epoch(self._fleet, b.serial),):
+            if program is None:
+                return []
+            kept, outside = self._keep_image(cam, b.serial, program)     # lane PIN: still the default's image?
+            if kept:
+                return []
+            keys.pop(cam.role, None)
+        if outside is None:
+            outside = self._pin_before_write(b.serial) if program is not None else {}
         epoch = self.__dict__.get("_settings_epoch", 0)
         try:
             applied = self._fleet.apply_profile(self._station_id, cam.role, profile)
         except Exception as exc:  # noqa: BLE001 - the grab reports a camera that cannot be used
             log.warning("station default settings for role %s not written: %s", cam.role, exc)
-            return
+            return []
         if not applied.ok:
             log.info("station default for role %s read back differently: %s", cam.role,
                      ", ".join(sorted(applied.mismatches)))
+            self.__dict__["_applied_profiles"][cam.role]["default_not_taken"] = sorted(applied.mismatches)
         if self.__dict__.get("_settings_epoch", 0) == epoch:
-            keys[cam.role] = key
+            keys[cam.role] = key + (_fleet_epoch(self._fleet, b.serial),)
+        if program is None:
+            return []
+        # the default's own keys never make the station not ready (CAM2); one changed outside and not put back does
+        problems = self._pin_settle(program, cam, b.serial, mode, None, outside)
+        if problems:
+            keys.pop(cam.role, None)
+        return problems
+
+    # ------------------------------------------------------------------ the station owns the image (lane PIN)
+    def _camera_epoch(self, serial: str) -> Any:
+        """Changes whenever the fleet or the driver reopened the camera (fleet.camera_epoch); None: unknown."""
+        return _fleet_epoch(self._fleet, serial)
+
+    def _imaging_now(self, serial: str, *, open_camera: bool = False) -> dict[str, Any] | None:
+        """The camera's imaging controls now (fleet.imaging_readback: USB one cheap read); None: cannot tell."""
+        fn = getattr(self._fleet, "imaging_readback", None)
+        if not callable(fn):
+            return None
+        try:
+            got = fn(serial, open=True) if open_camera else fn(serial)
+        except Exception:  # noqa: BLE001 - cannot tell: nothing is judged changed
+            log.debug("imaging read-back of %s failed", serial, exc_info=True)
+            return None
+        if not isinstance(got, dict) or not isinstance(got.get("features"), dict):
+            return None
+        return got
+
+    @staticmethod
+    def _aim_keys(program: Program, role: str) -> set[str]:
+        """Settings the station's own aimed shots write on role's camera (AimSpec.features, e.g. a close-up gain)."""
+        out: set[str] = set()
+        for c in program.cameras:
+            if c.aim is not None and c.aim.camera_role == role:
+                out.update(str(k) for k in (c.aim.features or {}))
+        return out
+
+    def _pin_memory(self) -> dict[str, Any]:
+        """serial -> the imaging settings the station last left on that camera {role, want, program, at}; kept in the
+        store so that a station restart can tell what someone else changed while it was not running."""
+        mem = self.__dict__.get("_pin_mem")
+        if mem is None:
+            store = self.__dict__.get("_store")
+            try:
+                mem = dict(store.kv_get(KV_IMAGING_PIN) or {}) if store is not None else {}
+            except Exception:  # noqa: BLE001
+                mem = {}
+            self.__dict__["_pin_mem"] = mem
+        return mem
+
+    def _pin_remember(self, serial: str, role: str, want: dict[str, Any], program: Program) -> None:
+        mem = self._pin_memory()
+        entry = {"role": role, "want": to_jsonable(dict(want)), "program": [int(program.number), int(program.revision)]}
+        old = mem.get(serial)
+        if old and old.get("want") == entry["want"] and old.get("role") == role:
+            return
+        mem[serial] = {**entry, "at": iso(self._clock()) if callable(self.__dict__.get("_clock")) else None}
+        store = self.__dict__.get("_store")
+        if store is None:
+            return
+        try:
+            with store.transaction():
+                store.kv_set(KV_IMAGING_PIN, mem)
+        except Exception:  # noqa: BLE001 - memory only: the next restart cannot tell what changed meanwhile
+            log.warning("imaging settings of camera %s not stored", serial, exc_info=True)
+
+    def _pin_before_write(self, serial: str) -> dict[str, tuple[Any, Any]]:
+        """Before a full write: what differs on the camera from the imaging settings the station last left on it
+        (another program on this PC while the station restarted, a driver default after a reopen)."""
+        last = self._pin_memory().get(serial) or {}
+        want = dict(last.get("want") or {})
+        if not want:
+            return {}
+        t0 = time.perf_counter()
+        try:
+            now = self._imaging_now(serial, open_camera=True)
+            if now is None:
+                return {}
+            from ..fleet import imaging as pin
+            return pin.differences(want, now["features"], now.get("controls"))
+        finally:
+            self.__dict__["_pin_ms"] = self.__dict__.get("_pin_ms", 0.0) + _ms(t0)
+
+    def _keep_image(self, cam: Any, serial: str, program: Program) -> tuple[bool, dict[str, tuple[Any, Any]]]:
+        """Before every inspection whose settings are already on the camera: are its imaging controls still the role's
+        applied profile? One read (USB ~3-10 ms on the reused DirectShow device); what differs is written back alone
+        (frames keep the program's settings hash). Returns (kept, changed outside); kept False: write the role in full."""
+        pin_state = (self.__dict__.get("_pin") or {}).get(cam.role)
+        if not pin_state or pin_state.get("serial") != serial or not pin_state.get("want"):
+            return True, {}
+        from ..fleet import imaging as pin
+        t0 = time.perf_counter()
+        try:
+            now = self._imaging_now(serial)
+            if now is None:
+                return True, {}
+            self.__dict__["_pin_checked"] = True
+            want = dict(pin_state["want"])
+            diff = pin.differences(want, now["features"], now.get("controls"))
+            if not diff:
+                return True, {}
+            own = self._aim_keys(program, cam.role)
+            outside = {k: v for k, v in diff.items() if k not in own}
+            restore = getattr(self._fleet, "restore_imaging", None)
+            if not callable(restore):
+                return False, outside
+            try:
+                applied = restore(self._station_id, cam.role, pin.with_partners(want, set(diff)))
+            except Exception as exc:  # noqa: BLE001 - the full write reports it
+                log.warning("role %s: changed camera settings not written back (%s); writing the profile in full",
+                            cam.role, exc)
+                return False, outside
+            if applied is None or not applied.ok:
+                return False, outside
+            if outside:
+                self._pin_report(cam.role, serial, outside, {})
+            else:
+                log.info("role %s: the close-up settings %s put back to the overview's", cam.role, sorted(diff))
+            self.__dict__.setdefault("_pin_faults", {}).pop(cam.role, None)
+            return True, {}
+        finally:
+            self.__dict__["_pin_ms"] = self.__dict__.get("_pin_ms", 0.0) + _ms(t0)
+
+    def _pin_settle(self, program: Program, cam: Any, serial: str, mode: str, applied: Any,
+                    outside: dict[str, tuple[Any, Any]] | None) -> list[Reason]:
+        """After a role's profile was written in full: remember the imaging settings the camera took (checked before
+        every inspection from now on), report what had been changed outside the station, and make the station
+        NOT READY when a setting does not take that the program was taught with (pinned roles, Test mode too) or that
+        someone else changed and the station could not put back (any program)."""
+        from ..fleet import imaging as pin
+        rec = (self.__dict__.get("_applied_profiles") or {}).get(cam.role) or {}
+        features = dict(rec.get("features") or cam.features or {})
+        t0 = time.perf_counter()
+        now = self._imaging_now(serial)
+        self.__dict__["_pin_ms"] = self.__dict__.get("_pin_ms", 0.0) + _ms(t0)
+        moving = any(k in features for k in ("Pan", "Tilt", "Zoom")) or any(
+            c.aim is not None and c.aim.camera_role == cam.role for c in program.cameras) or \
+            bool(now and pin.moves(now.get("controls")))
+        want = pin.imaging_part(features, moving)
+        own_bad = dict(getattr(applied, "mismatches", None) or {}) if applied is not None else {}
+        not_taken = set(own_bad) | set(rec.get("default_not_taken") or [])
+        if now is not None:
+            not_taken |= set(pin.differences(want, now["features"], now.get("controls")))
+            got = dict(now["features"])
+        else:
+            got = dict(getattr(applied, "read_back", None) or {})
+        missing = {k for k in not_taken if k in want}
+        outside = dict(outside or {})
+        lost = {k: (want.get(k, v[0]), got.get(k, v[1])) for k, v in outside.items() if k in missing}
+        if outside:
+            self._pin_report(cam.role, serial, {k: v for k, v in outside.items() if k not in lost}, lost)
+        strict = cam.role in pin.pinned_roles(program)
+        taught = {k: (want[k], got.get(k)) for k in sorted(missing) if strict and k in (cam.features or {})}
+        problems: list[Reason] = []
+        faults = self.__dict__.setdefault("_pin_faults", {})
+        if lost or taught:
+            words = "; ".join(f"{k}: asked {_short(v[0])}, camera reports {_short(v[1])}"
+                              for k, v in sorted({**taught, **lost}.items()))
+            if lost:
+                r = reason(2002, NR_SETTINGS, f"Camera settings of role '{cam.role}' were changed outside the station "
+                           f"and could not be put back ({words})", "Close any other program that uses this camera "
+                           "(a camera app, the old inspection app), check it on Cameras > Live view, then trigger again",
+                           cam.role)
+            else:
+                r = reason(2002, NR_SETTINGS, f"Camera settings not applied on role '{cam.role}': the camera did not "
+                           f"take the settings the program was taught with ({words})", "Check that the program's camera "
+                           "is the one bound to this role (Cameras page); for another camera rebuild the program or use "
+                           "Save settings to program", cam.role)
+            faults[cam.role] = r
+            reported = set(own_bad) if mode == "production" else set()   # the production 2002 above names these
+            if set(lost) | set(taught) - reported:
+                problems.append(r)
+        else:
+            faults.pop(cam.role, None)
+        keep = {k: v for k, v in want.items() if k not in missing}
+        state = self.__dict__.setdefault("_pin", {})
+        if keep:
+            state[cam.role] = {"serial": serial, "want": keep}
+            self._pin_remember(serial, cam.role, keep, program)
+        else:
+            state.pop(cam.role, None)
+        return problems
+
+    def _pin_report(self, role: str, serial: str, restored: dict[str, tuple[Any, Any]],
+                    lost: dict[str, tuple[Any, Any]]) -> None:
+        """Audit once and tell the Run screen once: the camera's settings were changed by something outside the station
+        (station value, value found) and put back - or not."""
+        if not restored and not lost:
+            return
+        changes = {k: [to_jsonable(v[0]), to_jsonable(v[1])] for k, v in sorted({**restored, **lost}.items())}
+        words = ", ".join(f"{k} {_short(v[0])} (found {_short(v[1])})" for k, v in changes.items())
+        if lost:
+            text = f"Camera settings of role '{role}' were changed outside the station and could not all be put back: {words}"
+        else:
+            text = f"Camera settings of role '{role}' were changed outside the station - restored: {words}"
+        log.warning("%s (camera %s)", text, serial)
+        details = {"role": role, "serial": serial, "changes": changes, "restored": sorted(restored),
+                   "not_restored": sorted(lost)}
+        audit, store = self.__dict__.get("_audit"), self.__dict__.get("_store")
+        if audit is not None:
+            try:
+                if store is not None:
+                    with store.transaction():
+                        audit.log("station.camera_settings_restored", "system", details)
+                else:
+                    audit.log("station.camera_settings_restored", "system", details)
+            except Exception:  # noqa: BLE001 - logged above; never fails the trigger
+                log.warning("audit of the restored camera settings failed", exc_info=True)
+        n = int((self.__dict__.get("_pin_notice") or {}).get("id") or 0) + 1
+        at = iso(self._clock()) if callable(self.__dict__.get("_clock")) else None
+        self.__dict__["_pin_notice"] = {"id": n, "at": at, "role": role, "serial": serial, "text": text,
+                                        "changes": changes, "restored": not lost}
+        self.__dict__.setdefault("_pin_events", {})[role] = {"changes": changes, "restored": sorted(restored),
+                                                             "not_restored": sorted(lost), "at": at}
+
+    def _pin_fault_reasons(self, program: Program | None) -> list[Reason]:
+        """Status only (never a trigger gate, so the next trigger still retries): a camera that did not take its
+        settings. Retried in the background at most every PIN_RETRY_S while it lasts."""
+        faults = self.__dict__.get("_pin_faults") or {}
+        if not faults or program is None:
+            return []
+        roles = {c.role for c in program.cameras}
+        out = [r for role, r in sorted(faults.items()) if role in roles]
+        now = time.monotonic()
+        if out and not self.__dict__.get("_busy") and now - self.__dict__.get("_pin_retry_at", -1e9) >= PIN_RETRY_S:
+            self.__dict__["_pin_retry_at"] = now
+            threading.Thread(target=self._prepare_cameras, args=(program,), name="clcv-pin-retry", daemon=True).start()
+        return out
+
+    def camera_notice(self) -> dict[str, Any] | None:
+        """The last "camera settings were changed outside the station" event (Run screen shows it once)."""
+        n = self.__dict__.get("_pin_notice")
+        return dict(n) if n else None
 
     def _execute(self, run: _Run, program: Program, images: dict[str, np.ndarray],
                  budget_ms: int | None) -> InspectionResult:
@@ -1358,6 +1638,9 @@ class StationServiceImpl:
             rec = known.get(cam.role)
             if rec is None or rec.get("program_keys") != sorted(cam.features):
                 rec = {"features": dict(cam.features), "program_keys": sorted(cam.features), "default_keys": []}
+            event = (self.__dict__.get("_pin_events") or {}).get(cam.role)
+            if event:                       # lane PIN: this inspection's camera was put back to these settings first
+                rec = {**rec, "restored": event}
             out[cam.role] = {k: (dict(v) if isinstance(v, dict) else list(v) if isinstance(v, list) else v)
                              for k, v in rec.items()}
         return out
@@ -1378,6 +1661,16 @@ class StationServiceImpl:
         that is writing settings right now from storing them as done (lane REVIEW F2)."""
         self.__dict__["_settings_epoch"] = self.__dict__.get("_settings_epoch", 0) + 1
         self.__dict__.setdefault("_profile_keys", {}).clear()
+        # lane PIN: settings changed by hand on the station's own Cameras page are not "changed outside the station"
+        self.__dict__["_pin"] = {}
+        self.__dict__["_pin_mem"] = {}
+        store = self.__dict__.get("_store")
+        if store is not None:
+            try:
+                with store.transaction():
+                    store.kv_set(KV_IMAGING_PIN, {})
+            except Exception:  # noqa: BLE001
+                log.debug("imaging memory not cleared", exc_info=True)
 
     def _camera_still_set(self, cam: Any, serial: str) -> bool:
         """For a PTZ camera this station already set up: are pan, tilt, zoom and the manual focus still where the
