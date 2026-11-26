@@ -414,9 +414,6 @@ class AimShooter:
             return f"the camera of role '{role}' did not return to " + _describe(missed)
         if overshoot and "Focus" in features:
             self._sleep(FOCUS_SETTLE_S)                  # the focus came home from above: let it get there
-        at = self._readback(role, "Focus")               # where the lens is: the next tour's first close-up knows
-        if at is not None:                               # which way the zoom drags it (lane AIMLIVE)
-            self._lens_at[role] = at
         return None
 
     def _finish_home(self, role: str, pending: tuple[int, CameraRole, int], outcome: dict[str, Any]) -> None:
