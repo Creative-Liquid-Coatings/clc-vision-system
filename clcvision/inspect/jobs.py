@@ -79,6 +79,17 @@ class Job:
                 "partial_next": self.partial_base + len(self.partial)}
 
 
+KIND_WORDS = {"drawing-compare": "a drawing compare", "auto-identify": "Identify (one-click program)",
+              "auto-build": "a one-click program build", "partmap": "an Analyse", "identify": "an Identify",
+              "zoom-read": "a zoom read", "ptz-calibrate": "a camera calibration", "ptz-panorama": "a panorama",
+              "scour": "a scour"}
+
+
+def job_words(job: "Job") -> str:
+    """A job's kind in plain words for the waiting text."""
+    return KIND_WORDS.get(job.kind, f"a {job.kind.replace('-', ' ')} job")
+
+
 class JobContext:
     """What a job function gets: progress, cancel checks, a log and partial results."""
 
@@ -145,6 +156,7 @@ class JobManager:
             self._trim()
             self._start_workers()
         self._queue.put(job)
+        self._refresh_waiting()
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -173,6 +185,7 @@ class JobManager:
         job.cancel.set()
         if job.state == "queued":        # never started: finish it here (the worker skips it)
             self._finish(job, "cancelled", None, None)
+            self._refresh_waiting()
         return True
 
     def wait(self, job_id: str, timeout: float | None = None) -> Job | None:
@@ -211,6 +224,8 @@ class JobManager:
                     continue
                 job.state = "running"
                 job.started = time.time()
+                job.text = ""
+                self._refresh_waiting()
                 try:
                     result = job.fn(JobContext(job))
                 except JobCancelled:
@@ -223,6 +238,22 @@ class JobManager:
                     self._finish(job, "done", result, None)
             finally:
                 self._queue.task_done()
+                self._refresh_waiting()
+
+    def _refresh_waiting(self) -> None:
+        """Lane CADFIX: a queued job says what it waits for ("Waiting for the 3D compare (running) and 1 job before
+        it"), not just 'queued'. Workers take jobs in order; a job starts when a worker is free."""
+        with self._lock:
+            jobs = [self._jobs[i] for i in self._order if i in self._jobs]
+        running = [j for j in jobs if j.state == "running"]
+        queued = [j for j in jobs if j.state == "queued" and not j.cancel.is_set()]
+        for n, j in enumerate(queued):
+            if len(running) < self.workers and n < self.workers - len(running):
+                j.text = "Starting..."
+                continue
+            busy = " and ".join(f"{job_words(r)} ({r.user or 'someone'}, running)" for r in running[:2])
+            ahead = f"{n} job{'s' if n != 1 else ''} queued before it" if n else ""
+            j.text = "Waiting for " + (" and ".join(x for x in (busy, ahead) if x) or "a free worker") + " to finish"
 
     @staticmethod
     def _finish(job: Job, state: str, result: Any, error: dict[str, Any] | None) -> None:

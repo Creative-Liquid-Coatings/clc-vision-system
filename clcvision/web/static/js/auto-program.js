@@ -13,7 +13,8 @@ const STEPS = [["camera", "Camera"], ["identify", "Identify"], ["sites", "Sites"
   ["review", "Review"], ["save", "Save draft"]];
 const qs = new URLSearchParams(location.search);
 const S = { step: "camera", cams: [], cam: null, cap: null, img: null, ident: null, plan: null, build: null, saved: null,
-  parts: null, job: null, tiles: [], poly: [], drawing: false, detail: "normal", off: new Set(), panel: null };
+  parts: null, job: null, tiles: [], poly: [], drawing: false, detail: "normal", off: new Set(), panel: null,
+  label: null, moves: {}, pick: null };   // step 3: a clicked label {x, y}, sites moved by hand, what the next click sets
 const root = document.getElementById("root");
 const $ = (id) => document.getElementById(id);
 const enc = encodeURIComponent;
@@ -132,6 +133,15 @@ function wireCanvas() {
     return [((e.clientX - r.left) * f.dpr - f.ox) / f.k, ((e.clientY - r.top) * f.dpr - f.oy) / f.k];
   };
   cv.addEventListener("click", (e) => {
+    if (S.pick && S.step === "sites" && !S.job) {      // step 3: "Click the label" / "Move" a site
+      const p = toImg(e); if (!p) return;
+      const pt = [Math.round(p[0]), Math.round(p[1])];
+      if (S.pick.kind === "label") S.label = { x: pt[0], y: pt[1] };
+      else S.moves[S.pick.id] = pt;
+      S.pick = null; $("view").classList.remove("draw");
+      plan();
+      return;
+    }
     if (!S.drawing) return;
     const p = toImg(e); if (!p) return;
     S.poly.push([Math.round(p[0]), Math.round(p[1])]); draw();
@@ -148,7 +158,7 @@ async function runJob(id, label, box, onPartial) {
   const bar = el("span");
   const txt = el("div", { class: "small", role: "status" }, label + "...");
   let since = 0;
-  const cancel = button("Cancel", async () => { try { await api("POST", "/api/jobs/" + enc(id) + "/cancel", {}); txt.textContent = "Cancelling..."; } catch { /* shown */ } }, { kind: "sm" });
+  const cancel = button("Cancel", async () => { try { await api("POST", "/api/jobs/" + enc(id) + "/cancel", {}); txt.textContent = "Cancelling... (finishes the current step)"; } catch { /* shown */ } }, { kind: "sm" });
   mount(box, el("div", { class: "ap-job" }, el("strong", {}, label), el("div", { class: "ap-bar" }, bar), txt, el("div", {}, cancel)));
   S.job = id; renderSteps();
   try {
@@ -156,7 +166,7 @@ async function runJob(id, label, box, onPartial) {
       let j;
       try { j = await api("GET", "/api/jobs/" + enc(id) + "?partial_since=" + since, undefined, { quiet: true }); } catch { await sleep(1000); continue; }
       bar.style.width = Math.round((j.progress || 0) * 100) + "%";
-      txt.textContent = j.text || j.state;
+      txt.textContent = j.cancel_requested && j.state === "running" ? "Cancelling... (finishes the current step)" : (j.text || j.state);
       const items = j.partial || j.partials || [];
       if (items.length && onPartial) { items.forEach(onPartial); }
       if (typeof j.partial_next === "number") since = j.partial_next; else since += items.length;
@@ -224,7 +234,7 @@ function resetFrom(step) {
   const order = STEPS.map((s) => s[0]);
   const i = order.indexOf(step);
   if (i <= 1) { S.ident = null; S.poly = []; }
-  if (i <= 2) { S.plan = null; S.off = new Set(); }
+  if (i <= 2) { S.plan = null; S.off = new Set(); S.label = null; S.moves = {}; S.pick = null; }
   if (i <= 3) { S.build = null; S.tiles = []; }
   S.saved = null;
 }
@@ -250,13 +260,21 @@ function stepIdentify() {
 async function identify(partNumber) {
   if (!S.cap) return;
   if (S.step !== "identify") go("identify");
+  // the old answer goes before the new one is asked for (it stayed on screen under the running job: LIVE2 P4)
+  const had = S.ident;
+  S.ident = null; stepIdentify(); draw();
   const r = await act(null, () => api("POST", "/api/auto/identify", { capture_id: S.cap.id, part_number: partNumber || null,
     polygon: S.poly.length >= 3 && !S.drawing ? S.poly : null }));
-  if (!r) return;
+  if (!r) { if (had && !S.ident) { S.ident = had; stepIdentify(); draw(); } return; }
   resetFrom("sites");
-  S.ident = null; draw();
   const res = await runJob(r.job_id, "Identifying the part", S.identBox);
-  if (res) { S.ident = res; draw(); stepIdentify(); renderSteps(); }
+  if (res) { S.ident = res; draw(); stepIdentify(); renderSteps(); return; }
+  // lane CADFIX: on the whole picture the station would not name a part it is not sure of - go straight to drawing
+  if (!S.poly.length && S.identBox && /Draw the area round the part/.test(S.identBox.textContent || "")) {
+    S.drawing = true; $("view").classList.add("draw");
+    toast("Click round the part; double-click to close the area, then press Identify.", "info");
+    const msg = S.identBox.textContent; stepIdentify(); S.identBox.textContent = msg; draw();
+  }
 }
 
 function showIdent(out) {
@@ -290,11 +308,23 @@ function stepSites() {
 
 async function plan() {
   if (!S.cap || !S.ident) return;
-  const r = await act(null, () => api("POST", "/api/auto/plan", { capture_id: S.cap.id, detail: S.detail, off: [...S.off], serial: S.cam }));
+  const r = await act(null, () => api("POST", "/api/auto/plan", { capture_id: S.cap.id, detail: S.detail, off: [...S.off], serial: S.cam,
+    label: S.label, moves: S.moves }));
   if (!r) return;
   S.plan = r; S.build = null; S.saved = null;
+  if (S.label && r.label && r.label.source === "clicked") {
+    toast(r.label.found ? "Label found where you clicked." : "No label edge found there: a label-sized box is centred on your click.", r.label.found ? "ok" : "info");
+  }
   if (S.step === "sites") { const b = $("plan-body"); if (b) mount(b, planView()); }
   renderSteps(); draw();
+}
+
+// lane CADFIX: the next click on the picture places the label ("Click the label") or moves one site ("Move")
+function startPick(pick) {
+  if (!S.plan || S.job) return;
+  S.pick = pick; S.drawing = false; $("view").classList.add("draw");
+  toast(pick.kind === "label" ? "Click on the label in the picture." : "Click on the picture where " + pick.name + " really is.", "info");
+  const b = $("plan-body"); if (b) mount(b, planView());
 }
 
 function planView() {
@@ -303,7 +333,9 @@ function planView() {
     const cb = el("input", { type: "checkbox", checked: s.visible && !S.off.has(s.id), disabled: !s.visible, "aria-label": "Check " + s.name });
     cb.addEventListener("change", () => { if (cb.checked) S.off.delete(s.id); else S.off.add(s.id); plan(); });
     const shot = (p.shots || []).find((x) => x.sites.includes(s.id));
-    return el("tr", { class: s.enabled ? "" : "off" }, el("td", {}, cb), el("td", {}, s.name),
+    const move = button(S.pick && S.pick.id === s.id ? "Click on it..." : "Move", () => startPick({ kind: "move", id: s.id, name: s.name }),
+      { kind: "sm", title: "Click on the picture where " + s.name + " really is" });
+    return el("tr", { class: s.enabled ? "" : "off" }, el("td", {}, cb), el("td", {}, s.name, s.moved ? el("span", { class: "ap-tag" }, "moved") : null, " ", move),
       el("td", { class: "small" }, s.check), el("td", { class: "ap-num" }, fmtNum(s.need_px_per_mm, 1) + " px/mm"),
       el("td", { class: "ap-num small" }, shot ? "shot " + shot.order + (shot.detail_ok ? "" : " (max zoom)") : (s.why_off || (p.camera === "fixed" ? (s.detail_ok === false ? "too little detail" : "overview") : "-"))));
   });
@@ -314,7 +346,16 @@ function planView() {
         (p.naive_order_s > p.estimate_s + 0.05 ? "; route order saves " + secs(p.naive_order_s - p.estimate_s) : "")),
       p.model && !p.model.calibrated ? el("div", { class: "ap-warn" }, "The camera is not calibrated: the time and the aim are estimates. Calibrate it on the Cameras page for a closer plan.") : null)
     : el("div", { class: "ap-note" }, p.note || "Fixed camera.");
+  const lab = p.label;
+  const labelLine = el("div", { class: "ap-row" },
+    button(S.pick && S.pick.kind === "label" ? "Click on the label..." : (lab ? "Click the label again" : "Click the label"),
+      () => startPick({ kind: "label" }), { kind: lab ? "sm" : null, title: "Click on the label in the picture: its close-up and code check are planned there" }),
+    el("span", { class: "small muted" }, lab ? "Label at " + Math.round(lab.x) + ", " + Math.round(lab.y) + (lab.source === "clicked" ? " (clicked)" : " (found)") : "No label found: click it on the picture."),
+    Object.keys(S.moves).length ? button("Put the sites back", () => { S.moves = {}; plan(); }, { kind: "sm" }) : null);
+  const hint = S.pick ? el("div", { class: "ap-warn", role: "status" }, S.pick.kind === "label" ? "Click on the label in the picture." : "Click on the picture where " + S.pick.name + " really is.",
+    " ", button("Cancel", () => { S.pick = null; $("view").classList.remove("draw"); mount($("plan-body"), planView()); }, { kind: "sm" })) : null;
   return el("div", {}, el("div", { class: "ap-card" }, est),
+    el("div", { class: "ap-card" }, labelLine, hint),
     el("div", { class: "ap-card" }, el("table", { class: "ap-sites" }, el("thead", {}, head), el("tbody", {}, ...rows))),
     el("div", { class: "ap-card" }, el("h2", {}, "On the overview picture"),
       el("ul", { class: "ap-ev" }, ...(p.overview_checks || []).map((c) => el("li", {}, c.name + ": " + c.check)))),
@@ -366,8 +407,15 @@ function lim(l) {
   return Object.entries(l).map(([k, v]) => k.replaceAll("_", " ") + (v.lo !== null && v.lo !== undefined ? " >= " + fmtNum(v.lo, 2) : "") + (v.hi !== null && v.hi !== undefined ? " <= " + fmtNum(v.hi, 2) : "")).join("; ");
 }
 
+// the value the check is judged on: the limited value that fails (LIVE2: the outline check failed on 'extra' while
+// 'missing' was shown), else the first limited value, else the usual headline value
 function val(row) {
   const v = row.values || {};
+  const L = row.limits || {};
+  const out = (k) => { const x = v[k], l = L[k]; return typeof x === "number" && l && ((l.lo !== null && l.lo !== undefined && x < l.lo) || (l.hi !== null && l.hi !== undefined && x > l.hi)); };
+  const keys = Object.keys(L).filter((k) => v[k] !== undefined);
+  const judged = keys.find(out) || keys[0];
+  if (judged) return judged.replaceAll("_", " ") + " " + (typeof v[judged] === "number" ? fmtNum(v[judged], 2) : String(v[judged]).slice(0, 40));
   for (const k of ["text", "area_pct", "defect_area_px", "score", "missing_pct", "de", "count"]) {
     if (v[k] !== undefined) return k.replaceAll("_", " ") + " " + (typeof v[k] === "number" ? fmtNum(v[k], 2) : String(v[k]).slice(0, 40));
   }
@@ -382,15 +430,15 @@ function stepReview() {
   const rows = (b.rows || []).map((r) => el("tr", {},
     el("td", {}, r.capture_id ? el("img", { src: prev(r.capture_id, 240), alt: "Close-up of " + r.name, loading: "lazy" }) : el("span", { class: "muted small" }, "overview")),
     el("td", {}, el("div", {}, r.name), el("div", { class: "muted" }, r.check)),
-    el("td", { class: "ap-num" }, val(r)), el("td", { class: "small" }, lim(r.limits)),
+    el("td", { class: "ap-num" }, el("div", {}, val(r)), r.limits ? el("div", { class: "small muted ap-tol" }, lim(r.limits)) : null),
     el("td", {}, el("span", { class: "ap-st " + (r.status === "left out" ? "left" : r.status) }, r.status || "-"))));
   mount(panel,
     el("div", { class: "ap-card" }, el("h2", {}, "5  Review"),
       el("div", { class: "ap-row" }, el("span", {}, "On the good part:"), el("span", { class: "ap-st " + (v.ok ? "OK" : "NG") }, v.total || "-"),
         el("span", { class: "muted small" }, (b.tools || []).length + " checks, " + ((b.roles || []).length - 1) + " aimed close-ups")),
       b.capture && b.capture.elapsed_s ? el("div", { class: "small muted" }, "Close-ups took " + secs(b.capture.elapsed_s) + " (plan " + secs(b.estimate_s) + ").") : null),
-    el("div", { class: "ap-card" }, el("table", { class: "ap-review" }, el("colgroup", {}, el("col", { class: "c-img" }), el("col", {}), el("col", {}), el("col", {}), el("col", { class: "c-st" })),
-      el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, "Value"), el("th", {}, "Tolerance"), el("th", { "aria-label": "Result" }, ""))), el("tbody", {}, ...rows))),
+    el("div", { class: "ap-card" }, el("table", { class: "ap-review" }, el("colgroup", {}, el("col", { class: "c-img" }), el("col", {}), el("col", { class: "c-val" }), el("col", { class: "c-st" })),
+      el("thead", {}, el("tr", {}, el("th", {}, "Close-up"), el("th", {}, "Check"), el("th", {}, "Value / tolerance"), el("th", { "aria-label": "Result" }, ""))), el("tbody", {}, ...rows))),
     (b.dropped || []).length ? el("div", { class: "ap-card" }, el("h2", {}, "Left out"), el("ul", { class: "ap-ev" }, ...b.dropped.map((d) => el("li", {}, (d.name || d.id) + ": " + d.why)))) : null,
     (b.notes || []).length ? el("div", { class: "ap-card" }, el("ul", { class: "ap-ev" }, ...b.notes.map((n) => el("li", {}, n)))) : null,
     el("div", { class: "ap-row" }, button("Next: save the draft", () => go("save"), { kind: "primary" })));

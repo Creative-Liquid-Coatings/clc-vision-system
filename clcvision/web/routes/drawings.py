@@ -256,7 +256,8 @@ def start_compare(body: CompareBody, request: Request) -> dict[str, Any]:
                                   progress=prog, capture_kind=cmeta.get("kind"),
                                   use_partmap=True if upm in ("yes", "true", "on") else
                                   False if upm in ("no", "false", "off") else "auto",
-                                  start_poses=cadpose.load(captures, cid, size))
+                                  start_poses=cadpose.load(captures, cid, size),
+                                  cancel_check=jc.check)          # lane CADFIX: Cancel stops between fit steps
                 rep["hand"]["twin_drawing"] = twin_id
                 cadpose.save(captures, cid, cadpose.from_compare(rep), size)   # SPEED3: the next compare refines it
             else:

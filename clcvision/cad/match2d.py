@@ -300,27 +300,53 @@ def _coarse(feat: Features, models: Sequence[OutlineModel], level: int, box: tup
     return out
 
 
-def _refine(feat: Features, model: OutlineModel, cand: Candidate, levels: Sequence[int]) -> Candidate:
-    """Hill-climb (x, y, angle, scale) on each level, coarse to fine; positions in full-res px."""
+def _bounds(window: SearchWindow | None) -> tuple[np.ndarray, np.ndarray]:
+    """Lower / upper limits of (theta rad, scale, x, y full-res px) the search may report: the coarse search's own
+    range. A full turn (angle_range_deg >= 180) leaves the angle free."""
+    lo = np.array([-np.inf, -np.inf, -np.inf, -np.inf])
+    hi = -lo
+    if window is None:
+        return lo, hi
+    if window.angle_range_deg < 180.0:
+        lo[0] = math.radians(window.angle_center_deg - max(0.0, window.angle_range_deg))
+        hi[0] = math.radians(window.angle_center_deg + max(0.0, window.angle_range_deg))
+    lo[1], hi[1] = float(window.scale_lo), float(window.scale_hi)
+    lo[2], lo[3], hi[2], hi[3] = (float(v) for v in window.box)
+    return lo, hi
+
+
+def _refine(feat: Features, model: OutlineModel, cand: Candidate, levels: Sequence[int],
+            window: SearchWindow | None = None) -> Candidate:
+    """Hill-climb (x, y, angle, scale) on each level, coarse to fine; positions in full-res px.
+
+    Lane CADFIX (2026-11-25): the climb stays inside the search window the coarse search used (angle range, scale
+    range, position box). Before, it could walk out of it: on program No.102's teach picture the scale went from the
+    window's 0.90-0.97 to 1.002 (a neighbouring fit of the drawing on the part plus the filter edge) while every run
+    picture stayed at 0.933, so the outline limits were taught at a pose the run never finds again. Inside the
+    window the same picture gives the same pose whichever search found it first."""
     th, sc, x, y = cand.theta, cand.scale, cand.x, cand.y
     # pattern search: centre, +-1 step per parameter and the four position diagonals (13 configurations per move)
     grid = np.vstack([np.zeros(4), np.eye(4), -np.eye(4),
                       [[0, 0, 1, 1], [0, 0, 1, -1], [0, 0, -1, 1], [0, 0, -1, -1]]])
+    lo_full, hi_full = _bounds(window)
     value = cand.coarse
     for level in levels:
         f = 0.5 ** level
+        lvl = np.array([1.0, 1.0, f, f])
+        lo, hi = lo_full * lvl, hi_full * lvl
         field = feat.fields(level) if level == levels[-1] else feat.blurred(level)
         pts, nrm = model.at(f, step=1.5, cap=500 if level == levels[-1] else 300)
         rad = max(8.0, model.radius * f * sc)
         steps = np.array([1.0 / rad, 1.0 / rad, 1.0, 1.0])      # theta (rad), scale, x, y (level px)
-        cur = np.array([th, sc, x * f, y * f])
+        cur = np.clip(np.array([th, sc, x * f, y * f]), lo, hi)
         for _halving in range(3):
             for _it in range(20):
-                cfg = cur[None, :] + grid * steps[None, :]
+                cfg = np.clip(cur[None, :] + grid * steps[None, :], lo, hi)
                 vals = score_batch(field, pts, nrm, cfg)
                 i = int(np.argmax(vals))
                 value = float(vals[i])
-                if np.all(grid[i] == 0):
+                # a move clipped onto the limit can equal the centre: that is no move (stop, as at a maximum)
+                if np.all(grid[i] == 0) or np.array_equal(cfg[i], cur):
                     break
                 cur = cfg[i]
             steps = steps * 0.5
@@ -392,7 +418,8 @@ def locate(feat: Features, models: Sequence[OutlineModel], window: SearchWindow,
     levels = list(range(coarse_level - 1, final_level - 1, -1)) or [final_level]
     best: dict[int, Candidate] = {}
     for cand in cands:
-        refined = _verify(feat, models[cand.model], _refine(feat, models[cand.model], cand, levels), final_level)
+        refined = _verify(feat, models[cand.model], _refine(feat, models[cand.model], cand, levels, window),
+                          final_level)
         if cand.model not in best or refined.rank > best[cand.model].rank:
             best[cand.model] = refined
     return sorted(best.values(), key=lambda c: -c.rank)

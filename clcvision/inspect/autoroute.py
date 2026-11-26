@@ -73,7 +73,62 @@ def part_box(image: np.ndarray, region: list[list[float]] | None = None, margin:
     return (int(w * margin), int(h * margin), int(w * (1 - margin)), int(h * (1 - margin)))
 
 
-def _blob_box(image: np.ndarray, pad: float = 0.08) -> tuple[int, int, int, int] | None:
+ASK_AREA = "Draw the area round the part"
+# lane CADFIX: a part region found without a drawn area must look like one object in front of the background
+REGION_MAX_COVER = 0.85         # box share of the picture (a fixed camera close to the part: about 0.6)
+REGION_MIN_COVER = 0.06         # an overview shows the whole part; a smaller blob is a detail (a label, a lamp, a clip)
+REGION_MAX_SIDES = 2            # picture sides the object may touch (a part can stand on the lower edge and one side)
+# ... and the answer must be sure, else the wizard asks for the area instead of naming a part
+NO_AREA_MIN_IOU = 0.8
+
+
+def part_region(image: np.ndarray) -> dict[str, Any]:
+    """The part's box on a whole picture (no area drawn) and whether it can be trusted.
+
+    The part is the largest object that differs from the picture's border colour. It is not trusted when that object
+    fills nearly all of the picture (85 %) or touches three or four picture sides: then it is the background furniture
+    (a cabinet, a bench, a wall) rather than a part placed in front of it. Returns {box, ok, why, cover, sides}."""
+    h, w = image.shape[:2]
+    blob = _blob_box(image, with_raw=True)
+    if blob is None:
+        return {"box": None, "ok": False, "cover": None, "sides": None,
+                "why": "nothing in the picture stands out from the background"}
+    box, raw = blob
+    x0, y0, x1, y1 = raw
+    m = 0.02
+    sides = int(x0 <= m * w) + int(y0 <= m * h) + int(x1 >= (1 - m) * w) + int(y1 >= (1 - m) * h)
+    cover = (x1 - x0) * (y1 - y0) / float(w * h)
+    ok = REGION_MIN_COVER <= cover <= REGION_MAX_COVER and sides <= REGION_MAX_SIDES
+    if ok:
+        why = ""
+    elif cover < REGION_MIN_COVER:
+        why = (f"the only object that stands out from the background is small ({100 * cover:.0f} % of the picture) - "
+               "it is probably a detail, not the whole part (aim the camera wide at the whole part)")
+    else:
+        why = ("the largest object that stands out from the background fills most of the picture or runs off its "
+               "sides - it is probably the furniture behind the part, not the part")
+    return {"box": box, "ok": bool(ok), "why": why, "cover": round(cover, 3), "sides": sides}
+
+
+def apply_moves(sites: list[dict[str, Any]], moves: dict[str, Any], size: tuple[int, int]) -> list[dict[str, Any]]:
+    """Sites placed by hand in the wizard (step 3 'Move', lane CADFIX): site id -> [x, y] on the overview. A moved
+    site is shown and planned where it was put (its close-up and check go there); ids not in the plan are ignored."""
+    w, h = size
+    for s in sites:
+        mv = moves.get(s["id"]) if moves else None
+        if mv is None:
+            continue
+        try:
+            x, y = float(mv[0]), float(mv[1])
+        except (TypeError, ValueError, IndexError) as exc:
+            raise AutoRouteError(f"{s['name']}: the new place needs x and y.") from exc
+        if not (0 <= x < w and 0 <= y < h):
+            raise AutoRouteError(f"{s['name']}: the new place is outside the picture.")
+        s.update(x=round(x, 2), y=round(y, 2), moved=True, visible=True, enabled=True, why_off="")
+    return sites
+
+
+def _blob_box(image: np.ndarray, pad: float = 0.08, with_raw: bool = False) -> Any:
     h, w = image.shape[:2]
     s = 480.0 / max(w, h)
     small = cv2.resize(image, (max(8, int(w * s)), max(8, int(h * s))), interpolation=cv2.INTER_AREA)
@@ -94,11 +149,14 @@ def _blob_box(image: np.ndarray, pad: float = 0.08) -> tuple[int, int, int, int]
         return None
     i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     x, y, bw, bh, area = (int(v) for v in stats[i])
-    if area < 0.005 * fg.size or area > 0.85 * fg.size:
-        return None
+    if area < 0.005 * fg.size or (area > 0.85 * fg.size and not with_raw):
+        return None              # (part_region sees the very large object too: it is the furniture, not the part)
     px, py = pad * bw, pad * bh
-    return (int(max(0, (x - px) / s)), int(max(0, (y - py) / s)), int(min(w, (x + bw + px) / s)),
-            int(min(h, (y + bh + py) / s)))
+    box = (int(max(0, (x - px) / s)), int(max(0, (y - py) / s)), int(min(w, (x + bw + px) / s)),
+           int(min(h, (y + bh + py) / s)))
+    if with_raw:
+        return box, (x / s, y / s, (x + bw) / s, (y + bh) / s)
+    return box
 
 
 def families(lib: CadLibrary, parts: list[str] | None = None) -> list[list[CadModel]]:
@@ -139,9 +197,15 @@ def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = No
     h, w = image.shape[:2]
     bgr = image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
     focal = float(focal or 0.615 * w)
-    box = part_box(bgr, region)
     timings: dict[str, float] = {}
     _say(progress, 0.05, "Finding the part in the picture")
+    # lane CADFIX: without a drawn area, find the part first and never name a part from something else in the
+    # picture (LIVE2: the whole overview gave the drawer cabinet behind the part -> "LH side A", 42 %)
+    guess = not region and mask is None
+    found_region = part_region(bgr) if guess else None
+    if found_region is not None and found_region["box"] is not None and not found_region["ok"]:
+        raise AutoRouteError(f"{ASK_AREA}: {found_region['why']}.")
+    box = part_box(bgr, region)
     seg = mask if mask is not None else segment_part(bgr, box)
     if region:
         keep = np.zeros_like(seg)
@@ -196,6 +260,14 @@ def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = No
     timings["side_hand"] = round((time.perf_counter() - t0) * 1000.0 - sum(timings.values()), 1)
     chosen = next(c for c in cands if c["part_number"] == decision["part_number"])
     conf = max(0.0, min(1.0, (chosen["iou"] - 0.6) / 0.35)) * (1.0 if decision["confident"] else 0.55)
+    whole = guess and not (found_region and found_region["ok"])      # no object found: the whole picture was used
+    twin_missing = len(cands) < len(fam)                               # the other hand could not even be lined up
+    if guess and not part_number and (not decision["confident"] or twin_missing
+                                      or chosen["iou"] < (NO_AREA_MIN_IOU + (0.05 if whole else 0.0))):
+        # found without an area and not sure: the outline may have been fitted to something that is not the part
+        unsure = ", hand and side not sure" if (not decision["confident"] or twin_missing) else ""
+        raise AutoRouteError(f"{ASK_AREA}: on the whole picture the drawing fits only loosely (overlap "
+                             f"{chosen['iou']:.2f}{unsure}) - the part could not be told from what is round it.")
     outline = auto_cad.outline_of(auto_cad.shade(chosen["model"], chosen["pose"], (w, h), min(1.0, 640.0 / w),
                                                  fast=fast))
     evidence = [f"The drawing's outline covers the part (overlap {chosen['iou']:.2f}).", *decision["evidence"]]
@@ -209,6 +281,7 @@ def identify(image: np.ndarray, lib: CadLibrary, *, part_number: str | None = No
             "iou": round(float(chosen["iou"]), 4), "edge_fit_px": round(float(chosen.get("edge_fit_px") or 0), 2),
             "pose": chosen["pose"].to_dict(), "focal_px": round(focal, 2), "image_size": [w, h],
             "outline": outline, "box": list(box), "evidence": evidence,
+            "region_from": "drawn area" if region else ("found" if found_region and found_region["ok"] else "picture"),
             "alternatives": [{"part_number": c["part_number"], "hand": c["hand"], "iou": round(float(c["iou"]), 4),
                               "pose": c["pose"].to_dict(),
                               **{k: v for k, v in next((s for s in decision["scores"]

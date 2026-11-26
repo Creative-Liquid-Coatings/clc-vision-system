@@ -6,7 +6,10 @@ Read-only. For one program revision it returns, over the last N stored results (
 * the window totals (count, OK, NG, not evaluated, NG rate) and cycle time (last, average, max).
 
 The judged value of a tool is its first limited value (ToolSpec.limits, in the order the program lists them): the value
-the Result tab shows against the lower/upper limit. A value only counts when the tool status makes it meaningful (OK,
+the Result tab shows against the lower/upper limit. Lane CADFIX: a tool with several limited values (the outline check:
+missing / extra / largest missing / out of view) is shown by the value that fails in the window - the one outside its
+limits most often (ties: program order) - so Statistics, Trend and Histogram show the measure the parts fail on (LIVE2:
+the outline check failed on extra_pct while the statistics showed missing_pct). With no failure it stays the first. A value only counts when the tool status makes it meaningful (OK,
 NG, REPORT_ONLY), exactly like the result view, so a tool that did not run never shows up as a number.
 
 Challenge results are left out (they are deliberately bad parts); TEST results are kept (Test mode is how a new program
@@ -19,6 +22,7 @@ StationService.results(). sigma is the sample standard deviation (n - 1).
 """
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 from typing import Any
@@ -49,6 +53,41 @@ def judged_keys(program: Program) -> dict[str, str | None]:
     return {t.id: next(iter(t.limits), None) for t in program.tools}
 
 
+def limited_keys(program: Program) -> dict[str, list[str]]:
+    """tool id -> all its limited values (program order) for tools that have more than one."""
+    return {t.id: list(t.limits) for t in program.tools if len(t.limits) > 1}
+
+
+def _outside(lim: Any, v: Any) -> bool:
+    x = finite_number(v)
+    return x is not None and ((lim.lo is not None and x < lim.lo) or (lim.hi is not None and x > lim.hi))
+
+
+def _pick_failing(program: Program, multi: dict[str, list[str]], rows: list[Row]) -> tuple[dict[str, str], list[Row]]:
+    """For tools with several limited values (their rows carry the values dict): the key outside its limits most often
+    in the window (first in program order on a tie or when none fails), and the rows with that one number."""
+    specs = {t.id: t for t in program.tools}
+    fails: dict[str, dict[str, int]] = {tid: dict.fromkeys(keys, 0) for tid, keys in multi.items()}
+    parsed: list[Row] = []
+    for row in rows:
+        tool, v = row[5], row[7]
+        if tool in multi:
+            if isinstance(v, str):
+                try:
+                    v = json.loads(v)
+                except ValueError:
+                    v = None
+            v = v if isinstance(v, dict) else {}
+            for k in multi[tool]:
+                if _outside(specs[tool].limits[k], v.get(k)):
+                    fails[tool][k] += 1
+        parsed.append((*row[:7], v))
+    chosen = {tid: max(keys, key=lambda k, tid=tid: (fails[tid][k], -keys.index(k))) for tid, keys in multi.items()}
+    out = [(*r[:7], (r[7].get(chosen[r[5]]) if isinstance(r[7], dict) else None)) if r[5] in multi else r
+           for r in parsed]
+    return chosen, out
+
+
 def _json_label(key: str) -> str | None:
     """JSON path of tools[i].values[key] for SQLite; None for a key SQLite paths cannot quote."""
     if not key or '"' in key or "\\" in key:
@@ -57,10 +96,14 @@ def _json_label(key: str) -> str | None:
 
 
 def _rows_sql(store: Any, program: Program, revision: int, limit: int, keys: dict[str, str | None],
-             after_id: int = 0) -> list[Row]:
+             after_id: int = 0, multi: dict[str, list[str]] | None = None) -> list[Row]:
     cases: list[str] = []
     params: list[Any] = []
     for tool_id, key in keys.items():
+        if multi and tool_id in multi:              # several limited values: the values object (JSON text)
+            cases.append("WHEN ? THEN json_extract(t.value, '$.values')")
+            params.append(tool_id)
+            continue
         path = _json_label(key) if key else None
         if path is None:
             continue
@@ -77,7 +120,7 @@ def _rows_sql(store: Any, program: Program, revision: int, limit: int, keys: dic
 
 
 def _rows_generic(ctx: AppContext, program: Program, revision: int, limit: int, keys: dict[str, str | None],
-                 after_id: int = 0) -> list[Row]:
+                 after_id: int = 0, multi: dict[str, list[str]] | None = None) -> list[Row]:
     filters = {"program": program.number, "program_number": program.number, "revision": revision, "challenge": False}
     results = [r for r in ctx.station.results(limit=limit, offset=0, filters=filters)
                if r.program_number == program.number and r.program_revision == revision and r.challenge_part is None
@@ -91,7 +134,10 @@ def _rows_generic(ctx: AppContext, program: Program, revision: int, limit: int, 
             out.append((r.inspection_id, ts, int(r.total), cycle, bool(r.is_test), None, None, None))
         for tr in r.tools:
             key = keys.get(tr.tool_id)
-            v = (tr.values or {}).get(key) if key else None
+            if multi and tr.tool_id in multi:
+                v = dict(tr.values or {})
+            else:
+                v = (tr.values or {}).get(key) if key else None
             out.append((r.inspection_id, ts, int(r.total), cycle, bool(r.is_test), tr.tool_id, int(tr.status), v))
     return out
 
@@ -113,6 +159,7 @@ def tool_stats(ctx: AppContext, program: Program, revision: int, limit: int) -> 
     """The /api/stats/tools answer (see the module docstring)."""
     limit = max(1, min(MAX_LIMIT, int(limit)))
     keys = judged_keys(program)
+    multi = limited_keys(program)
     marker = getattr(ctx.station, "stats_cleared", None)
     after_id = int(((marker(program.number) if callable(marker) else None) or {}).get("after_id") or 0)
     store = getattr(ctx.station, "_store", None)
@@ -120,12 +167,15 @@ def tool_stats(ctx: AppContext, program: Program, revision: int, limit: int) -> 
     source = "generic"
     if store is not None and callable(getattr(store, "_query", None)):
         try:
-            rows = _rows_sql(store, program, revision, limit, keys, after_id)
+            rows = _rows_sql(store, program, revision, limit, keys, after_id, multi)
             source = "sql"
         except sqlite3.Error:
             log.warning("tool statistics: SQL path failed, falling back to the result list", exc_info=True)
     if rows is None:
-        rows = _rows_generic(ctx, program, revision, limit, keys, after_id)
+        rows = _rows_generic(ctx, program, revision, limit, keys, after_id, multi)
+    if multi:
+        chosen, rows = _pick_failing(program, multi, rows)
+        keys = {**keys, **chosen}
 
     order = {t.id: i for i, t in enumerate(program.tools)}
     series: dict[str, list[list[Any]]] = {t.id: [] for t in program.tools}

@@ -7,13 +7,17 @@ GET  /api/auto/parts                       drawings of the CAD library [{part_nu
 POST /api/auto/overview  {serial}          technician+: an overview picture that records the camera pose
 POST /api/auto/identify  {capture_id, part_number?, polygon?}  technician+ -> job: part number, hand, side,
                                            pose, outline (capture artifact auto-identify)
-POST /api/auto/plan      {capture_id, serial?, detail?, off?, label?}  technician+: sites, shots, route and
-                                           time estimate (artifact auto-plan); nothing moves
+POST /api/auto/plan      {capture_id, serial?, detail?, off?, label?, moves?}  technician+: sites, shots, route
+                                           and time estimate (artifact auto-plan); nothing moves. label = a found
+                                           label or a click {x, y} (grown into the label: autoroute.label_at);
+                                           moves = {site id: [x, y]} sites placed by hand (lane CADFIX)
 POST /api/auto/build     {capture_id, serial?, name?}  technician+ -> job: moves through the shots (close-ups
                                            arrive as partial results), teaches the checks, builds the DRAFT program
                                            (artifacts auto-build + auto-program); start pose restored; Cancel works
-POST /api/auto/save      {capture_id, name?, number?}  engineer+, audited -> {number, revision, url}: the draft
-                                           is saved (never approved or activated). "Try it now" then uses the
+POST /api/auto/save      {capture_id, name?, number?, revise?}  engineer+, audited -> {number, revision, url}:
+                                           the draft is saved (never approved or activated). revise=true builds an
+                                           existing number again: allowed only while all its revisions are drafts,
+                                           the latest draft revision is replaced in place (lane CADFIX). "Try it now" then uses the
                                            existing POST /api/station/trial + POST /api/station/trigger (Test mode).
 GET  /api/auto/captures/{cid}              everything stored so far (resume the wizard)
 """
@@ -54,7 +58,11 @@ class PlanBody(BaseModel):
     serial: str | None = None
     detail: str = "normal"
     off: list[str] = Field(default_factory=list)
-    label: dict[str, float] | None = None
+    # the label: a found label (as Identify returns it) or a click {x, y} on the overview, grown into the label's
+    # rectangle (lane CADFIX: "Click the label" in step 3)
+    label: dict[str, Any] | None = None
+    # sites moved by hand: site id -> [x, y] overview px (lane CADFIX: click to move any site)
+    moves: dict[str, list[float]] = Field(default_factory=dict)
     merge: bool = True
 
 
@@ -68,6 +76,9 @@ class SaveBody(BaseModel):
     capture_id: str
     name: str = Field(default="", max_length=80)
     number: int | None = Field(default=None, ge=1, le=9999)
+    # lane CADFIX: build an existing number again. Its latest revision must be a draft (nothing of it approved): the
+    # new build replaces that draft revision in place (a new revision only follows an approved one - save_draft)
+    revise: bool = False
 
 
 def _store(request: Request):
@@ -302,7 +313,24 @@ def _plan(request: Request, body: PlanBody) -> dict[str, Any]:
     if body.detail not in ("quick", "normal", "fine"):
         raise ServiceError("bad-detail", "Detail must be quick, normal or fine.", "Pick a detail level.")
     label = body.label or ident.get("label")
+    w_img, h_img = int(meta["width"]), int(meta["height"])
+    if body.label is not None and "source" not in body.label:          # a click: grow it into the label
+        try:
+            x, y = float(body.label["x"]), float(body.label["y"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ServiceError("bad-click", "The label click needs x and y on the picture.",
+                               "Click on the label in the picture.") from exc
+        if not (0 <= x < w_img and 0 <= y < h_img):
+            raise ServiceError("bad-click", "The click is outside the picture.", "Click on the label in the picture.")
+        from ...inspect.autoroute import label_at
+        image = st.image(body.capture_id)
+        label = label_at(image if image.ndim == 3 else cv2.cvtColor(image, cv2.COLOR_GRAY2BGR), x, y, ident, model)
     sites = plan_sites(ident, model, label=label, detail=body.detail)
+    from ...inspect.autoroute import apply_moves
+    try:
+        apply_moves(sites, body.moves, (w_img, h_img))
+    except AutoRouteError as exc:
+        raise ServiceError("bad-click", str(exc), "Click on the site in the picture.") from exc
     for s in sites:
         if s["id"] in body.off:
             s["enabled"] = False
@@ -324,6 +352,7 @@ def _plan(request: Request, body: PlanBody) -> dict[str, Any]:
             except Exception:  # noqa: BLE001
                 shot["outline"] = None
     out = {"capture_id": body.capture_id, "serial": serial, "detail": body.detail, "off": body.off,
+           "moves": {k: [round(float(v[0]), 2), round(float(v[1]), 2)] for k, v in body.moves.items() if len(v) == 2},
            "label": label, "all_sites": sites, "overview_checks": overview_checks(ident, model, surface_types()),
            **plan}
     st.save_json(body.capture_id, PLAN, out)
@@ -447,14 +476,20 @@ def auto_save(body: SaveBody, request: Request) -> dict[str, Any]:
     from ...model.program import Program
     from .studio import _next_number, _revisions, program_problems
     number = body.number or _next_number(ctx)
-    if body.number and _revisions(ctx, number):
+    revs = _revisions(ctx, number) if body.number else []
+    if revs and not body.revise:
         raise ServiceError("program-exists", f"Program No.{int(number):03d} already exists.",
                            "Leave the number empty to take the next free one, or pick another number.")
+    if revs and any(getattr(p, "state", "draft") != "draft" for p in revs):
+        raise ServiceError("program-approved", f"Program No.{int(number):03d} has an approved revision: a new build "
+                           "cannot replace it.", "Save under a new number, or edit the program in Program Studio.")
     raw = {**raw, "number": int(number)}
     if body.name.strip():
         raw["name"] = body.name.strip()
     for k in ("state", "approved_by", "approved_at", "revision"):
         raw.pop(k, None)
+    if revs:
+        raw["revision"] = int(revs[-1].revision)          # the draft revision this build replaces
     prog = Program.model_validate(raw)
     errors, _warnings = program_problems(prog)
     if errors:
@@ -463,7 +498,8 @@ def auto_save(body: SaveBody, request: Request) -> dict[str, Any]:
     num, rev = int(getattr(saved, "number", number)), int(getattr(saved, "revision", 1))
     build = st.load_json(body.capture_id, BUILD) or {}
     _audit(ctx, "auto.save_program", user["name"],
-           {"capture_id": body.capture_id, "number": num, "revision": rev, "tools": [t.id for t in prog.tools],
+           {"capture_id": body.capture_id, "number": num, "revision": rev, "replaced_draft": bool(revs),
+            "tools": [t.id for t in prog.tools],
             "aimed_shots": [c.role for c in prog.cameras if c.aim is not None],
             "verification": (build.get("verification") or {}).get("total")})
     st.update(body.capture_id, extra={"program": {"number": num, "revision": rev}})

@@ -191,6 +191,42 @@ def _teach(prog: Program, tid: str, imgs: dict[str, np.ndarray], notes: list[str
     return True
 
 
+def _teach_why(notes: list[str], tid: str, what: str) -> str:
+    """'Left out' reason in plain words for a check that could not be taught: what, and the teacher's own reason."""
+    head = f"{tid}: could not be taught ("
+    for n in reversed(notes):
+        if n.startswith(head):
+            why = n[len(head):].strip()
+            why = (why[:-2] if why.endswith(").") else why.rstrip(")")).rstrip(". ").strip()
+            return f"{what}: {why[0].lower() + why[1:]}" if why else what
+    return what
+
+
+_WORDS = {"missing_pct": "outline missing", "extra_pct": "outline extra", "largest_missing_pct": "largest gap",
+          "out_of_view_pct": "part out of view", "defect_area_px": "difference from the good part",
+          "score": "match score", "count": "count", "area_pct": "area", "de": "colour difference"}
+
+
+def _fail_words(r: Any, spec: ToolSpec | None) -> str:
+    """'Left out' reason in plain words for a check that failed on the good part (lane CADFIX: it read
+    'did not pass on the good part: NG <engine message>')."""
+    vals = r.values or {}
+    for k, lim in ((spec.limits or {}).items() if spec is not None else ()):
+        v = vals.get(k)
+        if not isinstance(v, (int, float)):
+            continue
+        name = _WORDS.get(k, k.replace("_", " "))
+        if lim.hi is not None and v > lim.hi:
+            return f"it failed on the good part itself ({name} {v:.2f}, allowed up to {lim.hi:g})"
+        if lim.lo is not None and v < lim.lo:
+            return f"it failed on the good part itself ({name} {v:.2f}, needs at least {lim.lo:g})"
+    status = getattr(r.status, "name", str(r.status))
+    msg = (r.message or "").strip().rstrip(".")
+    if status in ("ERROR", "SKIPPED", "NOT_RUN"):
+        return f"it could not run on the good part ({msg or 'no reason given'})"
+    return f"it failed on the good part itself ({msg})" if msg else "it failed on the good part itself"
+
+
 def _drop(prog: Program, ids: list[str], dropped: list[dict[str, str]], why: str) -> None:
     for tid in ids:
         t = prog.tool(tid)
@@ -348,7 +384,7 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
             reasons=[Reason(code=1, text="Close-up does not show the taught area",
                             action="Check the part position and the camera's aim.")]))
         if not _teach(prog, at, imgs, notes):
-            _drop(prog, [at], dropped, "the close-up could not be taught")
+            _drop(prog, [at], dropped, _teach_why(notes, at, "the close-up could not be taught"))
             prog.cameras = [c for c in prog.cameras if c.role != sid]
             continue
         f_zoom = ptz_model.f(shot["zoom"]) if ptz_model is not None else float(sw)
@@ -389,7 +425,7 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                     limits={"defect_area_px": Limits(hi=round(0.06 * side * side, 1))},
                     reasons=[Reason(code=1, text=f"{st['name']} missing or not seated", action="Fit the clip.")]))
                 if not _teach(prog, site_id, imgs, notes):
-                    _drop(prog, [site_id], dropped, "the clip template could not be taught")
+                    _drop(prog, [site_id], dropped, _teach_why(notes, site_id, "the clip template could not be taught"))
                     continue
                 row["tool"] = site_id
             elif st["kind"] == "hole":
@@ -529,7 +565,7 @@ def _fixed_sites(prog: Program, overview: np.ndarray, pose: Any, sites: list[dic
                 limits={"defect_area_px": Limits(hi=round(0.06 * side * side, 1))},
                 reasons=[Reason(code=1, text=f"{st['name']} missing or not seated", action="Fit the clip.")]))
             if not _teach(prog, st["id"], imgs, notes):
-                _drop(prog, [st["id"]], dropped, "the clip template could not be taught")
+                _drop(prog, [st["id"]], dropped, _teach_why(notes, st["id"], "the clip template could not be taught"))
                 continue
             row["tool"] = st["id"]
         elif st["kind"] == "hole":
@@ -634,7 +670,7 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
             ids = [r.tool_id]
             if r.tool_id.endswith("_at"):
                 ids += [x.id for x in prog.tools if x.fixture == r.tool_id]
-            _drop(prog, ids, dropped, f"did not pass on the good part: {r.status.name} {r.message or ''}".strip())
+            _drop(prog, ids, dropped, _fail_words(r, t))
     final = execute(prog, imgs)
     by = {r.tool_id: r for r in final.tools}
     code = by.get("label")

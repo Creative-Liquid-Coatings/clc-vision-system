@@ -42,6 +42,10 @@ from .segment import PartShape, SegmentError, from_partmap, segment_part, to_bgr
 Progress = Callable[[float, str], None]
 
 
+CANNOT_JUDGE = "Cannot judge"
+OUT_OF_VIEW_SHARE = 0.02        # share of the drawing's outline outside the picture above which there is no verdict
+
+
 def _noop(_f: float, _t: str) -> None:
     return None
 
@@ -446,6 +450,11 @@ def compare(image: np.ndarray, drawing: dict[str, Any], *, region: Any = None, p
     if off.mean() > 0.01:
         warnings.append(f"About {off.mean() * 100:.0f} % of the drawing's outline falls outside the picture: the part "
                         "is partly out of view, so those edges show as missing.")
+    if off.mean() > OUT_OF_VIEW_SHARE:
+        # lane CADFIX: edges cut off by the picture border are not defects - no OK/NG on part of a part
+        verdict = CANNOT_JUDGE
+        reasons = [f"Cannot judge: move the part fully into view (about {off.mean() * 100:.0f} % of the drawing's "
+                   "outline falls outside the picture)."]
     if st["inliers"] < 0.5:
         warnings.append("The drawing fits the part poorly (less than half of its edges line up): check that this is "
                         "the right drawing and that the whole part is in the area.")
