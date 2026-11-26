@@ -39,6 +39,10 @@ tip: Size of the part's longer side for the analysis, in pixels (speed against d
 tip: Rounds of the part / background separation (more = steadier, slower).
 - Typical: 1-2.
 
+### local_align
+tip: Refine the drawing's position against the part's edges (small window round the locator's position) before measuring.
+- Default: off. Try it when the locator ends a little off on a part with clear edges; on dark parts on a dark background it does not make the result steadier.
+
 ## Common problems
 - **Missing % high on a good part**: the part blends with the background (dark on dark); improve contrast with the background or the light.
 - **Out of view %**: the part is partly outside the picture; move the camera or the part.

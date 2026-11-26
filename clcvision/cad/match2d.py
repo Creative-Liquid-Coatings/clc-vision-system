@@ -493,8 +493,11 @@ def locate(feat: Features, models: Sequence[OutlineModel], window: SearchWindow,
         rad = model.radius
         groups: list[Candidate] = []
         tags: list[str] = []
+        peaks: list[Candidate] = []
         for cand in mine:
             r = _refine(feat, model, cand, levels[:-1], window) if len(levels) > 1 else cand
+            if not cand.extra:
+                peaks.append(r)
             r.extra, r.pose_from = cand.extra, cand.pose_from
             g = next((k for k, q in enumerate(groups) if _same_pose(q, r, rad, SAME_POSE_DEG, SAME_POSE_SCALE,
                                                                      SAME_POSE_PX)), None)
@@ -533,6 +536,18 @@ def locate(feat: Features, models: Sequence[OutlineModel], window: SearchWindow,
             if near and done[near[0]].alignment >= chosen.alignment - PRIOR_MARGIN:
                 chosen, how = done[near[0]], "taught pose"
         others = [done[j] for j in order if done[j] is not chosen]
+        # the single-start search of before (position peaks, full refine, best rank) - splitting _refine's levels
+        # gives the same pose bit for bit. When it ended in the chosen pose, its result is returned: a part with one
+        # clear pose locates exactly as before, the multi-start changes the answer only where it found another pose.
+        legacy = None
+        for p in peaks:
+            q = _verify(feat, model, _refine(feat, model, p, levels[-1:], window), final_level)
+            if legacy is None or q.rank > legacy.rank:
+                legacy = q
+        if legacy is not None and _same_pose(legacy, chosen, rad, SAME_POSE_DEG, SAME_POSE_SCALE, SAME_POSE_PX):
+            k = done.index(chosen)
+            done[k] = chosen = legacy
+            order = sorted(range(len(done)), key=lambda j: (-done[j].alignment, j))
         chosen.alt = others[0] if others else None
         chosen.pose_margin = (chosen.alignment - others[0].alignment) if others else None
         chosen.pose_from = how
