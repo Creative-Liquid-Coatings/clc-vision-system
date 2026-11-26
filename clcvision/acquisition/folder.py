@@ -35,6 +35,9 @@ DEFAULT_WAIT_MS = 5000
 DEFAULT_STABLE_MS = 150
 DEFAULT_LOOKBACK_MS = 500
 POLL_S = 0.04
+PROBE_TIMEOUT_S = 2.0
+"""A folder listing that takes longer than this (a network share that dropped) counts as a folder that does not
+answer: liveness() never blocks the camera keeper on it."""
 EXTRA_WAIT_CAP_MS = 4500
 """grab() may wait up to the folder's wait_ms when the caller asked for less, but at most this much longer than the
 caller's timeout (the station gives a grab its timeout + 5 s before it gives up on the thread)."""
@@ -89,6 +92,8 @@ class WatchFolderHandle:
         self._applied: AppliedSettings | None = None
         self._live: tuple[tuple[str, float, int], Frame] | None = None
         self._last: dict[str, Any] = {"waited_ms": None, "file": None, "error": ""}
+        self._probe_lock = threading.Lock()
+        self._probe: dict[str, Any] = {"error": None, "newest": None, "at": 0.0, "started": None}
         # files already there when the camera was opened are old pictures: never a trigger's answer
         for entry in scan(self._folder, self._pattern):
             st = _stat(entry)
@@ -200,6 +205,57 @@ class WatchFolderHandle:
                 return self._live[1] if self._live else None
             self._live = (key, frame)
             return frame
+
+    # ------------------------------------------------------------------ lost / back (camera keeper)
+    def _probe_once(self) -> None:
+        """List the folder once (a background thread: a dropped network share may block for a long time)."""
+        error: str | None = None
+        newest: float | None = None
+        try:
+            if not self._folder.is_dir():
+                error = f"the folder {self._folder} is not there (or the network share is not connected)"
+            else:
+                pats = _patterns(self._pattern)
+                with os.scandir(self._folder) as it:
+                    for entry in it:
+                        if any(fnmatch.fnmatch(entry.name.lower(), p) for p in pats):
+                            st = _stat(entry)
+                            if st and (newest is None or st[0] > newest):
+                                newest = st[0]
+        except OSError as exc:
+            error = f"the folder {self._folder} cannot be read ({exc.strerror or exc})"
+        with self._probe_lock:
+            self._probe.update(error=error, newest=newest, at=time.monotonic(), started=None)
+
+    def liveness(self) -> dict[str, Any]:
+        """What the camera keeper's lost / back record reads (fleet/reconnect.py): a folder that is gone, cannot be
+        listed or does not answer within PROBE_TIMEOUT_S is reported as an error, so the station says "Camera ...
+        lost" (NOT READY 2001) like any lost camera and "camera back" when the folder can be read again. Never
+        blocks: the listing runs in a background thread and its last answer is returned."""
+        now = time.monotonic()
+        with self._probe_lock:
+            started = self._probe.get("started")
+            if started is None:
+                self._probe["started"] = now
+                threading.Thread(target=self._probe_once, name="clcv-folder-probe", daemon=True).start()
+            stuck = started is not None and now - float(started) > PROBE_TIMEOUT_S
+            probe = dict(self._probe)
+        if probe["at"] == 0.0 and not stuck:              # first look still running: wait for it a moment
+            deadline = now + min(PROBE_TIMEOUT_S, 0.5)
+            while time.monotonic() < deadline:
+                time.sleep(0.01)
+                with self._probe_lock:
+                    if self._probe["at"]:
+                        probe = dict(self._probe)
+                        break
+        error = probe["error"]
+        if stuck:
+            error = f"the folder {self._folder} does not answer (a network share that dropped?)"
+        if error and "check that" not in error:
+            error += " - check that the folder or network share is there and readable"
+        age = round(max(0.0, time.time() - probe["newest"]), 2) if probe["newest"] and not error else None
+        return {"fps": None, "last_frame_age_s": age, "error": error or None, "reconnects": None,
+                "control_lost": None, "streaming": True}
 
     def diagnostics(self) -> dict[str, Any]:
         return {**folder_status(self._folder, self._pattern), "last_grab": dict(self._last),
