@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 
 from ..scan.types import parse_region
+from ..tools.color import colour_family
 from .detect import blobs, clips, codes, colors, defects, labels, outline
 from .detect.base import Scene, prepare, to_bgr8
 
@@ -226,6 +227,8 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
         jobs: dict[str, Callable[[], Any]] = {}
         if "text" in kinds and scene.labels:
             jobs["text"] = lambda: labels.detect_text(scene)
+            if opts.get("read_text", True):
+                jobs["label_fields"] = lambda: read_label_fields(scene)
         if "holes" in kinds:
             jobs["holes"] = lambda: blobs.detect_holes(scene, through)
         if "clips" in kinds:
@@ -282,6 +285,59 @@ def analyze(image: np.ndarray, *, region: Any = None, px_per_mm: float | None = 
     timings["summary"] = round((time.perf_counter() - t) * 1000.0, 1)
     timings["total"] = round((time.perf_counter() - t0) * 1000.0, 1)
     return pm
+
+
+LABEL_MIN_SHORT_PX = 60.0       # a label smaller than this cannot carry readable print (lane LABEL)
+
+
+def read_label_fields(scene: Scene) -> list[dict[str, Any]]:
+    """lane LABEL: every label big enough is read the way the program's label.read reads it (print + code, fields),
+    so the scan and the program agree. Writes details.fields / details.label_lines / details.letter_px into the label
+    features and returns nothing (the labels are already features). Print below label.read's 12 px letters is left:
+    details.letter_px then says how small it is (Zoom in and read plans 18 px)."""
+    from ..tools.labelread import read_label
+    params = {"min_label_px": 40.0, "read_code": True, "formats": ["DataMatrix", "QRCode", "Code128"],
+              "min_letter_px": 12.0, "char_height_px": 30.0, "timeout_s": 8.0, "psm": 6, "expected": [],
+              "not_judged": []}
+    for lab in scene.labels:
+        size = lab.get("size_px") or [0, 0]
+        poly = lab.get("polygon")
+        if not poly or min(float(size[0]), float(size[1])) < LABEL_MIN_SHORT_PX:
+            continue
+        pts = np.asarray(poly, np.float64)
+        pad = 0.15 * max(float(size[0]), float(size[1]))
+        h, w = scene.gray.shape[:2]
+        x0, y0 = int(max(0, pts[:, 0].min() - pad)), int(max(0, pts[:, 1].min() - pad))
+        x1, y1 = int(min(w, pts[:, 0].max() + pad)), int(min(h, pts[:, 1].max() + pad))
+        if x1 - x0 < 20 or y1 - y0 < 20:
+            continue
+        try:
+            seen = read_label(scene.gray[y0:y1, x0:x1], params)
+        except Exception as exc:  # noqa: BLE001 - a failed read leaves the label as it was
+            lab.setdefault("details", {})["label_read_error"] = str(exc)[:120]
+            continue
+        d = lab.setdefault("details", {})
+        if seen.get("letter_px") is not None:
+            d["letter_px"] = round(float(seen["letter_px"]), 1)
+        best = {k: v[0] for k, v in (seen.get("values") or {}).items() if v}
+        lines = (seen.get("views") or [[]])[0]
+        if best:
+            d["fields"] = best
+        if lines:
+            d["label_lines"] = lines[:12]
+            if not lab.get("content"):
+                lab["content"] = " / ".join(lines)[:200]
+    return []
+
+
+def label_fields_text(fields: dict[str, str]) -> str:
+    """'RH MIDNIGHT, part number PT01216409-B-002 (date 26241, serial 000039)' - the label fields in words."""
+    head = " ".join(v for v in (fields.get("hand"), fields.get("colour_name")) if v)
+    pn = f"part number {fields['part_number']}" if fields.get("part_number") else ""
+    rec = ", ".join(f"{k} {fields[f]}" for k, f in (("date", "prod_date"), ("serial", "serial"), ("lot", "lot"))
+                    if fields.get(f))
+    out = ", ".join(x for x in (head, pn) if x)
+    return (out + (f" ({rec})" if rec else "")).strip()
 
 
 def apply_sites(scene: Scene, results: dict[str, list[dict[str, Any]]], sites: Any) -> None:
@@ -440,10 +496,14 @@ def summarize(pm: dict[str, Any], scene: Scene | None, errors: list[str], kinds:
         paint = main["details"].get("paint")
         colour = {"word": main["details"].get("word"), "lab": main["details"].get("lab"),
                   "hex": main["details"].get("hex"), "paint": paint, "content": main["content"]}
+        lab_ = main["details"].get("lab")
+        if isinstance(lab_, (list, tuple)) and len(lab_) == 3:
+            # lane LABEL: the colour FAMILY the program names the paint with (black under the warm light, not brown)
+            colour["family"] = colour_family(float(lab_[0]), float(lab_[1]), float(lab_[2]))
         if paint and paint.get("taught"):
             parts.append(f"{paint['name']} part")
         else:
-            parts.append(f"{str(main['details'].get('word') or 'unknown').capitalize()} part")
+            parts.append(f"{str(colour.get('family') or main['details'].get('word') or 'unknown').capitalize()} part")
     else:
         parts.append("Part")
     clips = [f for f in by.get("clip", []) if f["subtype"] in ("repeated", "site")]
@@ -458,6 +518,11 @@ def summarize(pm: dict[str, Any], scene: Scene | None, errors: list[str], kinds:
     unread = [f for f in by.get("code", []) if not f["content"]]
     on_labels: set[str] = set()
     plain: dict[str, int] = {}
+    label_fields: list[dict[str, Any]] = []
+    for lab in by.get("label", []):
+        if (lab.get("details") or {}).get("fields"):
+            label_fields.append({"id": lab["id"], "fields": lab["details"]["fields"],
+                                 "letter_px": lab["details"].get("letter_px")})
     for lab in by.get("label", []):
         paper = lab["details"].get("paper") or "paper"
         cs = [c for c in read_codes if _inside(c["center"], lab["polygon"])]
@@ -474,6 +539,10 @@ def summarize(pm: dict[str, Any], scene: Scene | None, errors: list[str], kinds:
         else:
             parts.append(f"{n} labels (" + ", ".join(f"{k} {p}" for p, k in sorted(plain.items(), key=lambda t: -t[1]))
                          + ")")
+    for lf_ in label_fields:
+        words = label_fields_text(lf_["fields"])
+        if words:
+            parts.append(f"label reads {words}")
     loose = [c for c in read_codes if c["id"] not in on_labels]
     for c in loose:
         parts.append(f"a {_fmt(c['subtype'])} ({_short(c['content'])})")
@@ -532,7 +601,8 @@ def summarize(pm: dict[str, Any], scene: Scene | None, errors: list[str], kinds:
     return {"text": ", ".join(parts), "counts": counts, "confident": confident, "part_colour": colour, "part": part,
             "codes": [c["content"] for c in read_codes], "texts": texts[:40], "part_numbers": part_numbers[:20],
             "hints": hints, "notes": list(scene.notes) if scene else [], "errors": errors,
-            "surface_check": defects.available()}
+            "surface_check": defects.available(), "label_fields": label_fields,
+            "clip_count": {"clips": len(clips), "possible": len(possible)}}
 
 
 def _fmt(name: str | None) -> str:

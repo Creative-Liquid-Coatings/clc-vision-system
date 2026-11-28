@@ -500,7 +500,52 @@ function roiSection(t, dis) {
   return section("Region (ROI)", null, grid);
 }
 
+// lane LABEL: label.read's expected fields as a table (field / must read / last read), saved with the program like
+// every other parameter (engineer or quality; the program store keeps the revision history and who saved it)
+const LABEL_FIELDS = ["part_number", "hand", "colour_name", "tool", "mfg", "code_part", "code_paint", "code_plant"];
+const LABEL_NOT_JUDGED = ["prod_date", "serial", "lot", "code_date", "code_serial", "code"];
+function labelFieldsSection(t, dis) {
+  const prm = t.params || {};
+  const items = Array.isArray(prm.expected) ? prm.expected : [];
+  const notJudged = new Set(Array.isArray(prm.not_judged) ? prm.not_judged : LABEL_NOT_JUDGED);
+  const rows = items.map((s) => {
+    const i = String(s).indexOf("=");
+    return i > 0 ? [String(s).slice(0, i).trim(), String(s).slice(i + 1).trim()] : [String(s).trim(), ""];
+  });
+  const save = (next, what) => upd(t.id, what, (x) => {
+    x.params = x.params || {};
+    x.params.expected = next.filter(([k]) => k).map(([k, v]) => k + "=" + v);
+  });
+  const res = resultFor(t.id);
+  let read = {};
+  try { read = JSON.parse((res && res.values && res.values.fields) || "{}") || {}; } catch (e) { read = {}; }
+  const head = el("tr", {}, el("th", {}, "Field"), el("th", {}, "Must read"), el("th", {}, "Last read"), el("th", {}, ""));
+  const body = rows.map(([k, v], i) => el("tr", { dataset: { labelField: k } },
+    el("td", {}, k + (notJudged.has(k) ? " (recorded, not judged)" : "")),
+    el("td", {}, el("input", { type: "text", value: v, disabled: dis, dataset: { key: "label." + k },
+      onchange: (e) => { const n = rows.map((r) => r.slice()); n[i][1] = e.target.value.trim(); save(n, "label field " + k); } })),
+    el("td", { class: "mono" }, read[k] === undefined ? "-" : String(read[k])),
+    el("td", {}, el("button", { class: "btn sm", disabled: dis,
+      onclick: () => save(rows.filter((_, j) => j !== i), "label field " + k + " removed") }, "Remove"))));
+  const free = LABEL_FIELDS.filter((k) => !rows.some(([x]) => x === k));
+  const pick = sel(free.map((k) => [k, k]), free[0] || "", { disabled: dis || !free.length });
+  const add = el("button", { class: "btn sm", disabled: dis || !free.length,
+    onclick: () => { const k = pick.value; if (k) save([...rows, [k, read[k] === undefined ? "" : String(read[k])]], "label field " + k + " added"); } },
+    "+ Add field");
+  return section("Label fields", null, el("div", { class: "pf-label-fields" },
+    el("div", { class: "pf-small" }, "What the label must read. Compare rule: capitals; spaces and - _ . / : ignored; " +
+      "O=0, I=1, B=8, S=5 count as the same. Date, lot and serial are read and recorded, never judged."),
+    el("table", { class: "pf-table" }, head, ...body), el("div", {}, pick, " ", add)));
+}
+
 function paramsSection(t, info, dis) {
+  if (t.type === "label.read") {
+    return el("div", {}, labelFieldsSection(t, dis), paramsSectionBase(t, info, dis));
+  }
+  return paramsSectionBase(t, info, dis);
+}
+
+function paramsSectionBase(t, info, dis) {
   const known = new Set((info.params || []).map((p) => p.name));
   const rows = (info.params || []).map((p) => withHelp(paramField(t, p, dis), "tool." + t.type, p.name));
   for (const k of Object.keys(t.params || {})) {

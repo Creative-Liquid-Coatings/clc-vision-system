@@ -500,6 +500,24 @@ class StatsCache:
                 "SELECT rv.id, gd.program, gd.revision, gd.tool, gd.key, tv.v FROM rv JOIN tv ON tv.id = rv.id "
                 "JOIN gd ON gd.g = tv.g WHERE tv.v IS NOT NULL AND " + where + " ORDER BY rv.id", params)
 
+    def label_texts(self, f: Filters) -> dict[int, str]:
+        """lane LABEL: result id -> what its label readers (label.read: values carry 'fields') read, ' | ' between
+        labels - the results CSV's label_text column. Read from the station database (text is not in the cache)."""
+        where, params = _where(f)
+        out: dict[int, str] = {}
+        with self._lock, self._connect(uri=True) as c:
+            c.execute("ATTACH DATABASE ? AS st", (self.store_path.resolve().as_uri() + "?mode=ro",))
+            try:
+                for rid, txt in c.execute(
+                        "SELECT rv.id, json_extract(t.value, '$.values.text') FROM rv JOIN st.results r ON r.id = rv.id "
+                        "JOIN json_each(r.json, '$.tools') t WHERE json_extract(t.value, '$.values.fields') IS NOT NULL "
+                        "AND " + where + " ORDER BY rv.id", params):
+                    if txt:
+                        out[int(rid)] = (out[int(rid)] + " | " if int(rid) in out else "") + str(txt)
+            finally:
+                c.execute("DETACH DATABASE st")
+        return out
+
     def options(self, f: Filters) -> dict[str, Any]:
         """Programs / revisions and cameras seen in the period (all flags), for the filter lists."""
         g = Filters(f.start, f.end, flag="all")
@@ -638,6 +656,16 @@ class GenericSource:
                 for k, v in (t.values or {}).items():
                     if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v):
                         yield r.inspection_id, r.program_number, r.program_revision, t.tool_id, str(k), float(v)
+
+    def label_texts(self, f: Filters) -> dict[int, str]:
+        """lane LABEL: result id -> the text its label readers (values with 'fields') read, ' | ' between labels."""
+        out: dict[int, str] = {}
+        for r in self._results(f):
+            texts = [str((t.values or {}).get("text")) for t in r.tools
+                     if (t.values or {}).get("fields") is not None and (t.values or {}).get("text")]
+            if texts:
+                out[int(r.inspection_id)] = " | ".join(texts)
+        return out
 
     def options(self, f: Filters) -> dict[str, Any]:
         results = self._results(Filters(f.start, f.end, flag="all"))

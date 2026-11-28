@@ -80,8 +80,10 @@ def results_csv(report: dict[str, Any], source: Any, f: Filters, cfg: ShiftConfi
         buf.truncate()
         return out
 
+    # lane LABEL: what the label readers read, as a last column (only when the period has label reads)
+    labels = source.label_texts(f) if hasattr(source, "label_texts") else {}
     w.writerow(["inspection_id", "time_local", "time_utc", "program", "revision", "judgement", "ok", "first_fail",
-                "reason_code", "cause", "cycle_ms", *[csv_cell(h) for h in heads]])
+                "reason_code", "cause", "cycle_ms", *[csv_cell(h) for h in heads], *(["label_text"] if labels else [])])
     yield "\ufeff" + flush()
     from ..model.status import TotalStatus
     values_iter = iter(source.values_by_result(f))
@@ -98,7 +100,7 @@ def results_csv(report: dict[str, Any], source: Any, f: Filters, cfg: ShiftConfi
         name = TotalStatus(r.total).name if r.total in TotalStatus._value2member_map_ else str(r.total)
         w.writerow([r.id, _local(r.ts, tz), r.ts, r.program, r.revision, name, int(r.total in (1, 7)),
                     csv_cell(r.first_fail or ""), "" if r.reason is None else r.reason, csv_cell(cause(r)),
-                    _num(r.cycle_ms, 1), *row_vals])
+                    _num(r.cycle_ms, 1), *row_vals, *([csv_cell(labels.get(r.id, ""))] if labels else [])])
         if i % 2000 == 1999:
             yield flush()
     yield flush()

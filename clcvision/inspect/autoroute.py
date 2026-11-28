@@ -488,6 +488,10 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
             note = "zoomed out so the run-time aim keeps the site in the picture"
         zoom = float(round(zoom))
         gets = [native.f(zoom) / x["depth_mm"] for x in g]
+        if g[0]["kind"] == "label" and min(gets) < 0.95 * max(x["need_px_per_mm"] for x in g):
+            note = (note + "; " if note else "") + (
+                f"the lens reaches {min(gets):.1f} px/mm, reading the print needs "
+                f"{max(x['need_px_per_mm'] for x in g):.1f}: the label's code is checked, its print only if readable")
         exact = native.units(*_mean_ae(g), zoom)
         shots.append({"id": f"shot_{i + 1:02d}", "sites": [x["id"] for x in g], "names": [x["name"] for x in g],
                       "kind": g[0]["kind"] if len({x["kind"] for x in g}) == 1 else "mixed",

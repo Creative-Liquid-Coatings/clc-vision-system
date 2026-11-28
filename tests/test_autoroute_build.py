@@ -81,7 +81,7 @@ def test_draft_program_shape(built):
     assert {"locator", "silhouette", "clip_1", "clip_2", "label"} <= ids
     assert {f"mount_hole_{i}" for i in range(1, 6)} <= ids
     assert prog.tool("locator").type == "locate.cad"
-    assert prog.tool("label").type in ("code.read", "code.find")
+    assert prog.tool("label").type in ("label.read", "code.read", "code.find")    # lane LABEL: label.read with OCR
     for c in aimed:                                   # the close-up was placed on the overview (aim error measured)
         assert rep["placements"][c.role]["response"] > 0.3
 
