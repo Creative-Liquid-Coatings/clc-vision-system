@@ -37,6 +37,7 @@ export const PLAIN = {
   "code.read": "Reads a 1-D / 2-D code and checks its text.",
   "code.summary": "Lists every code on the part and counts them.",
   "text.read": "Reads printed text (OCR), e.g. a date.",
+  "label.read": "Reads a part label (print + code) and checks part number, hand and colour name.",
   "color.paint": "Names the paint colour.",
   "color.id": "Which taught colour is this?",
   "color.area": "How much of the area has the reference colour.",

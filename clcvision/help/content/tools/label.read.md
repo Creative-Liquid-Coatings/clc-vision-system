@@ -65,7 +65,7 @@ tip: Letter height the print is enlarged to before it is read.
 
 ### min_letter_px
 tip: Smallest printed letter height (in the picture) that is read; smaller print is 'not readable: zoom in'.
-- Measured on the station: 15 px letters read every line, 10-12 px misread, under 10 px nothing. The builder plans 18 px.
+- Measured on the station: 15 px letters read every judged field, 10-12 px misread the part number or colour, 8 px read only the hand, 6 px nothing. The builder plans 18 px and only judges fields that read the same on every good round.
 - Lowering it does not make small print readable; zoom in instead.
 
 ### min_label_px

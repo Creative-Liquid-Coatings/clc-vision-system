@@ -94,11 +94,6 @@ def test_route_covers_every_site_with_enough_detail(rh):
     assert [s["order"] for s in plan["shots"]] == list(range(1, len(plan["shots"]) + 1))
     assert plan["estimate_s"] <= plan["naive_order_s"] + 1e-6
     for shot in plan["shots"]:
-        # lane LABEL: the label is planned for READABLE print (18 px letters); this simulated 1280 px camera cannot
-        # zoom that far, so its label shot goes to the longest zoom and says why
-        if shot["kind"] == "label" and not shot["detail_ok"]:
-            assert shot["zoom"] == 16384 and "reading the print needs" in shot["aim_note"], shot
-            continue
         assert shot["detail_ok"], shot
         assert shot["px_per_mm"] >= 0.95 * shot["need_px_per_mm"]
         for x, y in shot["site_px"].values():                         # predicted inside the close-up

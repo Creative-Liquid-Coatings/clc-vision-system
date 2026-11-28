@@ -140,7 +140,8 @@ def test_zoom_need_plan_advice_and_merge():
     need = zoomread.feature_need(pm, pm["features"][0])
     assert need["kind"] == "code" and need["now_px"] == 2.0 and need["factor"] == 2.0 and not need["readable_now"]
     lab = zoomread.feature_need(pm, pm["features"][1])
-    assert lab["kind"] == "text" and lab["now_px"] == 1.0 and lab["factor"] == 4.0       # 7 px letters: 1 px strokes
+    # lane LABEL: label.read needs 18 px letters (live close-ups 2026-11-28): 7 px letters -> 2.57x
+    assert lab["kind"] == "text" and lab["now_px"] == 7.0 and lab["factor"] == 2.57
     plan = zoomread.plan_ptz_zoom(_Zoom(), 0.0, need["factor"], 40.0, 1920)
     assert plan["enough"] and 2.0 <= plan["factor"] <= 2.4 and plan["limited_by"] is None
     far = zoomread.plan_ptz_zoom(_Zoom(), 0.0, 30.0, 40.0, 1920)
@@ -148,7 +149,7 @@ def test_zoom_need_plan_advice_and_merge():
     big = zoomread.plan_ptz_zoom(_Zoom(), 0.0, 4.0, 600.0, 1920)
     assert big["limited_by"] == "fit" and big["factor"] < 4.0
     adv = zoomread.fixed_advice(lab)
-    assert "4.0x closer" in adv and "12 mm -> 48 mm" in adv
+    assert "2.6x closer" in adv and "12 mm -> 31 mm" in adv
     reading = {"codes": [{"content": "PT01356769|7", "format": "DataMatrix", "module_px": 4.6}], "texts": [],
                "part_numbers": ["PT01356769"], "read": True, "text": "PT01356769|7"}
     zoomread.merge_reading(pm, "F001", reading, {"capture_id": "c2", "factor": 2.2, "zoom": 6300})

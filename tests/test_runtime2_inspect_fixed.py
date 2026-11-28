@@ -175,20 +175,20 @@ def test_label_text_is_read_taught_and_checked(seen):
     good = _print_label(seen["over"], seen["label"], ("RH", RH))
     b = _build(seen, good, 0.35, text_reader=True)            # 0.35: the label has enough detail here too
     prog, rep = b["prog"], b["rep"]
-    t = prog.tool("label_text")
-    assert t is not None and t.type == "text.read" and t.camera_role == "main" and t.fixture == "locator", \
+    # lane LABEL: one label.read reads the print (and a code) and judges the fields taught from the good part
+    t = prog.tool("label")
+    assert t is not None and t.type == "label.read" and t.camera_role == "main" and t.fixture == "locator", \
         (rep["dropped"], rep["notes"])
-    # taught from what was read: the part number when it reads, else the hand word (the small second line of this
+    # taught from what was read: the hand word always, the part number when it reads (the small second line of this
     # picture is at the reader's limit)
-    assert t.params["pattern"] == "regex", t.params
-    assert RH in t.params["expected_regex"] or "RH" in t.params["expected_regex"], t.params
+    assert "hand=RH" in t.params["expected"], t.params
     assert rep["verification"]["ok"], rep["verification"]
     assert any("RH" in x for x in rep["label_texts"]), rep["label_texts"]
     assert rep["hand_check"]["agrees"] is True and rep["hand_check"]["says"] == RH, rep["hand_check"]
     # the other hand's label on the same part: the text check fails
     wrong = _print_label(seen["over"], seen["label"], ("LH", LH))
     v = auto_build.verify(prog, {"main": wrong})
-    assert v["tools"]["label_text"]["status"] != "OK" and v["total"] != "OK", v
+    assert v["tools"]["label"]["status"] != "OK" and v["total"] != "OK", v
     # the label text read is identify evidence: the other hand's label is reported as disagreeing
     chk = auto_build.hand_check(seen["ident"], [LH], {RH: "RH", LH: "LH"})
     assert chk["agrees"] is False and "check the part" in chk["text"]

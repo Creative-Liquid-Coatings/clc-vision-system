@@ -2,8 +2,9 @@
 
 1. Find the paper label in the ROI (text.find_labels: bright paper on a darker part); the largest one is read.
 2. Measure the printed letters (dark connected parts of letter shape, median height = letter_px). Print below
-   min_letter_px cannot be read reliably (measured on the live HD Camera close-ups 2026-11-28: 15 px letters read
-   every line, 10 px letters mostly misread, 6 px nothing): the label is then 'not readable', with the zoom advice.
+   min_letter_px (8 px) is not read at all: 'not readable', with the zoom advice. Measured on the live HD Camera
+   close-ups 2026-11-28: 15 px letters read every judged field, 10-12 px misread the part number or colour, 8 px read
+   only the hand, 6 px nothing - the builder plans 18 px and teaches only fields that read the same on every round.
 3. Upscale so letters are about char_height_px tall (Tesseract's sweet spot), read two print sizes in ONE Tesseract
    call (block of text, psm 6); only when an expected field is still missing, one more call in sparse mode (psm 11).
    Upside down: when the first read gives no field, the label is read once more turned 180 degrees.
@@ -200,7 +201,7 @@ class LabelRead(BaseTool):
                   "on the good part; built-in words (BLACK, WHITE, SILVER, ...) are known already"),
         ParamSpec("char_height_px", "float", 30.0, "Letter height the print is scaled to before OCR", "px",
                   minimum=16.0, maximum=60.0),
-        ParamSpec("min_letter_px", "float", 12.0, "Smallest printed letter height (in the picture) that is read; "
+        ParamSpec("min_letter_px", "float", 8.0, "Smallest printed letter height (in the picture) that is read; "
                   "smaller print is 'not readable: zoom in'", "px", minimum=6.0, maximum=40.0),
         ParamSpec("min_label_px", "float", 40.0, "Smallest label width (short side) searched for", "px", minimum=8.0),
         ParamSpec("psm", "int", 6, "Tesseract page mode of the main read (6 = block of text)", minimum=3, maximum=13),

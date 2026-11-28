@@ -47,13 +47,15 @@ NOT_COLOUR = {"PROD", "DATE", "ITEM", "TOOL", "SERIAL", "LOT", "MFG", "INDICATOR
 _CANON = str.maketrans({"O": "0", "Q": "0", "I": "1", "|": "1", "B": "8", "S": "5"})
 _SEP = re.compile(r"[\s\-_./:]+")
 
+_B = r"(?<![A-Z0-9])"            # a key word starts a word (no 'TOOL' inside 'PTO01...')
 _KEYS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("prod_date", re.compile(r"(?:PR[O0]D(?:UCTI[O0]N)?\.?\s*|MFG\.?\s*)?DA[T7]E\s*[:#;.]?\s*([0-9OISB][0-9OISB/\-.]{3,11})")),
-    ("serial", re.compile(r"SER[I1L|]A[L1I|]?\s*(?:N[O0]\.?|#|NUMBER)?\s*[:#;.]?\s*([A-Z0-9]{3,})")),
-    ("lot", re.compile(r"(?<![A-Z])L[O0]T\s*(?:N[O0]\.?|#)?\s*[:#;.]?\s*([A-Z0-9][A-Z0-9\-]{1,})")),
-    ("tool", re.compile(r"T[O0][O0][L1I|!]\s*(?:N[O0]\.?|#)?\s*[:#;.]?\s*([A-Z0-9][A-Z0-9\-.]{2,})")),
-    ("mfg", re.compile(r"MFG\s*[I1L]ND[I1L]?\w*\s*[:#;.=]?\s*([A-Z0-9])(?![A-Z0-9])")),
-    ("part_number", re.compile(r"(?:[I1L]TEM|PART\s*(?:N[O0]\.?|NUMBER|#)?|P/?N)\s*#?\s*[:#;.]?\s*"
+    ("prod_date", re.compile(_B + r"(?:PR[O0]D(?:UCTI[O0]N)?\.?\s*|MFG\.?\s*)?DA[T7]E\s*[:#;.]?\s*"
+                             r"([0-9OISB][0-9OISB/\-.]{3,11})")),
+    ("serial", re.compile(_B + r"SER[I1L|]A[L1I|]?\s*(?:N[O0]\.?|#|NUMBER)?\s*[:#;.]?\s*([A-Z0-9]{3,})")),
+    ("lot", re.compile(_B + r"L[O0]T(?![A-Z])\s*(?:N[O0]\.?|#)?\s*[:#;.]?\s*([A-Z0-9][A-Z0-9\-]{1,})")),
+    ("tool", re.compile(_B + r"T[O0][O0][L1I|!](?![A-Z0-9])\s*(?:N[O0]\.?|#)?\s*[:#;.]?\s*([A-Z0-9][A-Z0-9\-.]{2,})")),
+    ("mfg", re.compile(_B + r"MFG\s*[I1L]ND[I1L]?\w*\s*[:#;.=]?\s*([A-Z0-9])(?![A-Z0-9])")),
+    ("part_number", re.compile(_B + r"(?:[I1L]TEM|PART\s*(?:N[O0]\.?|NUMBER|#)?|P/?N)(?![A-Z])\s*#?\s*[:#;.]?\s*"
                                r"([A-Z0-9][A-Z0-9\-_.]{5,})")),
 )
 _PN_TOKEN = re.compile(r"(?<![A-Z0-9])([A-Z]{1,3}[0-9OISB]{6,}[A-Z0-9\-_.]*)(?![A-Z0-9])")
@@ -100,7 +102,7 @@ def parse_lines(lines: list[str]) -> dict[str, str]:
                     out["colour_name"] = " ".join(rest[:2] if two else rest[:1])
     if "part_number" not in out:
         for ln in up:
-            m = _PN_TOKEN.search(ln.replace(" ", "") if len(ln) < 24 else ln)
+            m = _PN_TOKEN.search(ln)
             if m and sum(ch.isdigit() for ch in canon(m.group(1))) >= 6:
                 out["part_number"] = _clean(m.group(1))
                 break

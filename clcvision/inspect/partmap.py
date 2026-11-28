@@ -293,11 +293,11 @@ LABEL_MIN_SHORT_PX = 60.0       # a label smaller than this cannot carry readabl
 def read_label_fields(scene: Scene) -> list[dict[str, Any]]:
     """lane LABEL: every label big enough is read the way the program's label.read reads it (print + code, fields),
     so the scan and the program agree. Writes details.fields / details.label_lines / details.letter_px into the label
-    features and returns nothing (the labels are already features). Print below label.read's 12 px letters is left:
+    features and returns nothing (the labels are already features). Print below label.read's 8 px letters is left:
     details.letter_px then says how small it is (Zoom in and read plans 18 px)."""
     from ..tools.labelread import read_label
     params = {"min_label_px": 40.0, "read_code": True, "formats": ["DataMatrix", "QRCode", "Code128"],
-              "min_letter_px": 12.0, "char_height_px": 30.0, "timeout_s": 8.0, "psm": 6, "expected": [],
+              "min_letter_px": 8.0, "char_height_px": 30.0, "timeout_s": 8.0, "psm": 6, "expected": [],
               "not_judged": []}
     for lab in scene.labels:
         size = lab.get("size_px") or [0, 0]

@@ -356,11 +356,14 @@ def plan_sites(ident: dict[str, Any], model: CadModel, *, label: dict[str, Any] 
         if z <= 0:
             z = float(np.median(r.depth[r.depth > 0])) if (r.depth > 0).any() else float(pose.tvec[2])
         ppm = pose.f / max(z, 1e-6)
-        need, letter = label_need(label.get("size_px"), ppm, factor)
+        read, letter = label_need(label.get("size_px"), ppm, factor)
+        # need_px_per_mm: what the label check needs at all (found, its code read) - a fixed camera keeps the label
+        # check when it has this much; read_px_per_mm: what reading the PRINT needs - a PTZ camera zooms for it
         out.append({"id": "label", "kind": "label", "name": "Label", "check": CHECK["label"], "x": round(x, 2),
                     "y": round(y, 2), "depth_mm": round(z, 1), "radius_mm": float(label.get("radius_mm") or 35.0),
                     "point_mm": None, "px_per_mm": round(ppm, 3),
-                    "need_px_per_mm": round(need, 2), "letter_mm": round(letter, 2), "visible": True, "enabled": True,
+                    "need_px_per_mm": round(NEED_PX_PER_MM["label"] * factor, 2), "read_px_per_mm": round(read, 2),
+                    "letter_mm": round(letter, 2), "visible": True, "enabled": True,
                     "why_off": "", "source": label.get("source") or "clicked"})
     return out
 
@@ -450,7 +453,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
     for s in on:
         az, el = over_view.to_angles(s["x"], s["y"])
         s["_ae"] = (float(az), float(el))
-        need_f = s["need_px_per_mm"] * s["depth_mm"]
+        need_f = max(s["need_px_per_mm"], s.get("read_px_per_mm") or 0.0) * s["depth_mm"]
         z = native.zoom_for_ppd(need_f * RAD)
         s["_zoom"] = float(min(max(z, zlo), zhi))
     groups: list[list[dict[str, Any]]] = []
@@ -488,10 +491,11 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
             note = "zoomed out so the run-time aim keeps the site in the picture"
         zoom = float(round(zoom))
         gets = [native.f(zoom) / x["depth_mm"] for x in g]
-        if g[0]["kind"] == "label" and min(gets) < 0.95 * max(x["need_px_per_mm"] for x in g):
+        read_need = max((x.get("read_px_per_mm") or 0.0) for x in g)
+        if g[0]["kind"] == "label" and read_need and min(gets) < 0.95 * read_need:
             note = (note + "; " if note else "") + (
-                f"the lens reaches {min(gets):.1f} px/mm, reading the print needs "
-                f"{max(x['need_px_per_mm'] for x in g):.1f}: the label's code is checked, its print only if readable")
+                f"the lens reaches {min(gets):.1f} px/mm, reading the print needs {read_need:.1f}: the label's "
+                "code is checked, its print only if readable")
         exact = native.units(*_mean_ae(g), zoom)
         shots.append({"id": f"shot_{i + 1:02d}", "sites": [x["id"] for x in g], "names": [x["name"] for x in g],
                       "kind": g[0]["kind"] if len({x["kind"] for x in g}) == 1 else "mixed",
@@ -500,6 +504,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
                       "site_px": {x["id"]: [round(p[0], 1), round(p[1], 1)] for x, p in zip(g, pos, strict=True)},
                       "px_per_mm": round(float(min(gets)), 3), "hfov_deg": round(native.hfov(zoom), 2),
                       "need_px_per_mm": max(x["need_px_per_mm"] for x in g),
+                      "read_px_per_mm": max((x.get("read_px_per_mm") or 0.0) for x in g) or None,
                       "detail_ok": bool(min(gets) >= 0.95 * max(x["need_px_per_mm"] for x in g)),
                       "aim_note": note})
     for s in on:
