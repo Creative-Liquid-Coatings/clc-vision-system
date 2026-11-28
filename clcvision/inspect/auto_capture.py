@@ -17,6 +17,106 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
+# lane LABEL (2026-11-28, live HD Camera at zoom 15068 on the label): after a long zoom the autofocus needs 0.6-1.2 s.
+# The first frame after the move had sharpness 513 (focus read-back 2554), the settled ones 16 500-18 200 (focus
+# 2243-2268). The old "two frames agree in sharpness" test passes on two equally blurred frames (58.8 / 58.8 in the
+# failed build at 14:43), so the close-up and the focus learned for run time (4078: sharpness 53, nothing readable)
+# were taken while the autofocus was still hunting. settle_autofocus waits until the focus read-back has stopped and
+# no sharper frame came for AF_STILL_S, at most AF_PATIENCE_S, and keeps the sharpest frame and its focus.
+AF_PATIENCE_S = 3.0        # longest extra wait for the autofocus after the move
+AF_STILL_S = 0.5           # focus read-back unchanged and no sharper frame for this long: the autofocus has settled
+AF_MIN_GRABS = 3
+AF_KEEP_LAST = 0.9         # the newest frame is kept when it is at least this sharp vs the sharpest seen
+# A label close-up must show printed letters (labelread.letter_height): when it does not after the autofocus, a manual
+# focus sweep (coarse +-LABEL_SWEEP_SPAN in LABEL_SWEEP_STEPS, then +-200 in 5) looks for the sharp focus.
+LABEL_MIN_LETTER_PX = 8.0
+LABEL_SWEEP_SPAN = 2400.0
+LABEL_SWEEP_STEPS = 9
+
+
+def _sharp(img: np.ndarray) -> float:
+    from ..ptz.control import sharpness
+    return float(sharpness(img))
+
+
+def settle_autofocus(ptz: Any, frame: Any, sharp: float, *, patience_s: float = AF_PATIENCE_S,
+                     still_s: float = AF_STILL_S) -> tuple[Any, float, Any, dict[str, Any]]:
+    """(frame, sharpness, focus, info) once the camera's autofocus has settled (see AF_* above)."""
+    clock = getattr(ptz, "_clock", None)
+    clock = clock if callable(clock) else time.perf_counter
+    t0 = clock()
+    focus = ptz.pose().get("focus")
+    best = (frame, float(sharp), focus)
+    last = (frame, float(sharp), focus)
+    t_focus = t_best = t0
+    grabs = 0
+    while clock() - t0 < patience_s:
+        nxt = ptz.grab()
+        s = _sharp(nxt.image)
+        f = ptz.pose().get("focus")
+        now = clock()
+        grabs += 1
+        if f != last[2]:
+            t_focus = now
+        last = (nxt, s, f)
+        if s > best[1] * 1.02:
+            best, t_best = (nxt, s, f), now
+        if grabs >= AF_MIN_GRABS and now - t_focus >= still_s and now - t_best >= still_s:
+            break
+    keep = last if last[1] >= AF_KEEP_LAST * best[1] else best
+    return keep[0], keep[1], keep[2], {"af_wait_ms": round((clock() - t0) * 1000.0, 1), "af_grabs": grabs,
+                                       "af_best": round(best[1], 2), "af_first": round(float(sharp), 2)}
+
+
+def label_letters(img: np.ndarray) -> float | None:
+    """Height (px) of the printed letters of the largest label in a close-up, None when no label / no letters."""
+    import cv2
+
+    from ..tools.labelread import letter_height
+    from ..tools.text import find_labels, upright
+    g = img if img.ndim == 2 else cv2.cvtColor(img[..., :3], cv2.COLOR_BGR2GRAY)
+    if g.dtype != np.uint8:
+        g = cv2.convertScaleAbs(g, alpha=255.0 / max(1.0, float(g.max())))
+    regs = [r for r in find_labels(g, 40.0, 4) if r.length <= 4.5 * max(r.width, 1.0)]
+    if not regs:
+        return None
+    reg = max(regs, key=lambda r: r.length * r.width)
+    lp, _n = letter_height(upright(g, reg, 0, 2.0))
+    return lp
+
+
+def label_readable(img: np.ndarray) -> tuple[bool, float | None, str]:
+    """(readable, letter px, what was read): the label's code decodes or a field of its print reads (label.read's
+    reader). Live 2026-11-28: a frame still blurred by the autofocus measured '8 px letters' but read nothing; the
+    sharp ones read the code and part number, hand and colour name."""
+    import cv2
+
+    from ..tools import labelfields as lf
+    from ..tools.labelread import read_label
+    g = img if img.ndim == 2 else cv2.cvtColor(img[..., :3], cv2.COLOR_BGR2GRAY)
+    if g.dtype != np.uint8:
+        return False, None, ""
+    seen = read_label(g, {"min_label_px": 40.0, "read_code": True, "formats": ["DataMatrix", "QRCode", "Code128"],
+                          "min_letter_px": LABEL_MIN_LETTER_PX, "char_height_px": 30.0, "timeout_s": 8.0, "psm": 6,
+                          "expected": [], "not_judged": list(lf.VARYING)})
+    vals = {k: v[0] for k, v in (seen.get("values") or {}).items() if v}
+    what = ", ".join(f"{k} {v}" for k, v in vals.items() if not k.startswith("code_"))[:160]
+    return bool(vals), seen.get("letter_px"), what
+
+
+def label_refocus(ptz: Any, fval: Any, fr: dict[str, Any]) -> tuple[Any, float, Any, list[Any], float | None]:
+    """Manual focus sweep for a label close-up without readable letters: coarse around fval, then fine round the
+    sharpest step (focus_bracket: always approached from above). Returns (frame, sharpness, focus, curve, letters)."""
+    lo, hi = float(fr.get("min", 0.0)), float(fr.get("max", 16383.0))
+    centre = float(fval) if fval is not None else float(fr.get("default") or (lo + hi) / 2.0)
+    span = min(LABEL_SWEEP_SPAN, (hi - lo) / 2.0)
+    centre = min(max(centre, lo + span), hi - span)
+    frame, sharp, focus, curve = ptz.focus_bracket(centre, span, LABEL_SWEEP_STEPS, overshoot=300.0)
+    frame2, sharp2, focus2, curve2 = ptz.focus_bracket(float(focus), 200.0, 5, overshoot=300.0)
+    if sharp2 >= sharp:
+        frame, sharp, focus = frame2, sharp2, focus2
+    return frame, sharp, focus, list(curve) + list(curve2), label_readable(np.ascontiguousarray(frame.image))
+
 
 def capture_shots(ptz: Any, plan: dict[str, Any], *, check: Callable[[], None] | None = None,
                   on_shot: Callable[[dict[str, Any], np.ndarray, dict[str, Any]], None] | None = None,
@@ -40,22 +140,40 @@ def capture_shots(ptz: Any, plan: dict[str, Any], *, check: Callable[[], None] |
             mv = ptz.move(pan=shot["pan"], tilt=shot["tilt"], zoom=shot["zoom"], wait=True, timeout_s=timeout_s)
             t_move = (time.perf_counter() - t0) * 1000.0
             curve: list[Any] = []
+            af_info: dict[str, Any] = {}
             if focus == "bracket" and fr:
                 centre = float(ptz.pose().get("focus") or fr.get("default") or 0.0)
                 frame, sharp, fval, curve = ptz.focus_bracket(centre, 400.0, 5, overshoot=300.0)
             elif focus != "none" and has_af:
                 frame, sharp = ptz.autofocus_frame()
-                fval = ptz.pose().get("focus")
+                frame, sharp, fval, af_info = settle_autofocus(ptz, frame, sharp)
             else:
                 frame = mv.frame if mv.frame is not None else ptz.grab()
                 sharp, fval = float("nan"), ptz.pose().get("focus")
             img = np.ascontiguousarray(frame.image)
+            label_info: dict[str, Any] = {}
+            if (shot.get("kind") == "label" or "label" in (shot.get("sites") or [])) and focus != "none":
+                # lane LABEL: the label close-up must show readable letters; else sweep the focus by hand
+                ok, lp, what = label_readable(img)
+                label_info = {"readable": ok, "letters_px": lp, "read": what, "refocused": False}
+                if not ok and fr:
+                    f2, s2, v2, c2, (ok2, lp2, what2) = label_refocus(ptz, fval, fr)
+                    label_info.update({"refocused": True, "focus_before": fval, "letters_px_before": lp,
+                                       "sharpness_before": None if math.isnan(sharp) else round(float(sharp), 2)})
+                    if ok2 or s2 > (0.0 if math.isnan(sharp) else sharp):
+                        frame, sharp, fval, curve = f2, s2, v2, curve + c2
+                        img = np.ascontiguousarray(frame.image)
+                        label_info.update({"readable": ok2, "letters_px": lp2, "read": what2})
             pose = ptz.pose()
             info = {"id": shot["id"], "order": shot.get("order", i + 1), "pose": pose, "settled": bool(mv.settled),
                     "settle_ms": round(float(mv.settle_ms), 1), "move_ms": round(t_move, 1),
                     "focus": fval, "sharpness": None if math.isnan(sharp) else round(float(sharp), 2),
                     "focus_curve": curve, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
                     "frame_meta": dict(getattr(frame, "meta", {}) or {})}
+            if af_info:
+                info["autofocus"] = af_info
+            if label_info:
+                info["label"] = label_info
             if on_shot is not None:
                 on_shot(shot, img, info)
             out.append({**info, "image": img})

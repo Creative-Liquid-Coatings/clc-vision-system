@@ -46,7 +46,7 @@ from ..model.program import (
 from ..model.status import ToolStatus, TotalStatus
 from ..scan.build import merge_resources
 from ..tools.options import with_new_program_options
-from .auto_label import clip_summary, label_fallback, label_tool_spec, teach_label
+from .auto_label import clip_summary, label_fallback, label_in_closeup, label_tool_spec, teach_label
 from .autoprogram import code_pattern
 
 
@@ -430,6 +430,14 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
             placements[sid] = pl
             if pl["response"] >= 0.12 and abs(pl["dx"]) < 0.4 * sw and abs(pl["dy"]) < 0.4 * sh:
                 shift = (pl["dx"], pl["dy"])
+            elif set(shot["sites"]) == {"label"} and (lab := label_in_closeup(img)) is not None:
+                # lane LABEL: at reading zoom (10x the overview) the overview has nothing left to match; the label
+                # close-up is placed on the label found in it (the label tool searches its ROI anyway)
+                spx0 = shot["site_px"].get("label") or [cxp, cyp]
+                shift = (lab[0] - float(spx0[0]), lab[1] - float(spx0[1]))
+                pl["label_found"] = [round(lab[0], 1), round(lab[1], 1)]
+                notes.append(f"{sid}: placed on the label found in the close-up at ({lab[0]:.0f}, {lab[1]:.0f}) px "
+                             f"(the overview match does not work at {pl.get('zoom_ratio', 0):.0f}x zoom).")
             else:
                 notes.append(f"{sid}: the close-up could not be matched with the overview (match {pl['response']:.2f}); "
                              "sites are placed where the camera model says.")

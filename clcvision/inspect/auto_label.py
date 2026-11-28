@@ -26,6 +26,22 @@ from .autoprogram import code_pattern
 TEACH_FIELDS = ("part_number", "hand", "colour_name")
 
 
+def label_in_closeup(img: Any) -> tuple[float, float] | None:
+    """Centre (px) of the largest label in a close-up, None when there is none."""
+    import cv2
+    import numpy as np
+
+    from ..tools.text import find_labels
+    g = img if img.ndim == 2 else cv2.cvtColor(img[..., :3], cv2.COLOR_BGR2GRAY)
+    if g.dtype != np.uint8:
+        return None
+    regs = [r for r in find_labels(g, 40.0, 4) if r.length <= 4.5 * max(r.width, 1.0)]
+    if not regs:
+        return None
+    r = max(regs, key=lambda r: r.length * r.width)
+    return float(r.cx), float(r.cy)
+
+
 def label_tool_spec(prog: Program, role: str, fixture: str | None, roi: ROISpec) -> ToolSpec:
     """The label site's label.read (expected fields empty until teach_label)."""
     return ToolSpec(
