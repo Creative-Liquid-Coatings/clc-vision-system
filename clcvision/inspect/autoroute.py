@@ -43,6 +43,27 @@ RAD = math.pi / 180.0
 NEED_PX_PER_MM = {"clip": 4.0, "hole": 3.0, "label": 6.0}
 DETAIL = {"quick": 0.6, "normal": 1.0, "fine": 1.5}
 CHECK = {"clip": "Clip present and seated", "hole": "Hole open", "label": "Label present and readable"}
+# lane LABEL (2026-11-28): the label close-up is planned so its PRINT can be read, not just found. Live HD Camera label
+# close-ups at 7 zooms: letters 15 px tall read part number, hand and colour name 3/3, 20 px every field 3/3, 10-12 px
+# misread, 6-8 px nothing. Plan 18 px letters. The letter height is not visible on the overview (2-3 px): it is taken
+# as LETTER_SHARE of the label's short side (live label: 1.28 mm letters on a 26.5 mm label), else LETTER_MM.
+LETTER_PX = 18.0
+LETTER_SHARE = 0.048
+LETTER_MM = 1.3
+
+
+def label_need(size_px: Any, px_per_mm: float, factor: float = 1.0) -> tuple[float, float]:
+    """(need px/mm, letter mm) of a label close-up whose print must be read: LETTER_PX letters, the letter height from
+    the label's size on the overview (size_px [w, h] at px_per_mm) or LETTER_MM. Detail 'quick' does not lower it
+    (smaller print is not readable); 'fine' raises it."""
+    letter = LETTER_MM
+    try:
+        short = min(float(size_px[0]), float(size_px[1])) / max(float(px_per_mm), 1e-6)
+        if short > 0:
+            letter = float(min(max(LETTER_SHARE * short, 0.9), 4.0))
+    except (TypeError, ValueError, IndexError):
+        pass
+    return max(NEED_PX_PER_MM["label"], LETTER_PX / letter) * max(1.0, factor), letter
 FIT_FRACTION = 0.70          # sites of one shot must lie inside this central part of the zoomed picture
 FOCUS_MS = {"auto": 900.0, "bracket": 1800.0, "none": 150.0}
 GRAB_MS = 120.0
@@ -334,10 +355,12 @@ def plan_sites(ident: dict[str, Any], model: CadModel, *, label: dict[str, Any] 
         z = float(r.depth[min(max(sy, 0), r.depth.shape[0] - 1), min(max(sx, 0), r.depth.shape[1] - 1)])
         if z <= 0:
             z = float(np.median(r.depth[r.depth > 0])) if (r.depth > 0).any() else float(pose.tvec[2])
+        ppm = pose.f / max(z, 1e-6)
+        need, letter = label_need(label.get("size_px"), ppm, factor)
         out.append({"id": "label", "kind": "label", "name": "Label", "check": CHECK["label"], "x": round(x, 2),
                     "y": round(y, 2), "depth_mm": round(z, 1), "radius_mm": float(label.get("radius_mm") or 35.0),
-                    "point_mm": None, "px_per_mm": round(pose.f / max(z, 1e-6), 3),
-                    "need_px_per_mm": round(NEED_PX_PER_MM["label"] * factor, 2), "visible": True, "enabled": True,
+                    "point_mm": None, "px_per_mm": round(ppm, 3),
+                    "need_px_per_mm": round(need, 2), "letter_mm": round(letter, 2), "visible": True, "enabled": True,
                     "why_off": "", "source": label.get("source") or "clicked"})
     return out
 
@@ -652,4 +675,4 @@ def label_from_partmap(pm: dict[str, Any] | None, outline: list[list[float]] | N
     f = max(feats, key=lambda f: (f.get("type") == "label", has_code(f), f.get("confidence", 0),
                                   f["size_px"][0] * f["size_px"][1]))
     return {"x": f["center"][0], "y": f["center"][1], "source": f"part map {f['id']}",
-            "content": f.get("content")}
+            "content": f.get("content"), "size_px": f.get("size_px") if f.get("type") == "label" else None}

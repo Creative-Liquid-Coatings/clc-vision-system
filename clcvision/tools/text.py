@@ -1164,3 +1164,6 @@ class TextRead(BaseTool):
             if oldest is not None and age > oldest:
                 raise ToolFailure(ToolStatus.NG, R_DATE_RANGE, f"the date {pick.parsed['date']} is {age} days old "
                                   f"(at most {oldest:g} allowed)")
+
+
+from . import labelread as _labelread  # noqa: E402,F401 - registers label.read (lane LABEL)

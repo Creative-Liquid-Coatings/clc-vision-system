@@ -157,3 +157,63 @@ class ColorArea(BaseTool):
         out.set("area_px", count)
         out.set("area_pct", 100.0 * count / region.pixels)
         out.set("area_mm2", count / ctx.px_per_mm ** 2)
+
+
+# ------------------------------------------------------------------------------------- label colour cross-check
+# (lane LABEL, 2026-11-28) label.read compares the colour NAME printed on a label (e.g. MIDNIGHT) with the paint the
+# station measured (a color.id / color.paint result's L*, a*, b*). Only the colour family is compared: the camera's
+# light makes a black part read L* 20-30 with a warm cast (a* 10-26), which must still count as black.
+FAMILY_OF_NAME = {
+    "MIDNIGHT": "black", "BLACK": "black", "ONYX": "black", "OBSIDIAN": "black", "JET": "black", "NOIR": "black",
+    "WHITE": "white", "GLACIER": "white", "PEARL": "white", "SNOW": "white", "ARCTIC": "white", "IVORY": "white",
+    "GREY": "grey", "GRAY": "grey", "SILVER": "grey", "GRAPHITE": "grey", "SLATE": "grey", "CHARCOAL": "grey",
+    "RED": "red", "BLUE": "blue", "GREEN": "green", "YELLOW": "yellow", "ORANGE": "orange", "BROWN": "brown",
+    "BEIGE": "beige", "TAN": "beige", "BRONZE": "brown", "GOLD": "yellow", "PURPLE": "purple",
+}
+FAMILY_NEIGHBOURS = {frozenset(("black", "grey")), frozenset(("grey", "white")), frozenset(("brown", "orange")),
+                     frozenset(("red", "orange")), frozenset(("beige", "white")), frozenset(("beige", "brown"))}
+
+
+def colour_family(L: float, a: float, b: float) -> str:
+    """Colour family of a measured L*a*b* colour: black, grey, white or a hue family (red, orange, yellow, green,
+    blue, purple, brown, beige). Dark colours with a moderate cast count as black (the station's warm light)."""
+    import math
+    c = math.hypot(a, b)
+    if L < 36 and c < 30:
+        return "black"
+    if L > 72 and c < 25:
+        return "white"
+    if c < 14:
+        return "grey" if L <= 72 else "white"
+    h = (math.degrees(math.atan2(b, a)) + 360.0) % 360.0
+    if h < 30 or h >= 345:
+        return "red"
+    if h < 70:
+        return "brown" if L < 45 else ("beige" if c < 30 and L > 60 else "orange")
+    if h < 105:
+        return "yellow"
+    if h < 200:
+        return "green"
+    if h < 290:
+        return "blue"
+    return "purple"
+
+
+def name_family(name: str | None, learned: dict[str, str] | None = None) -> str | None:
+    """Family a printed colour name stands for: the program's taught pairs first (e.g. MIDNIGHT=black), then the
+    built-in words; None when the name is not known (the cross-check is then left out, not failed)."""
+    if not name:
+        return None
+    up = " ".join(str(name).upper().split())
+    for k, v in (learned or {}).items():
+        if " ".join(str(k).upper().split()) == up:
+            return str(v).strip().lower() or None
+    for word in up.split():
+        if word in FAMILY_OF_NAME:
+            return FAMILY_OF_NAME[word]
+    return None
+
+
+def families_agree(said: str, measured: str) -> bool:
+    """Same family, or neighbours a camera can confuse (black/grey, grey/white, ...)."""
+    return said == measured or frozenset((said, measured)) in FAMILY_NEIGHBOURS

@@ -46,6 +46,7 @@ from ..model.program import (
 from ..model.status import ToolStatus, TotalStatus
 from ..scan.build import merge_resources
 from ..tools.options import with_new_program_options
+from .auto_label import clip_summary, label_fallback, label_tool_spec, teach_label
 from .autoprogram import code_pattern
 
 
@@ -480,8 +481,10 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                 row.update({"tool": site_id, "inside_grey": round(gi, 1), "ring_grey": round(gr, 1), "mode": mode})
             else:
                 side_w, side_h = 110.0 * sppm, 70.0 * sppm
-                roi = ROISpec(shape="rect", cx=rel[0], cy=rel[1], w=round(min(side_w, sw), 1),
-                              h=round(min(side_h, sh), 1))
+                # lane LABEL: at reading zoom the label fills much of the picture; keep the ROI inside it (the
+                # common ROI rule wants 90 % inside, and the aim scatters by a few % of the picture)
+                roi = ROISpec(shape="rect", cx=rel[0], cy=rel[1], w=round(min(side_w, 0.8 * sw), 1),
+                              h=round(min(side_h, 0.8 * sh), 1))
                 _label_tools(prog, sid, at, roi, label_content, row, rows, read_text)
             rows[site_id] = row
     # fixed camera: the per-site checks on the overview itself (no shots)
@@ -493,6 +496,10 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     for alt in ident.get("alternatives") or []:
         hands.setdefault(alt["part_number"], alt.get("hand") or "")
     report = _settle(prog, imgs, notes, dropped, rows, part_numbers=parts)
+    # lane LABEL: the label's expected fields (part number, hand, colour name) from every good round, the colour named
+    report["label"] = teach_label(prog, [imgs] + list(rounds or []), rows, notes, pn, ident.get("hand") or "")
+    report["clips"] = clip_summary(sites, prog)
+    notes.append(report["clips"]["text"])
     report["rounds"] = 1 + len(rounds or [])
     report["tune"] = _tune(prog, imgs, rounds, rows, notes, report) if rounds else None
     if not rounds:
@@ -560,6 +567,10 @@ def _label_tools(prog: Program, role: str, fixture: str, roi: ROISpec, label_con
                  row: dict[str, Any], rows: dict[str, dict[str, Any]], read_text: bool) -> None:
     """The label's checks: code.read (expected content) and, with a text reader, text.read of the printed words
     (expected text taught in _settle from what is read on the good part)."""
+    if read_text:                       # lane LABEL: one tool reads the print and the code and checks the fields
+        prog.tools.append(label_tool_spec(prog, role, fixture, roi))
+        row.update({"tool": "label", "expected": "fields taught from the good rounds"})
+        return
     regex, why = code_pattern(label_content) if label_content else ("", "")
     prog.tools.append(ToolSpec(
         id="label", type="code.read", camera_role=role, name="Label code", fixture=fixture, roi=roi,
@@ -714,6 +725,9 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
                 _drop(prog, [t.id], dropped, "label text not checked: nothing readable on the good part at this "
                                              "detail")
                 notes.append("Label text not checked: nothing readable on the good part at this detail.")
+                continue
+            if t.type == "label.read":
+                label_fallback(t, r, rows, notes)
                 continue
             if t.type == "code.read":
                 # no readable code on the good part: keep a presence check of the label code instead
