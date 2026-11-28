@@ -46,6 +46,7 @@ from ..model.program import (
 from ..model.status import ToolStatus, TotalStatus
 from ..scan.build import merge_resources
 from ..tools.options import with_new_program_options
+from .auto_holes import hole_window_ok, refine_holes
 from .auto_label import clip_summary, label_fallback, label_in_closeup, label_tool_spec, teach_label
 from .autoprogram import code_pattern
 
@@ -441,6 +442,18 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
             else:
                 notes.append(f"{sid}: the close-up could not be matched with the overview (match {pl['response']:.2f}); "
                              "sites are placed where the camera model says.")
+        # lane LABEL: the hole sites of this close-up together onto the holes (auto_holes.refine_holes)
+        hole_pred: dict[str, tuple[float, float, float]] = {}
+        for site_id in shot["sites"]:
+            st = by_id.get(site_id)
+            if st is not None and st["kind"] == "hole":
+                p0 = shot["site_px"].get(site_id) or [cxp, cyp]
+                hole_pred[site_id] = (float(p0[0]) + shift[0], float(p0[1]) + shift[1],
+                                      st["radius_mm"] * f_zoom / max(st["depth_mm"], 1e-6))
+        hole_fix, hole_move = refine_holes(img, hole_pred)
+        if hole_fix and hole_move != (0, 0):
+            notes.append(f"{sid}: the hole windows were moved together by ({hole_move[0]}, {hole_move[1]}) px onto the "
+                         "holes seen in the close-up (the drawing's position was off there).")
         for site_id in shot["sites"]:
             st = by_id.get(site_id)
             if st is None:
@@ -453,6 +466,9 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                                       st["kind"] if st["kind"] != "label" else "clip")
             if st["kind"] == "label":
                 x, y, found = spx[0], spx[1], False
+            if site_id in hole_fix:
+                hf = hole_fix[site_id]
+                x, y, found = hf["x"], hf["y"], bool(hf["found"])
             rel = (round(x - cxp, 2), round(y - cyp, 2))
             row = {"id": site_id, "name": st["name"], "shot": sid, "check": st["check"], "kind": st["kind"],
                    "close_up_px": [round(x, 1), round(y, 1)], "predicted_px": [round(v, 1) for v in spx0],
@@ -479,6 +495,17 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                 ring = g[(d2 >= (1.4 * r_px) ** 2) & (d2 <= (2.0 * r_px) ** 2)]
                 gi = float(np.median(inside)) if inside.size else 128.0
                 gr = float(np.median(ring)) if ring.size else 128.0
+                hf = hole_fix.get(site_id) or {}
+                row.update({"hole_score": hf.get("score"), "hole_score_before": hf.get("score_before")})
+                if (hf and not hf.get("found")) or not hole_window_ok(gi, gr):
+                    why = (f"{st['name']}: no opening seen in the close-up (inside grey {gi:.0f}, ring {gr:.0f}, hole "
+                           f"score {hf.get('score', 0):.2f}): the check is left out - it would measure flat plastic")
+                    row.update({"status": "left out", "inside_grey": round(gi, 1), "ring_grey": round(gr, 1),
+                                "why": why})
+                    dropped.append({"id": site_id, "type": "presence.area", "name": f"{st['name']} open", "why": why})
+                    notes.append(why + ".")
+                    rows[site_id] = row
+                    continue
                 mode = "bright" if gi > gr else "dark"
                 prog.tools.append(ToolSpec(
                     id=site_id, type="presence.area", camera_role=sid, name=f"{st['name']} open", fixture=at,
