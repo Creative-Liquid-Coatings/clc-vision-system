@@ -30,6 +30,16 @@ AF_KEEP_LAST = 0.9         # the newest frame is kept when it is at least this s
 # A label close-up must show printed letters (labelread.letter_height): when it does not after the autofocus, a manual
 # focus sweep (coarse +-LABEL_SWEEP_SPAN in LABEL_SWEEP_STEPS, then +-200 in 5) looks for the sharp focus.
 LABEL_MIN_LETTER_PX = 8.0
+# lane LABEL (2026-11-28): the label close-up is planned for LABEL_LETTER_PX letters, but the PTZ model's focal length is
+# extrapolated past its last calibrated zoom and is too low there (live HD Camera: planned 18 px, the close-up at zoom
+# 15068 showed 24 px; 13700 -> 15 px, 14600 -> 20 px). When the first close-up's letters are above LABEL_LETTER_MAX the
+# zoom is lowered and the shot retaken (secant on the measured letter heights, at most LABEL_ZOOM_TRIES), kept only when
+# the label still reads with letters >= LABEL_LETTER_MIN; the plan's shot takes the new zoom (later rounds + program).
+LABEL_LETTER_PX = 18.0
+LABEL_LETTER_MIN = 15.0
+LABEL_LETTER_MAX = 21.0
+LABEL_ZOOM_SLOPE = 0.0003      # d ln(letter px) / d zoom unit, the first guess (live 13700-15500: 0.00033)
+LABEL_ZOOM_TRIES = 3
 LABEL_SWEEP_SPAN = 2400.0
 LABEL_SWEEP_STEPS = 9
 
@@ -118,6 +128,50 @@ def label_refocus(ptz: Any, fval: Any, fr: dict[str, Any]) -> tuple[Any, float, 
     return frame, sharp, focus, list(curve) + list(curve2), label_readable(np.ascontiguousarray(frame.image))
 
 
+def label_zoom(ptz: Any, shot: dict[str, Any], letters: float, *, timeout_s: float = 15.0,
+               check: Callable[[], None] | None = None) -> dict[str, Any]:
+    """Lower a label close-up's zoom until its letters are about LABEL_LETTER_PX tall (see LABEL_LETTER_MAX). Returns
+    {frame, sharpness, focus, zoom, letters_px, read, zoom_before, letters_before, trace}; frame None = keep the first
+    close-up (the camera is then back at its zoom, focused)."""
+    z0 = float(shot["zoom"])
+    pts = [(z0, float(letters))]
+    trace: list[dict[str, Any]] = [{"zoom": int(z0), "letters_px": round(float(letters), 1), "readable": True}]
+    best: dict[str, Any] | None = None
+    zr = (ptz.ranges().get("zoom") or {})
+    zlo = float(zr.get("min", 0.0))
+    for _ in range(LABEL_ZOOM_TRIES):
+        if check is not None:
+            check()
+        if len(pts) >= 2 and pts[-1][1] > 0 and pts[-2][1] > 0 and pts[-1][0] != pts[-2][0]:
+            k = (math.log(pts[-1][1]) - math.log(pts[-2][1])) / (pts[-1][0] - pts[-2][0])
+            k = k if k > 1e-5 else LABEL_ZOOM_SLOPE
+        else:
+            k = LABEL_ZOOM_SLOPE
+        z_ref, l_ref = max(pts, key=lambda p: p[0]) if len(pts) == 1 else pts[-1]
+        z = max(zlo, z_ref + math.log(LABEL_LETTER_PX / l_ref) / k)
+        if any(abs(z - pz) < 50 for pz, _ in pts):
+            break
+        ptz.move(pan=shot["pan"], tilt=shot["tilt"], zoom=int(round(z)), wait=True, timeout_s=timeout_s)
+        frame, sharp = ptz.autofocus_frame()
+        frame, sharp, fval, _af = settle_autofocus(ptz, frame, sharp)
+        ok, lp, what = label_readable(np.ascontiguousarray(frame.image))
+        trace.append({"zoom": int(round(z)), "letters_px": None if lp is None else round(float(lp), 1), "readable": ok,
+                      "focus": fval})
+        if lp is None:
+            break
+        pts.append((z, float(lp)))
+        if ok and LABEL_LETTER_MIN <= lp <= LABEL_LETTER_MAX:
+            best = {"frame": frame, "sharpness": sharp, "focus": fval, "zoom": int(round(z)), "letters_px": float(lp),
+                    "read": what}
+            break
+    if best is None:                                  # back to the planned zoom, focused, for the first close-up's pose
+        ptz.move(pan=shot["pan"], tilt=shot["tilt"], zoom=int(round(z0)), wait=True, timeout_s=timeout_s)
+        frame, sharp = ptz.autofocus_frame()
+        settle_autofocus(ptz, frame, sharp)
+        return {"frame": None, "trace": trace}
+    return {**best, "zoom_before": int(z0), "letters_before": float(letters), "trace": trace}
+
+
 def capture_shots(ptz: Any, plan: dict[str, Any], *, check: Callable[[], None] | None = None,
                   on_shot: Callable[[dict[str, Any], np.ndarray, dict[str, Any]], None] | None = None,
                   progress: Callable[[float, str], None] | None = None, focus: str = "auto",
@@ -164,6 +218,19 @@ def capture_shots(ptz: Any, plan: dict[str, Any], *, check: Callable[[], None] |
                         frame, sharp, fval, curve = f2, s2, v2, curve + c2
                         img = np.ascontiguousarray(frame.image)
                         label_info.update({"readable": ok2, "letters_px": lp2, "read": what2})
+            if label_info and label_info.get("readable") and (label_info.get("letters_px") or 0) > LABEL_LETTER_MAX \
+                    and has_af and focus == "auto":
+                got = label_zoom(ptz, shot, float(label_info["letters_px"]), timeout_s=timeout_s, check=check)
+                label_info["zoom_check"] = got["trace"]
+                if got.get("frame") is not None:
+                    frame, sharp, fval = got["frame"], got["sharpness"], got["focus"]
+                    img = np.ascontiguousarray(frame.image)
+                    label_info.update({"readable": True, "letters_px": got["letters_px"], "read": got["read"],
+                                       "zoom_before": got["zoom_before"]})
+                    shot["zoom"] = int(got["zoom"])
+                    shot["label_zoom_note"] = (f"label zoom lowered from {got['zoom_before']} to {shot['zoom']}: "
+                                               f"letters {got['letters_before']:.0f} -> {got['letters_px']:.0f} px "
+                                               f"(planned {LABEL_LETTER_PX:.0f})")
             pose = ptz.pose()
             info = {"id": shot["id"], "order": shot.get("order", i + 1), "pose": pose, "settled": bool(mv.settled),
                     "settle_ms": round(float(mv.settle_ms), 1), "move_ms": round(t_move, 1),

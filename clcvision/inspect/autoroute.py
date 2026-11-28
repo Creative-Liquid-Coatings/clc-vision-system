@@ -24,6 +24,7 @@ linear aim would push a site out of the zoomed picture, the shot zooms out until
 """
 from __future__ import annotations
 
+import itertools
 import math
 import time
 from collections.abc import Callable
@@ -393,12 +394,13 @@ def runtime_aim(home: dict[str, float], ppd_pan: float, ppd_tilt: float, x: floa
     return round(float(home["pan"]) + dx / ppd_pan), round(float(home["tilt"]) + dy / ppd_tilt)
 
 
-ZOOM_ORDER_SLACK = 1.15     # rising-zoom shot order kept when its moves are at most 15 % longer than the shortest
+RETURN_WEIGHT = 0.5         # the share of the return home that counts when the shot order is chosen (see plan_route)
 
 
-def _tour_cost(order: list[int], cost: np.ndarray) -> float:
+def _tour_cost(order: list[int], cost: np.ndarray, return_weight: float = 1.0) -> float:
     path = [0, *order, 0]
-    return float(sum(cost[a, b] for a, b in zip(path, path[1:], strict=False)))
+    legs = [float(cost[a, b]) for a, b in zip(path, path[1:], strict=False)]
+    return float(sum(legs[:-1]) + return_weight * legs[-1])
 
 
 def order_route(cost: np.ndarray) -> list[int]:
@@ -528,8 +530,8 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
                       "px_per_mm": round(float(min(gets)), 3), "hfov_deg": round(native.hfov(zoom), 2),
                       "need_px_per_mm": max(x["need_px_per_mm"] for x in g),
                       "read_px_per_mm": max((x.get("read_px_per_mm") or 0.0) for x in g) or None,
-                      "detail_ok": bool(min(gets) >= (MERGE_DETAIL if merged else 0.95)
-                                        * max(x["need_px_per_mm"] for x in g)),
+                      "detail_ok": bool(all(gt >= MERGE_DETAIL * x["need_px_per_mm"] for gt, x in zip(gets, g, strict=True))
+                                        if merged else min(gets) >= 0.95 * max(x["need_px_per_mm"] for x in g)),
                       "merged": merged,
                       "aim_note": note})
     for s in on:
@@ -547,15 +549,19 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
                 cost[a, b] = m.settle_estimate_ms(d_deg, abs(nodes[a]["zoom"] - nodes[b]["zoom"]))
     order = order_route(cost)
     order_rule = "shortest moves"
-    # lane LABEL (2026-11-28): rising zoom = falling focus on this kind of camera (sharp focus is high wide, low zoomed
-    # in), so every close-up's focus comes DOWN onto its value (the drive's backlash, as every bracket step) and can go
-    # with the move (focus_with_move); the zoom also runs one way out and back. Live, a label shot at zoom 15070 between
-    # two hole shots cost 0.8-0.9 s of focus travel. Taken when its moves are within ZOOM_ORDER_SLACK of the shortest.
-    rising = sorted(range(1, n), key=lambda i: (float(nodes[i]["zoom"]), i))
-    if rising != order and _tour_cost(rising, cost) <= ZOOM_ORDER_SLACK * _tour_cost(order, cost) + 1e-6:
-        order, order_rule = rising, "rising zoom (each focus comes down onto its value)"
-    elif rising == order:
-        order_rule = "rising zoom (each focus comes down onto its value)"
+    # lane LABEL (2026-11-28): the camera goes home after the last close-up while the pictures are judged (and the next
+    # part is put in), so that leg costs the cycle only part of its time: the tour is chosen with the return leg weighted
+    # RETURN_WEIGHT. Live HD Camera: a label close-up last made the next trigger wait 1.8 s (cycle 9292 vs 8812 with it in
+    # the middle); with one clips+holes close-up, holes-first then label was 5.5 s of aim + 1.7 s home wait against 7.9 s
+    # of aim the other way round.
+    if 2 <= len(order) <= 6:
+        best_o, best_c = order, _tour_cost(order, cost, RETURN_WEIGHT)
+        for perm in itertools.permutations(order):
+            c = _tour_cost(list(perm), cost, RETURN_WEIGHT)
+            if c < best_c - 1e-6:
+                best_o, best_c = list(perm), c
+        if best_o != order:
+            order, order_rule = best_o, "shortest moves (the return home overlaps the judging)"
     naive = _tour_cost(list(range(1, n)), cost)
     path = [0, *order, 0]
     per_focus = FOCUS_MS.get(focus, FOCUS_MS["auto"])
@@ -582,7 +588,11 @@ def _mean_ae(g: list[dict[str, Any]]) -> tuple[float, float]:
     return float(np.mean([x["_ae"][0] for x in g])), float(np.mean([x["_ae"][1] for x in g]))
 
 
-MERGE_DETAIL = 0.7          # sites share a zoomed-out close-up when each keeps at least this share of its detail
+# sites share a zoomed-out close-up when each keeps at least this share of its detail. lane LABEL (2026-11-28): live arch
+# panel, clips (4 px/mm planned) and 5 mounting holes in ONE close-up at 2.18 px/mm (clips 55 %, holes 73 %): offline on
+# 5 live rounds good 5/5 OK, clip missing / covered / half missing 30/30 NG (defect area 1216-2528 px against a limit of
+# ~187, good 0), hole blocked 25/25 NG; one close-up fewer saves ~1.5 s of aim.
+MERGE_DETAIL = 0.55
 
 
 def _merge_zoom(model: Any, group: list[dict[str, Any]], zmax: float, zlo: float, zhi: float) -> float | None:

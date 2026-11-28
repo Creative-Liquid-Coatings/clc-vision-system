@@ -104,19 +104,13 @@ def test_route_covers_every_site_with_enough_detail(rh):
     assert sites[0]["id"] not in [sid for shot in plan2["shots"] for sid in shot["sites"]]
 
 
-def test_shots_run_in_rising_zoom_when_the_moves_are_close(rh):
-    """lane LABEL: rising zoom = each focus comes down onto its value (backlash) and can go with the move."""
-    model = rh["lib"].get(rh["ident"]["part_number"])
-    lx, ly = rh["tpx"]["label"]
-    sites = autoroute.plan_sites(rh["ident"], model, label={"x": lx, "y": ly})
-    plan = autoroute.plan_route(sites, model=rh["model"], home=HOME, image_size=(1280, 720))
-    zooms = [s["zoom"] for s in plan["shots"]]
-    assert plan["order_rule"]
-    if plan["order_rule"].startswith("rising"):
-        assert zooms == sorted(zooms)
-    legs = sum(lg["move_ms"] for lg in plan["legs"])
-    assert plan["estimate_s"] <= plan["naive_order_s"] * autoroute.ZOOM_ORDER_SLACK + 1e-6
-    assert legs > 0
+def test_tour_counts_the_return_home_at_half():
+    """lane LABEL: the return home overlaps the judging; the order is chosen with it weighted RETURN_WEIGHT."""
+    import numpy as np
+    # home=0; shot 1 cheap from home (low zoom), shot 2 expensive from home (label): 1 then 2 wins once the return counts half
+    cost = np.array([[0, 3200, 7800], [3200, 0, 5900], [7800, 5900, 0]], float)
+    assert autoroute._tour_cost([1, 2], cost, 0.5) < autoroute._tour_cost([2, 1], cost, 0.5)
+    assert autoroute._tour_cost([1, 2], cost) == autoroute._tour_cost([2, 1], cost)
 
 
 def test_merge_zoom_keeps_the_detail_share():
