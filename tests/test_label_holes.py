@@ -36,11 +36,15 @@ def test_hole_windows_move_together_onto_the_holes():
 
 def test_correct_windows_stay_where_they_are():
     out, move = auto_holes.refine_holes(_img("rail_old_1213.png"), _sites("old"), search_px=125)
-    assert abs(move[0]) <= 5 and abs(move[1]) <= 5, move
-    for k, (x, y, r) in _sites("old").items():
-        # the common move is ~0; each window may settle within its own radius-scale neighbourhood
-        assert math.hypot(out[k]["x"] - x, out[k]["y"] - y) <= 2.0 * r, (k, out[k])
-        assert out[k]["found"], (k, out[k])
+    assert move == (0, 0) and out == {}, (move, out)            # no clear move: the builder keeps its placement
+
+
+def test_ambiguous_move_onto_the_filter_is_not_taken():
+    """Live build 15:47: the windows were near the holes; the filter's pleat grid offered (59, 61) px nearly as well
+    as another move - the windows must not jump onto the filter."""
+    g = _img("rail_live3_round1.png")
+    out, move = auto_holes.refine_holes(g, {k: tuple(v) for k, v in META["live3"].items()}, search_px=125)
+    assert move == (0, 0) and out == {}, (move, out)
 
 
 def test_flat_plastic_has_no_hole():
@@ -65,3 +69,57 @@ def test_area_on_the_refined_window_is_stable_and_open():
         inside = np.median(g[d2 <= (0.5 * r) ** 2])
         ring = np.median(g[(d2 >= (1.4 * r) ** 2) & (d2 <= (2.0 * r) ** 2)])
         assert auto_holes.hole_window_ok(inside, ring), (pic, inside, ring)
+
+
+def _area_pct(g, x, y, r, mode, thr):
+    yy, xx = np.ogrid[:g.shape[0], :g.shape[1]]
+    inside = (xx - x) ** 2 + (yy - y) ** 2 <= r * r
+    v = g[inside]
+    hit = (v >= thr) if mode == "bright" else (v < thr)
+    return 100.0 * float(hit.mean())
+
+
+def _window(g, x, y, r_px):
+    """The builder's hole window on a refined site: mode / threshold from the inside and ring medians."""
+    gb = cv2.GaussianBlur(g, (0, 0), 1.0)
+    yy, xx = np.ogrid[:g.shape[0], :g.shape[1]]
+    d2 = (xx - x) ** 2 + (yy - y) ** 2
+    gi = float(np.median(gb[d2 <= (0.5 * r_px) ** 2]))
+    gr = float(np.median(gb[(d2 >= (1.4 * r_px) ** 2) & (d2 <= (2.0 * r_px) ** 2)]))
+    return ("bright" if gi > gr else "dark"), (gi + gr) / 2.0, gr, max(3.0, 0.55 * r_px)
+
+
+def test_blocked_hole_is_ng_on_the_refined_window():
+    """NG proof: the window taught on the build picture reads the hole open on another good trigger, and a hole covered
+    with the plastic around it (flash / plug) reads far below half the good value."""
+    g0, g1 = _img("rail_new_build.png"), _img("rail_new_1231.png")
+    out0, _ = auto_holes.refine_holes(g0, _sites("new"), search_px=125)
+    for k in ("mount_hole_3", "mount_hole_4", "mount_hole_1"):
+        r_px = META["new"][k][2]
+        x, y = out0[k]["x"], out0[k]["y"]
+        mode, thr, ring, roi_r = _window(g0, x, y, r_px)
+        good0 = _area_pct(g0, x, y, roi_r, mode, thr)
+        good1 = _area_pct(g1, x, y, roi_r, mode, thr)
+        blocked = g1.copy()
+        cv2.circle(blocked, (int(round(x)), int(round(y))), int(round(1.2 * r_px)), int(ring), -1)
+        bad = _area_pct(blocked, x, y, roi_r, mode, thr)
+        floor = 0.5 * min(good0, good1)
+        assert good0 > 30 and good1 > 30 and abs(good0 - good1) < 15, (k, good0, good1)   # hole 1: ~46 % both
+        assert bad < floor and bad < 10, (k, bad, floor)
+
+
+def test_hole_floor_is_half_the_lowest_good_read():
+    from clcvision.inspect.auto_build import HOLE_FLOOR_FRACTION, hole_floors
+    from clcvision.model.program import Program, ROISpec, ToolSpec
+
+    tools = [ToolSpec(id=f"mount_hole_{i}", type="presence.area", camera_role="main", name=f"Mounting hole {i} open",
+                      roi=ROISpec(shape="circle", cx=0, cy=0, r=10)) for i in (3, 5)]
+    prog = Program(number=1, name="t", tools=tools)
+    rows = {t.id: {"id": t.id, "kind": "hole"} for t in tools}
+    checks = [{"tool_id": "mount_hole_3", "kind": "open_area", "lo": 41.75, "min": 56.97, "n": 5},
+              {"tool_id": "mount_hole_5", "kind": "open_area", "lo": 5.0, "min": 9.0, "n": 5}]
+    out = hole_floors(prog, checks, rows)
+    assert checks[0]["lo"] == round(HOLE_FLOOR_FRACTION * 56.97, 2) and checks[0]["changed"]
+    assert [tid for tid, _why in out] == ["mount_hole_5"] and "no clear opening" in out[0][1]
+    # the live false NG reads (36.5-41 %) pass the new floor
+    assert all(v >= checks[0]["lo"] for v in (36.54, 37.65, 38.63, 40.99))

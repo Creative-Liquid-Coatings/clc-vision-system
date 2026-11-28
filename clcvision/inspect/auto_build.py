@@ -317,8 +317,11 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     prog = Program(number=int(number), name=name, part_numbers=parts[:1], cameras=[main], tools=tools,
                    max_cycle_ms=60000, resources=with_new_program_options({"cad": cad_res, "options": {
                        # SPEED3 (helper AIM): close-ups overlapped = identical judgements, shorter phase 2 (34 stored
-                       # sets); focus_with_move / home_ahead wait for a simulator rerun and a live check
-                       "quick_focus": True, "closeup_overlap": True}}), author=author)
+                       # sets). lane LABEL (2026-11-28): focus_with_move on - the shots now run in rising zoom
+                       # (autoroute), so each first focus comes down onto its value with the move; live the label
+                       # shot's focus travel (10160 -> 2264) was 0.8-0.9 s after the move. home_ahead stays off (it
+                       # cost the next trigger 3.5 s on the simulator, lane AIMLIVE).
+                       "quick_focus": True, "closeup_overlap": True, "focus_with_move": True}}), author=author)
     if not _teach(prog, "locator", imgs, notes):
         raise ValueError("The drawing could not be taught as the locator on the overview: " + "; ".join(notes))
     ex = execute(prog, imgs)
@@ -536,7 +539,7 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     report["clips"] = clip_summary(sites, prog)
     notes.append(report["clips"]["text"])
     report["rounds"] = 1 + len(rounds or [])
-    report["tune"] = _tune(prog, imgs, rounds, rows, notes, report) if rounds else None
+    report["tune"] = _tune(prog, imgs, rounds, rows, notes, report, dropped) if rounds else None
     if not rounds:
         notes.append("Limits taught on one picture of the good part: use 3 or more rounds (Capture and teach) or "
                      "'Set limits from good results' after test runs before approval.")
@@ -798,8 +801,40 @@ def _settle(prog: Program, imgs: dict[str, np.ndarray], notes: list[str], droppe
                                         "time_ms": round(r.time_ms, 1)} for r in final.tools]}}
 
 
+HOLE_FLOOR_FRACTION = 0.5     # a hole's open-area floor sits at most at this share of its lowest good read
+HOLE_MIN_GOOD_PCT = 15.0      # a hole that reads below this on a good round shows no clear opening: left out
+
+
+def hole_floors(prog: Program, checks: list[dict[str, Any]], rows: dict[str, dict[str, Any]]) -> list[tuple[str, str]]:
+    """lane LABEL (2026-11-28): the open-area floor of every hole check at most HOLE_FLOOR_FRACTION of its lowest read
+    on the build's good rounds (live: 5 rounds read 57-63 %, the tune put the floor at 41.75 and good triggers read
+    36-41 %); a hole whose lowest good read is under HOLE_MIN_GOOD_PCT shows no clear opening and is returned with the
+    reason (left out). Changes 'checks' in place."""
+    out: list[tuple[str, str]] = []
+    for c in checks:
+        t = prog.tool(c.get("tool_id") or "")
+        if t is None or c.get("kind") != "open_area" or (rows.get(t.id) or {}).get("kind") != "hole":
+            continue
+        low = c.get("min")
+        if low is None:
+            continue
+        if low < HOLE_MIN_GOOD_PCT:
+            out.append((t.id, f"{t.name}: the opening reads only {low:.0f} % on a good round (of {c.get('n')}): no "
+                              "clear opening in the close-up, a blocked hole could not be told from it - left out"))
+            continue
+        cap = round(HOLE_FLOOR_FRACTION * float(low), 2)
+        if c.get("lo") is not None and c["lo"] > cap:
+            c["lo"], c["changed"] = cap, True
+            c["margin"] = float(low) - cap
+            c["rule"] = (c.get("rule") or "") + f"; at most {HOLE_FLOOR_FRACTION:g} x the lowest good read ({low:.1f})"
+            c.setdefault("notes", []).append(f"Floor set to half the lowest good read ({low:.1f} %): the good part "
+                                             "reads well above it, a blocked hole (about 0 %) well below.")
+    return out
+
+
 def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.ndarray]],
-          rows: dict[str, dict[str, Any]], notes: list[str], report: dict[str, Any]) -> dict[str, Any]:
+          rows: dict[str, dict[str, Any]], notes: list[str], report: dict[str, Any],
+          dropped: list[dict[str, str]] | None = None) -> dict[str, Any]:
     """Limits from several rounds of the good part (lane TUNE): run the program taught on round 1 on every round, set
     each judged value's limits from all rounds (auto_limits rules), run again, and mark checks that are unstable here
     (reason + suggestion) or that were not OK on a good round (off by default in the Review step)."""
@@ -815,6 +850,14 @@ def _tune(prog: Program, imgs: dict[str, np.ndarray], rounds: list[dict[str, np.
     samples = [tool_samples(ex) for ex in runs]
     old = prog.model_copy(deep=True)
     prop = propose_program(prog, samples)
+    for tid, why in hole_floors(prog, prop["checks"], rows):
+        if dropped is not None:
+            _drop(prog, [tid], dropped, why)
+        prop["checks"] = [c for c in prop["checks"] if c.get("tool_id") != tid]
+        notes.append(why + ".")
+        if tid in rows:
+            rows[tid].update({"status": "left out", "why": why})
+            rows[tid].pop("tool", None)
     position, pos_flag = _position_check(prog, sets, samples, prop, pose_ambiguity(samples), propose_program)
     tuned, changes = apply(prog, prop["checks"])
     prog.tools = tuned.tools

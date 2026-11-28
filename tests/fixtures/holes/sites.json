@@ -56,5 +56,33 @@
    55.4,
    22.05
   ]
- }
+ },
+ "live3": {
+  "mount_hole_1": [
+   174,
+   112,
+   19.05
+  ],
+  "mount_hole_2": [
+   215,
+   210,
+   12.13
+  ],
+  "mount_hole_3": [
+   1304,
+   379,
+   19.76
+  ],
+  "mount_hole_4": [
+   778,
+   319,
+   18.98
+  ],
+  "mount_hole_5": [
+   240,
+   321,
+   14.64
+  ]
+ },
+ "live3_note": "build c20261128-154747-264e3d round 1 shot_03 (crop x440-1900 y300-800); predictions as placed by the deployed builder"
 }

@@ -393,6 +393,9 @@ def runtime_aim(home: dict[str, float], ppd_pan: float, ppd_tilt: float, x: floa
     return round(float(home["pan"]) + dx / ppd_pan), round(float(home["tilt"]) + dy / ppd_tilt)
 
 
+ZOOM_ORDER_SLACK = 1.15     # rising-zoom shot order kept when its moves are at most 15 % longer than the shortest
+
+
 def _tour_cost(order: list[int], cost: np.ndarray) -> float:
     path = [0, *order, 0]
     return float(sum(cost[a, b] for a, b in zip(path, path[1:], strict=False)))
@@ -521,6 +524,16 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
                                    (nodes[a]["tilt"] - nodes[b]["tilt"]) * m.tilt_deg_per_unit)
                 cost[a, b] = m.settle_estimate_ms(d_deg, abs(nodes[a]["zoom"] - nodes[b]["zoom"]))
     order = order_route(cost)
+    order_rule = "shortest moves"
+    # lane LABEL (2026-11-28): rising zoom = falling focus on this kind of camera (sharp focus is high wide, low zoomed
+    # in), so every close-up's focus comes DOWN onto its value (the drive's backlash, as every bracket step) and can go
+    # with the move (focus_with_move); the zoom also runs one way out and back. Live, a label shot at zoom 15070 between
+    # two hole shots cost 0.8-0.9 s of focus travel. Taken when its moves are within ZOOM_ORDER_SLACK of the shortest.
+    rising = sorted(range(1, n), key=lambda i: (float(nodes[i]["zoom"]), i))
+    if rising != order and _tour_cost(rising, cost) <= ZOOM_ORDER_SLACK * _tour_cost(order, cost) + 1e-6:
+        order, order_rule = rising, "rising zoom (each focus comes down onto its value)"
+    elif rising == order:
+        order_rule = "rising zoom (each focus comes down onto its value)"
     naive = _tour_cost(list(range(1, n)), cost)
     path = [0, *order, 0]
     per_focus = FOCUS_MS.get(focus, FOCUS_MS["auto"])
@@ -537,6 +550,7 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
             "shots": ordered, "order": [s["id"] for s in ordered], "legs": legs, "sites": on,
             "estimate_s": round((moves + work) / 1000.0, 2), "moves_s": round(moves / 1000.0, 2),
             "focus_s": round(work / 1000.0, 2), "naive_order_s": round((naive + work) / 1000.0, 2),
+            "order_rule": order_rule,
             "overview_px_per_deg": [round(ppd_pan, 4), round(ppd_tilt, 4)], "focus": focus,
             "aim": "linear" if model_problem(native) else "model",
             "model": {"calibrated": bool(getattr(m, "calibrated", None)), "source": getattr(m, "source", "")}}
