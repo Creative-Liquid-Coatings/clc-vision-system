@@ -154,8 +154,8 @@ def teach_label(prog: Program, sets: list[dict[str, Any]], rows: dict[str, dict[
         bad = []
         for x in _run(prog, sets):
             r = x.get("label")
-            if r is not None and r.status != ToolStatus.OK:
-                bad.append(r)
+            if r is not None and r.status != ToolStatus.OK and _fields(r.values or {}):
+                bad.append(r)          # a round that read nothing at all is a picture problem, not a wrong field
         if not bad:
             break
         for r in bad:
@@ -164,7 +164,7 @@ def teach_label(prog: Program, sets: list[dict[str, Any]], rows: dict[str, dict[
             except (TypeError, ValueError):
                 checks = []
             for c in checks:
-                if c.get("ok") is False and c["field"] in judged:
+                if c.get("ok") is False and c["field"] in judged and c.get("read"):
                     judged.pop(c["field"])
                     dropped_fields.append(c["field"])
         t.params["expected"] = lf.expected_list(judged)

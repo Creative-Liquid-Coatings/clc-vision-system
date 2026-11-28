@@ -57,14 +57,14 @@ def test_teach_expected_from_varied_reads():
     rounds = [dict(lf.parse_lines(LINES)), dict(lf.parse_lines(LINES)), dict(lf.parse_lines(LINES))]
     rounds[1]["serial"], rounds[2]["serial"] = "000040", "000041"                 # serial changes: never judged
     rounds[1]["tool"] = "MO5364"                                                  # O/0 look-alike: still the same
-    rounds[2].pop("mfg")                                                          # not read once: recorded only
+    rounds[2].pop("mfg")                                    # not read once: 2 of 3 agree, but one character: recorded
     rounds[2]["prod_date"] = "26242"
     exp, notes = lf.teach_expected(rounds)
     assert exp["part_number"] == "PT01216409-B-002" and exp["hand"] == "RH" and exp["colour_name"] == "MIDNIGHT"
     assert lf.same(exp["tool"], "M05364")
     why = {n["field"]: n for n in notes}
     assert "serial" not in exp and "prod_date" not in exp and "mfg" not in exp
-    assert "part to part" in why["serial"]["why"] and "2 of 3" in why["mfg"]["why"]
+    assert "part to part" in why["serial"]["why"] and "one character" in why["mfg"]["why"]
 
 
 def test_teach_rejects_disagreeing_and_one_letter_fields():
@@ -72,7 +72,7 @@ def test_teach_rejects_disagreeing_and_one_letter_fields():
                                                                              "mfg": "A"}])
     assert exp == {}
     why = {n["field"]: n["why"] for n in notes}
-    assert "differently" in why["part_number"] and "one character" in why["mfg"]
+    assert "1 of 2" in why["part_number"] and "one character" in why["mfg"]
 
 
 def test_expected_list_round_trip():

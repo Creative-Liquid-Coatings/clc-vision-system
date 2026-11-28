@@ -19,12 +19,14 @@ characters O->0, Q->0, I->1, |->1, B->8, S->5 made the same on both sides. Nothi
 is a wrong part number. A field matches when ANY of the views read of the label gives it this way (Tesseract misreads
 a character in one view and gets it right in another); what was read is reported either way.
 
-Teaching (teach_expected): a field becomes expected when it is not VARYING, was read in EVERY good round, every round
-gives the same value under the compare rule, and the value has at least 2 characters (the hand excepted). Everything
-else is recorded only, with the reason.
+Teaching (teach_expected): a field becomes expected when it is not VARYING, at least TEACH_SHARE (60 %) of the good
+rounds give the same value under the compare rule (a round that read nothing counts against it), the label's code
+agrees where it carries the field, and the value has at least 2 characters (the hand excepted). Everything else is
+recorded only, with the reason. A colour name (FUZZY_FIELDS) of 6+ letters also matches with one wrong letter.
 """
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from typing import Any
@@ -71,6 +73,40 @@ def same(a: Any, b: Any) -> bool:
     """Do two readings say the same thing under OCR_RULE (empty never matches)?"""
     ca, cb = canon(a), canon(b)
     return bool(ca) and ca == cb
+
+
+FUZZY_FIELDS = ("colour_name",)   # words a letter of which may be misread (MIONIGHT): one wrong letter forgiven
+FUZZY_MIN_LEN = 6
+TEACH_SHARE = 0.6                  # a field is taught when at least this share of the good rounds agree
+CODE_TWINS = {"prod_date": "code_date", "serial": "code_serial", "part_number": "code_part_number",
+              "hand": "code_hand", "colour_name": "code_colour"}
+
+
+def _edit1(a: str, b: str) -> bool:
+    """At most one substitution, insertion or deletion between a and b."""
+    if a == b:
+        return True
+    if abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        return sum(x != y for x, y in zip(a, b, strict=True)) <= 1
+    if len(a) > len(b):
+        a, b = b, a
+    i = 0
+    while i < len(a) and a[i] == b[i]:
+        i += 1
+    return a[i:] == b[i + 1:]
+
+
+def match(field: str, a: Any, b: Any) -> bool:
+    """same() under OCR_RULE; for a word field (FUZZY_FIELDS, FUZZY_MIN_LEN+ letters) one wrong letter is forgiven
+    (live label at 17-18 px letters read MIDNIGHT as MIONIGHT on 1 of 20 frames). Part number and hand stay exact."""
+    if same(a, b):
+        return True
+    if field not in FUZZY_FIELDS:
+        return False
+    ca, cb = canon(a), canon(b)
+    return min(len(ca), len(cb)) >= FUZZY_MIN_LEN and _edit1(ca, cb)
 
 
 def _clean(v: str) -> str:
@@ -171,7 +207,7 @@ def judge(values: dict[str, list[str]], expected: dict[str, str], not_judged: li
     rows: list[dict[str, Any]] = []
     for k, want in expected.items():
         reads = values.get(k) or []
-        hit = next((r for r in reads if same(r, want)), None)
+        hit = next((r for r in reads if match(k, r, want)), None)
         judged = k not in skip
         rows.append({"field": k, "name": FIELD_NAMES.get(k, k.replace("_", " ")), "expected": want,
                      "read": hit if hit is not None else (reads[0] if reads else None),
@@ -182,7 +218,12 @@ def judge(values: dict[str, list[str]], expected: dict[str, str], not_judged: li
 def teach_expected(rounds: list[dict[str, str]], not_judged: list[str] | tuple[str, ...] = VARYING
                    ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     """Expected fields from the readings of good rounds (one {field: value} per round, value = that round's chosen
-    reading). Returns ({field: value}, notes [{field, value, judged, why}]) - see the module text for the rule."""
+    reading). Returns ({field: value}, notes [{field, value, judged, why}]) - see the module text for the rule.
+
+    lane LABEL (2026-11-28): a field is taught when at least TEACH_SHARE of the good rounds agree under match() (a
+    round that read nothing counts against the share but does not block it; live: 1 of 5 build rounds read nothing and
+    nothing was taught); the most common reading of the agreeing rounds is taught. When the label's code carries the
+    same field (CODE_TWINS) and agrees on the rounds, it must agree with the printed value."""
     skip = {s.strip().lower() for s in not_judged or []}
     n = len(rounds)
     keys = sorted({k for r in rounds for k in r})
@@ -196,23 +237,36 @@ def teach_expected(rounds: list[dict[str, str]], not_judged: list[str] | tuple[s
             notes.append({"field": k, "value": first, "judged": False,
                           "why": "changes from part to part: read and recorded, not judged"})
             continue
-        if len(got) < n:
+        groups: list[list[str]] = []
+        for v in got:
+            g = next((g for g in groups if match(k, g[0], v)), None)
+            if g is None:
+                groups.append([v])
+            else:
+                g.append(v)
+        best_g = max(groups, key=len) if groups else []
+        need = max(1, math.ceil(TEACH_SHARE * n - 1e-9))
+        if len(best_g) < need:
+            seen = " / ".join(sorted(set(got))[:4])
             notes.append({"field": k, "value": first, "judged": False,
-                          "why": f"read in {len(got)} of {n} good rounds only: recorded, not judged"})
+                          "why": f"read the same in {len(best_g)} of {n} good rounds only (need {need}"
+                                 + (f"; read {seen}" if seen else "") + "): recorded, not judged"})
             continue
-        forms = {canon(v) for v in got}
-        if len(forms) > 1:
-            notes.append({"field": k, "value": first, "judged": False,
-                          "why": "read differently on the good rounds (" + " / ".join(sorted(set(got))[:4])
-                                 + "): recorded, not judged"})
-            continue
-        if len(canon(first)) < 2 and k != "hand":
-            notes.append({"field": k, "value": first, "judged": False,
+        best = Counter(best_g).most_common(1)[0][0]
+        if len(canon(best)) < 2 and k != "hand":
+            notes.append({"field": k, "value": best, "judged": False,
                           "why": "one character only (too easy to misread or match by chance): recorded, not judged"})
             continue
-        best = Counter(got).most_common(1)[0][0]
+        twin = CODE_TWINS.get(k)
+        tv = [r.get(twin) for r in rounds if twin and r.get(twin)]
+        if tv and not any(match(k, t, best) for t in tv):
+            notes.append({"field": k, "value": best, "judged": False,
+                          "why": f"the label's code says {tv[0]}, the print {best}: recorded, not judged"})
+            continue
         expected[k] = best
-        notes.append({"field": k, "value": best, "judged": True, "why": f"the same on all {n} good rounds"})
+        notes.append({"field": k, "value": best, "judged": True,
+                      "why": f"the same on {len(best_g)} of {n} good rounds"
+                             + (f" ({n - len(got)} read nothing)" if len(got) < n else "")})
     return expected, notes
 
 

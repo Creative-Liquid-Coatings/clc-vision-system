@@ -75,7 +75,7 @@ def _fake_runs(reads, paint=(20.5, 14.6, 3.6), fail_field=None):
         calls["n"] += 1
         out = []
         for f in reads:
-            checks = [{"field": k, "ok": not (fail_field == k and calls["n"] > 1)}
+            checks = [{"field": k, "ok": not (fail_field == k and calls["n"] > 1), "read": f.get(k)}
                       for k in auto_label.lf.parse_expected(prog.tool("label").params["expected"])]
             bad = any(c["ok"] is False for c in checks)
             out.append({"label": _res("label", ToolStatus.NG if bad else ToolStatus.OK, fields=json.dumps(f),
