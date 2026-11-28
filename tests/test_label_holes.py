@@ -36,7 +36,9 @@ def test_hole_windows_move_together_onto_the_holes():
 
 def test_correct_windows_stay_where_they_are():
     out, move = auto_holes.refine_holes(_img("rail_old_1213.png"), _sites("old"), search_px=125)
-    assert move == (0, 0) and out == {}, (move, out)            # no clear move: the builder keeps its placement
+    assert move == (0, 0), move                                  # no clear common move: each window looks round itself
+    for k, (x, y, r) in _sites("old").items():
+        assert math.hypot(out[k]["x"] - x, out[k]["y"] - y) <= 2.2 * r, (k, out[k])
 
 
 def test_ambiguous_move_onto_the_filter_is_not_taken():
@@ -44,7 +46,18 @@ def test_ambiguous_move_onto_the_filter_is_not_taken():
     as another move - the windows must not jump onto the filter."""
     g = _img("rail_live3_round1.png")
     out, move = auto_holes.refine_holes(g, {k: tuple(v) for k, v in META["live3"].items()}, search_px=125)
-    assert move == (0, 0) and out == {}, (move, out)
+    assert move == (0, 0), (move, out)
+
+
+def test_one_strong_hole_does_not_block_the_common_move():
+    """Live build 16:22 (e3efca0): the right move (-41, -5) scored 5.71 summed, a move carried by hole 4 alone 5.01 -
+    'ambiguous', so the windows stayed 40 px beside holes 3, 4, 5 and those checks were left out. The median of the
+    holes' scores makes the right move clear; all five windows land on their holes."""
+    out, move = auto_holes.refine_holes(_img("rail_b4_round1.png"), _sites("b4"), search_px=125)
+    assert abs(move[0] + 40) <= 6 and abs(move[1] + 9) <= 6, move
+    for k, (tx, ty) in META["b4_true"].items():
+        assert out[k]["found"], (k, out[k])
+        assert math.hypot(out[k]["x"] - tx, out[k]["y"] - ty) <= 6, (k, out[k], (tx, ty))
 
 
 def test_flat_plastic_has_no_hole():

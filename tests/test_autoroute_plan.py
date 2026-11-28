@@ -119,6 +119,27 @@ def test_shots_run_in_rising_zoom_when_the_moves_are_close(rh):
     assert legs > 0
 
 
+def test_merge_zoom_keeps_the_detail_share():
+    """lane LABEL: two close-ups share one zoomed-out close-up only when every site keeps MERGE_DETAIL of its need."""
+    class M:
+        def hfov(self, z):
+            return 60.0 / (1.0 + z / 4096.0)
+
+        def vfov(self, z):
+            return 34.0 / (1.0 + z / 4096.0)
+
+        def f(self, z):
+            return 1600.0 * (1.0 + z / 4096.0)
+    near = [{"_ae": (0.0, 0.0), "depth_mm": 1000.0, "need_px_per_mm": 3.0},
+            {"_ae": (12.0, 4.0), "depth_mm": 1000.0, "need_px_per_mm": 3.0}]
+    far = [{"_ae": (0.0, 0.0), "depth_mm": 1000.0, "need_px_per_mm": 4.0},
+           {"_ae": (40.0, 20.0), "depth_mm": 1000.0, "need_px_per_mm": 4.0}]
+    z = autoroute._merge_zoom(M(), near, 8192.0, 0.0, 16384.0)
+    assert z is not None and autoroute._fits(M(), near, z)
+    assert all(M().f(z) / x["depth_mm"] >= autoroute.MERGE_DETAIL * x["need_px_per_mm"] for x in near)
+    assert autoroute._merge_zoom(M(), far, 8192.0, 0.0, 16384.0) is None      # would lose too much detail
+
+
 def test_finer_detail_zooms_further(rh):
     model = rh["lib"].get(rh["ident"]["part_number"])
     zs = {}

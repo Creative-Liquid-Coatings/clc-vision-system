@@ -27,7 +27,8 @@ import cv2
 import numpy as np
 
 HOLE_MIN_SCORE = 0.45        # live: refined holes 0.61-2.57, flat plastic 0.07-0.43
-PEAK_RATIO = 1.25            # the common move is taken only when it beats every other candidate move by this factor
+PEAK_RATIO = 1.3             # the common move is taken only when it beats every other candidate move by this factor
+MOVE_MIN_MEDIAN = 0.6        # ... and its median hole score reaches this (live: true moves 1.07-1.21, aliases <= 0.91)
 # (live 2026-11-28 15:47 build: the windows were already near the holes and the filter's pleat grid behind the rail
 # offered a move of (59, 61) px scoring 4.59 against 4.00 for the next one - ambiguous, so not taken; the first build's
 # true move (-76, -13) scored 5.37 against 3.80)
@@ -65,8 +66,9 @@ def hole_score_map(gray: np.ndarray, r: float) -> np.ndarray:
 def refine_holes(img: np.ndarray, holes: dict[str, tuple[float, float, float]], search_px: float | None = None
                  ) -> tuple[dict[str, dict[str, Any]], tuple[int, int]]:
     """holes: id -> (x, y, r px) predicted in the close-up. Returns ({id: {x, y, score, score_before, found}},
-    (dx, dy) of the common move). Only when a common move is clear (it beats the prediction by 20 % and every other
-    candidate move by PEAK_RATIO): otherwise ({}, (0, 0)) and the caller keeps its own placement."""
+    (dx, dy) of the common move). The common move is taken only when it is clear (its median hole score reaches
+    MOVE_MIN_MEDIAN, beats the prediction by 20 % and every other candidate move by PEAK_RATIO); otherwise (0, 0) and
+    each window only looks within 1.5 radii of its prediction."""
     if not holes:
         return {}, (0, 0)
     g = img if img.ndim == 2 else cv2.cvtColor(img[..., :3], cv2.COLOR_BGR2GRAY)
@@ -75,21 +77,26 @@ def refine_holes(img: np.ndarray, holes: dict[str, tuple[float, float, float]], 
     rmax = max(r for _x, _y, r in holes.values())
     s = int(round(max(4.0 * rmax, search_px if search_px is not None else SEARCH_FRACTION * w)))
     maps = {k: hole_score_map(g, r) for k, (_x, _y, r) in holes.items()}
-    acc = np.zeros((2 * s + 1, 2 * s + 1), np.float32)
+    patches = []
     for k, (x, y, _r) in holes.items():
-        pad = cv2.copyMakeBorder(maps[k], s, s, s, s, cv2.BORDER_CONSTANT, value=0)
         xi, yi = int(round(x)), int(round(y))
         if not (0 <= xi < w and 0 <= yi < h):
             continue
-        acc += pad[yi:yi + 2 * s + 1, xi:xi + 2 * s + 1]
+        pad = cv2.copyMakeBorder(maps[k], s, s, s, s, cv2.BORDER_CONSTANT, value=0)
+        patches.append(pad[yi:yi + 2 * s + 1, xi:xi + 2 * s + 1])
+    if not patches:
+        return {}, (0, 0)
+    # the MEDIAN hole score of all windows at each common move: one strong hole (or one bright pleat of the filter)
+    # cannot carry a move the other holes do not agree with (a sum let a single hole win, live 2026-11-28 16:22)
+    acc = np.median(np.stack(patches), axis=0).astype(np.float32)
     iy, ix = np.unravel_index(int(np.argmax(acc)), acc.shape)
     dx, dy = int(ix - s), int(iy - s)
     best = float(acc[iy, ix])
     rest = acc.copy()
     cv2.circle(rest, (int(ix), int(iy)), int(max(15.0, rmax)), -1.0, -1)
     second = float(rest.max())
-    if best < 1.2 * float(acc[s, s]) + 1e-6 or best < PEAK_RATIO * second:
-        return {}, (0, 0)                             # no clear move: the caller keeps its placement
+    if best < MOVE_MIN_MEDIAN or best < PEAK_RATIO * second or best < 1.2 * float(acc[s, s]) + 1e-6:
+        dx, dy = 0, 0                                 # no clear common move: each window only looks round itself
     out: dict[str, dict[str, Any]] = {}
     for k, (x, y, r) in holes.items():
         m = maps[k]

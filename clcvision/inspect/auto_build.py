@@ -317,11 +317,11 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     prog = Program(number=int(number), name=name, part_numbers=parts[:1], cameras=[main], tools=tools,
                    max_cycle_ms=60000, resources=with_new_program_options({"cad": cad_res, "options": {
                        # SPEED3 (helper AIM): close-ups overlapped = identical judgements, shorter phase 2 (34 stored
-                       # sets). lane LABEL (2026-11-28): focus_with_move on - the shots now run in rising zoom
-                       # (autoroute), so each first focus comes down onto its value with the move; live the label
-                       # shot's focus travel (10160 -> 2264) was 0.8-0.9 s after the move. home_ahead stays off (it
-                       # cost the next trigger 3.5 s on the simulator, lane AIMLIVE).
-                       "quick_focus": True, "closeup_overlap": True, "focus_with_move": True}}), author=author)
+                       # sets). lane LABEL (2026-11-28): focus_with_move stays OFF - live on the HD Camera a focus sent
+                       # with a big zoom move made the move 3.1-3.4 s instead of 1.9 s and the zoom dragged the focus
+                       # off (landed 3334 / 2293 for 2236: blurred); written after the move it is exact in 0.3-0.75 s.
+                       # home_ahead stays off (it cost the next trigger 3.5 s on the simulator, lane AIMLIVE).
+                       "quick_focus": True, "closeup_overlap": True}}), author=author)
     if not _teach(prog, "locator", imgs, notes):
         raise ValueError("The drawing could not be taught as the locator on the overview: " + "; ".join(notes))
     ex = execute(prog, imgs)

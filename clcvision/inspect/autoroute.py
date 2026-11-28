@@ -472,9 +472,29 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
                     break
         if not placed:
             groups.append([s])
+    # lane LABEL (2026-11-28): whole close-ups that do not fit together at their own zoom share a zoomed-out one when
+    # every site keeps MERGE_DETAIL of its detail (_merge_zoom) - one close-up fewer (live: 1.0-1.4 s each)
+    gzoom: list[float | None] = [None] * len(groups)
+    while merge:
+        best_pair: tuple[float, int, int] | None = None
+        for i in range(len(groups)):
+            for j in range(i + 1, len(groups)):
+                if "label" in {groups[i][0]["kind"], groups[j][0]["kind"]}:
+                    continue
+                both = groups[i] + groups[j]
+                z = _merge_zoom(native, both, max(x["_zoom"] for x in both), zlo, zhi)
+                if z is not None and (best_pair is None or z > best_pair[0]):
+                    best_pair = (z, i, j)
+        if best_pair is None:
+            break
+        z, i, j = best_pair
+        groups[i] = groups[i] + groups[j]
+        gzoom[i] = z
+        del groups[j], gzoom[j]
     shots = []
     for i, g in enumerate(groups):
-        zoom = max(x["_zoom"] for x in g)
+        zoom = gzoom[i] if gzoom[i] is not None else max(x["_zoom"] for x in g)
+        merged = gzoom[i] is not None
         cx = float(np.mean([x["x"] for x in g]))
         cy = float(np.mean([x["y"] for x in g]))
         note = ""
@@ -508,7 +528,9 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
                       "px_per_mm": round(float(min(gets)), 3), "hfov_deg": round(native.hfov(zoom), 2),
                       "need_px_per_mm": max(x["need_px_per_mm"] for x in g),
                       "read_px_per_mm": max((x.get("read_px_per_mm") or 0.0) for x in g) or None,
-                      "detail_ok": bool(min(gets) >= 0.95 * max(x["need_px_per_mm"] for x in g)),
+                      "detail_ok": bool(min(gets) >= (MERGE_DETAIL if merged else 0.95)
+                                        * max(x["need_px_per_mm"] for x in g)),
+                      "merged": merged,
                       "aim_note": note})
     for s in on:
         s.pop("_ae", None)
@@ -558,6 +580,23 @@ def plan_route(sites: list[dict[str, Any]], *, model: Any | None, home: dict[str
 
 def _mean_ae(g: list[dict[str, Any]]) -> tuple[float, float]:
     return float(np.mean([x["_ae"][0] for x in g])), float(np.mean([x["_ae"][1] for x in g]))
+
+
+MERGE_DETAIL = 0.7          # sites share a zoomed-out close-up when each keeps at least this share of its detail
+
+
+def _merge_zoom(model: Any, group: list[dict[str, Any]], zmax: float, zlo: float, zhi: float) -> float | None:
+    """lane LABEL (2026-11-28): the zoom at which a group that does not fit at its own zoom still fits, when every site
+    keeps MERGE_DETAIL of the detail it needs - one close-up fewer. Live HD Camera: a close-up costs 1.0-1.4 s (move,
+    settle, lens, grab); clips (4 px/mm) and mounting holes (3 px/mm) of the arch panel share one at ~2.9 px/mm."""
+    z = float(zmax)
+    step = 0.02 * (zhi - zlo)
+    while z > zlo:
+        z = max(zlo, z - step)
+        if _fits(model, group, z):
+            ok = all(model.f(z) / max(x["depth_mm"], 1e-6) >= MERGE_DETAIL * x["need_px_per_mm"] for x in group)
+            return float(z) if ok else None
+    return None
 
 
 def _fits(model: Any, group: list[dict[str, Any]], zoom: float) -> bool:

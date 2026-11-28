@@ -84,5 +84,55 @@
    14.64
   ]
  },
- "live3_note": "build c20261128-154747-264e3d round 1 shot_03 (crop x440-1900 y300-800); predictions as placed by the deployed builder"
+ "live3_note": "build c20261128-154747-264e3d round 1 shot_03 (crop x440-1900 y300-800); predictions as placed by the deployed builder",
+ "b4": {
+  "mount_hole_1": [
+   189.1,
+   63.2,
+   19.05
+  ],
+  "mount_hole_2": [
+   226.1,
+   169.5,
+   12.13
+  ],
+  "mount_hole_3": [
+   1304.4,
+   371.2,
+   19.76
+  ],
+  "mount_hole_4": [
+   780.3,
+   314.8,
+   18.98
+  ],
+  "mount_hole_5": [
+   247.0,
+   288.5,
+   14.64
+  ]
+ },
+ "b4_true": {
+  "mount_hole_1": [
+   173,
+   53
+  ],
+  "mount_hole_2": [
+   184,
+   167
+  ],
+  "mount_hole_3": [
+   1263,
+   367
+  ],
+  "mount_hole_4": [
+   742,
+   300
+  ],
+  "mount_hole_5": [
+   207,
+   279
+  ]
+ },
+ "b4_note": "build c20261128-162244-213b80 round 1 shot_03 (crop x440-1900 y300-800): windows as placed by e3efca0 (h3/h4/h5 left out there); b4_true = holes (checked by eye, eval4.png)"
 }
