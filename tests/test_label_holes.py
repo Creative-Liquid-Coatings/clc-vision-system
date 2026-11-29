@@ -136,3 +136,42 @@ def test_hole_floor_is_half_the_lowest_good_read():
     assert [tid for tid, _why in out] == ["mount_hole_5"] and "no clear opening" in out[0][1]
     # the live false NG reads (36.5-41 %) pass the new floor
     assert all(v >= checks[0]["lo"] for v in (36.54, 37.65, 38.63, 40.99))
+
+
+def test_a_pattern_of_the_wrong_size_is_fitted_and_hole_5_is_kept():
+    """Live build 18:43 (f97b1e8, one clips+holes close-up at zoom 3905): the drawing's hole pattern was ~5 % too small in
+    the picture (holes 5 -> 4: 379 px predicted, ~405 seen), no single move fitted, the windows stayed beside the holes
+    and hole 5 was left out. The fit now also searches the pattern's size: holes 2, 4, 5 land on their holes."""
+    cx, cy = META["b8_centre"]
+    for i in (1, 2, 3):
+        g = _img(f"rail_b8_round{i}.png")
+        out, move = auto_holes.refine_holes(g, _sites("b8"), centre=(cx, cy))
+        assert move != (0, 0)
+        for k, (tx, ty) in META["b8_true"].items():
+            assert out[k]["found"], (i, k, out[k])
+            assert math.hypot(out[k]["x"] - tx, out[k]["y"] - ty) <= 6, (i, k, out[k], (tx, ty))
+
+
+def test_hole_5_covered_is_ng_on_real_crops():
+    """NG proof, 6/6: hole 5's window taught on round 1 reads it open on rounds 1-3; covered with the plastic round it
+    (ring grey, or the wider surround) it reads far below half the lowest good read."""
+    cx, cy = META["b8_centre"]
+    g0 = _img("rail_b8_round1.png")
+    out, _ = auto_holes.refine_holes(g0, _sites("b8"), centre=(cx, cy))
+    r_px = META["b8"]["mount_hole_5"][2]
+    x, y = out["mount_hole_5"]["x"], out["mount_hole_5"]["y"]
+    mode, thr, ring, roi_r = _window(g0, x, y, r_px)
+    goods = [_area_pct(_img(f"rail_b8_round{i}.png"), x, y, roi_r, mode, thr) for i in (1, 2, 3)]
+    floor = 0.5 * min(goods)
+    assert min(goods) > 90, goods
+    yy, xx = np.ogrid[:g0.shape[0], :g0.shape[1]]
+    d2 = (xx - x) ** 2 + (yy - y) ** 2
+    bad = []
+    for i in (1, 2, 3):
+        g = _img(f"rail_b8_round{i}.png")
+        for lo, hi in ((1.4, 2.0), (2.0, 3.0)):
+            fill = int(np.median(g[(d2 >= (lo * r_px) ** 2) & (d2 <= (hi * r_px) ** 2)]))
+            b = g.copy()
+            cv2.circle(b, (int(round(x)), int(round(y))), int(round(1.2 * r_px)), fill, -1)
+            bad.append(_area_pct(b, x, y, roi_r, mode, thr))
+    assert len(bad) == 6 and all(v < floor for v in bad), (bad, floor)
