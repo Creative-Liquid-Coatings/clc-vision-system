@@ -57,6 +57,7 @@ class ZoomReadBody(BaseModel):
 
 
 class MakeProgramBody(BaseModel):
+    verify_orientation: bool = True
     capture_id: str
     name: str = Field(min_length=1, max_length=80)
     feature_ids: list[str] | None = None
@@ -365,10 +366,16 @@ def make_program_route(body: MakeProgramBody, request: Request) -> dict[str, Any
     except Exception:  # noqa: BLE001 - an imported picture: no camera
         cam_serial = None
     imaging = read_camera_imaging(getattr(ctx, "fleet", None), cam_serial) if cam_serial else {}
+    from ...inspect.orientation_training import OrientationViewError
+
     try:
         prog, report = make_program(pm, np.asarray(image), features=body.feature_ids, name=body.name.strip(),
                                     number=number, part_numbers=body.part_numbers, author=user["name"],
-                                    capture_id=body.capture_id, imaging=imaging, imaging_camera=cam_serial)
+                                    capture_id=body.capture_id, imaging=imaging, imaging_camera=cam_serial,
+                                    verify_orientation=body.verify_orientation)
+    except OrientationViewError as exc:
+        raise ServiceError("orientation-view", str(exc),
+                           "Take another picture and analyse it before teaching. No draft was saved.") from exc
     except AutoProgramError as exc:
         # TIDYA h2: a selection that builds nothing is bad input (422), not a state conflict
         raise ServiceError("bad-selection", str(exc), "Accept at least one feature, then try again.") from exc

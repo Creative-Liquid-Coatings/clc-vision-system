@@ -8,8 +8,9 @@ export class ApiError extends Error {
   }
 }
 
-export async function api(method, path, body, { quiet = false } = {}) {
+export async function api(method, path, body, { quiet = false, timeoutMs } = {}) {
   const opts = { method, headers: {} };
+  if (timeoutMs) opts.signal = AbortSignal.timeout(timeoutMs);
   if (body instanceof FormData) opts.body = body;
   else if (body !== undefined) { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
   const res = await fetch(path, opts);

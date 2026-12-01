@@ -55,11 +55,19 @@ function render(r) {
   const timings = Object.entries(r.timings_ms || {}).map(([k, v]) => ({ k, v }));
   mount(root, el("div", { class: "stack" },
     header(r),
+    r.cosmetic_shadow ? card("Cosmetic AI · shadow only",
+      el("div", {}, r.cosmetic_shadow.status === "complete"
+        ? r.cosmetic_shadow.model + " " + r.cosmetic_shadow.model_version + " · anomaly score " + fmtNum(r.cosmetic_shadow.anomaly_score, 3)
+        : r.cosmetic_shadow.status.replaceAll("_", " ")),
+      r.cosmetic_shadow.status === "complete" ? el("a", { class: "small", href: "/api/results/" + r.id + "/shadow-crop.jpg" },
+        "View aligned crop and AI regions") : null,
+      r.cosmetic_shadow.status === "pending" ? button("Refresh AI result", load) : null) : null,
     card(cardHead("Evidence images", r.pinned ? el("span", { class: "badge s-info", title: "The retention clean-up skips these pictures" }, "kept") : null, keepButton(r)), images),
     card(cardHead("Checks", el("span", { class: "small muted" }, "hover a row to highlight it on the images")), checksTable(r)),
     el("div", { class: "grid-2 collapse-md" },
       card("Traceability", kv([
-        ["Inspection", r.id], ["Part sequence", r.part_seq],
+        ["Inspection", r.id], [r.source === "plc" ? "PLC part sequence" : "Part sequence", r.part_seq],
+        ...Object.entries(r.context || {}).map(([k, v]) => [k[0].toUpperCase() + k.slice(1), v]),
         ["Program", progRev(r.program_number, r.program_revision) + (r.program.name ? " - " + r.program.name : "") + (r.program.found ? "" : " (not found)")],
         ["Signature", el("span", { class: "mono" }, fmtSig(r.program_signature))], ["Variant", r.variant],
         ["Started", fmtTime(r.started_at)], ["Finished", fmtTime(r.finished_at)], ["Source", r.source],

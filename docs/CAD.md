@@ -191,3 +191,37 @@ The scripts are in the lane's scratch folder and are not committed. The numbers 
   part found outside the ROI) instead of teaching a wrong view. Give a pose hint, or teach on a plain matt
   background.
 
+
+### Qualify left/right and orientation on new CAD programs
+
+CAD is optional. For image-only teaching, use **Inspect → Program** with the
+orientation view check on. The instructions below apply only when you choose
+**Build from CAD**. Confirm the part number and visible face if Identify cannot
+distinguish the two.
+The full builder finds resolved mounting holes on the overview: at least three
+well-separated, non-collinear sites must agree with the same pose. It uses them
+before placing inspection windows or moving the camera for close-ups. A nearby
+pose correction is allowed, but independent searches that slide each hole to
+a different feature are not. An equally plausible reflected or rotated pattern,
+too little geometry, or a turn outside the taught ±12° presentation cannot pass.
+A fresh matching Data Matrix is a separate requirement, even if the physical
+orientation passes. Neither check can be switched off in Review.
+
+In **Program Studio → Regression**:
+
+1. Add good captures at different legitimate placements (at least 8 image
+   pixels of displacement or 3° of rotation between two passing positions).
+   Include other good units and the extremes of the actual fixture tolerance.
+2. Add separate physical captures of the opposite hand and the wrong
+   orientation/face. Mark them NG, select **Opposite hand** and **Wrong
+   orientation**, respectively, save and run **Verify (formal)**. The
+   orientation check must cause each rejection; an unreadable label or missing
+   image does not count. Duplicate images do not count as distinct challenges.
+3. Keep a normal-pose, bad or unreadable label challenge for the independent
+   label gate. Check the other defect requirements separately.
+
+If the opposite hand can pass the same hole pattern, expose more distinctive
+holes or molded geometry with a better overview or a keyed fixture before
+releasing the program. A visual check cannot distinguish physical features
+hidden from the camera. Existing recipes are not silently retaught or approved;
+their actual orientation tolerance must be qualified with physical samples.

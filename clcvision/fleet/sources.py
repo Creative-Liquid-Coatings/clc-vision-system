@@ -24,6 +24,7 @@ import threading
 from typing import Any
 
 from ..acquisition import gige_adapter
+from ..acquisition.gige.addresses import remember as remember_gige_ip
 from ..runtime.services import ServiceError
 from . import finder
 
@@ -241,7 +242,7 @@ class CameraSourcesMixin:
         card = self._card_for("insight", entry["serial"], station)
         return {"camera": entry, "card": card, "reachable": bool(card and card["present"])}
 
-    def add_gige_by_ip(self, ip: str, user: str, *, station: str = "") -> dict[str, Any]:
+    def probe_gige_ip(self, ip: str) -> dict[str, Any]:
         try:
             ipaddress.IPv4Address(ip.strip())
         except ValueError as exc:
@@ -255,10 +256,17 @@ class CameraSourcesMixin:
             raise ServiceError("gige-no-answer", f"No GigE Vision camera answered at {ip}.",
                                "Check the address, the cable and that the camera is powered; a firewall may block "
                                "UDP port 3956 answers.")
-        finder.save_gige_ip(self._data_dir, ip)
+        return dev
+
+    def add_gige_by_ip(self, ip: str, user: str, *, station: str = "") -> dict[str, Any]:
+        dev = self.probe_gige_ip(ip)
+        ip = ip.strip()
+        remember_gige_ip(self._data_dir, ip)
+        ok, reason = gige_adapter.available()
         self._audit("fleet.gige_ip_added", user, {"ip": ip, "mac": dev.get("mac"), "serial": dev.get("serial"),
                                                   "model": dev.get("model")}, required=False)
-        card = self._card_for("gige", str(dev.get("serial") or ""), station) if self._registry.driver("gige") else None
+        serial = dev.get("serial") or "MAC-" + str(dev.get("mac") or "").replace(":", "").upper()
+        card = self._card_for("gige", serial, station) if self._registry.driver("gige") else None
         return {"device": dev, "card": card or finder._gige_card(dev, ok, reason), "reachable": bool(dev.get("reachable"))}
 
     def add_watch_folder(self, path: str, pattern: str, name: str, user: str, *, station: str = "",

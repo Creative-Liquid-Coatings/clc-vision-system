@@ -49,7 +49,8 @@ A catalogue entry: `name`, `code`, `kind` (paint | substrate), `refs` (one or mo
    `check = report`: never NG on the paint; values only (measurement ERRORs still show).
 7. **Label cross-check.** `label_tool` = an earlier code.read / text.read. Its text is searched for a catalogue paint code as
    a separate word, or with `label_regex` (group 1 = code, case-insensitive; for packed Data Matrix payloads). A code that
-   differs from the identified paint is NG 25. A label without a recognisable code is not a failure (`label_code` empty).
+   differs from the identified paint is NG 25. By default a label without a recognisable code is not a failure
+   (`label_code` empty); set `require_label_match` for the gated workflow in section 6.
 
 Values: de, margin, confidence, agreement, spots_used, bare_spots, glare_pct, L, a, b, white_gain; paint, code, second,
 label_code, decision. Time per run: 3-4 ms on 1920 x 1080 with two spots (median 3.8 ms on the real captures).
@@ -115,3 +116,70 @@ Offline evaluation: `python scripts/paint_ocr_eval.py` (read-only). The original
 * Tesseract costs ~0.2 s per process start; one call per tool run. If a station needs several text tools per cycle,
   combine them into one ROI or accept ~0.3 s each.
 * The `dates` allow-list makes Tesseract force CLC into digits/APM (harmless junk); use `label` when other text matters.
+
+## 6. V2 requirement: independent label-to-edge paint verification
+
+For an inspection recipe that requires paint verification, a readable label is not sufficient. Require the paint
+measured on the part to independently match the paint code from the same part's label. Thin overspray is supporting
+evidence only at explicitly taught sites. If it cannot distinguish the required paint from substrate and likely
+substitutes, require a painted face, another view or a separate qualified measurement; do not accept on the label alone.
+
+- **Overview and sites:** Locate the part and verify the label. Scan the full *visible* perimeter inside the fixtured
+  contour for candidate bands. Teach representative regions on known-good parts: begin with the outer top lip and label-side
+  mounting flange; consider the long lower flange as a secondary site. Exclude the background, mounting holes, clips,
+  label material, shadows, clipped glare and known substrate. Review each ROI overlay and teach substrate separately.
+- **Optical close-up:** If the overview cannot support a verdict, aim once at the best taught site. Save the overview pose
+  before moving. Verify lens/pose read-back **and** capture a fresh, optically settled image before measuring. Use a fixed
+  fixture and controlled lighting with a taught matte neutral reference in view. Validate the minimum agreeing sites,
+  matching tolerance and runner-up separation from independent good, wrong-color and bare/low-coverage samples.
+- **Decision:** Configure `color.paint` as a gating tool in `must_be` mode with `require_label_match: true`, an
+  upstream `label_tool` and the recipe's approved decoding rule. The strict option requires a successful label tool,
+  an actual paint code, a taught reference and the full configured minimum number of agreeing spots. A confirmed mismatch
+  is NG; missing, unreadable, insufficient or ambiguous evidence must not pass. Do not use nominal display swatches as
+  production references. Existing recipes retain their previous behavior until they opt in.
+- **Return and timing:** Restore the overview in the cleanup path, including on timeout or failed evaluation, and verify
+  the return in pixels against part landmarks, not only motor read-back. Qualify the pixel tolerance against the recipe's
+  tightest ROI. The complete cycle target is **under 6 s** including overview, label, motion, settle, capture, paint decision,
+  return and required durable evidence. Keep the close-up budget bounded; if time or return verification fails, report the
+  issue and do not publish a pass. If one optical round trip cannot fit the complete budget, use a dedicated fixed
+  close-up camera or change the fixture before qualifying the recipe.
+- **Traceability:** Record observed label code, paint/site and reference revision, usable and rejected pixels, dE00,
+  margin, verdict, camera and image identifiers, requested and measured poses, alignment error and stage timings.
+
+### Bench observations (Mac, Test mode)
+
+A manually traced 5–26 px inward band on the 1920×1080 overview covered **69,300 pixels** across five visible perimeter
+zones. The image showed a glossy dark top lip and a reflective strip near the label-side mount. The lower flange was
+darker but had more diffuse variation, and the right rim and inner return included bright narrow reflections and
+mixed surfaces. These are candidate sites, not evidence that the measured paint is Midnight. Warm lighting, unknown
+substrate, reflections and no approved master prevent an independent color verdict from these images.
+
+Five single-site optical round trips with image-settle checks took **4.03–5.59 s** (median **4.49 s**).
+Read-back returned to the original pan/tilt/zoom on all five; phase correlation of the same 1070×740 overview area
+estimated **0.35–2.39 px** residual translation. This is bench evidence, not a production repeatability guarantee.
+The timing excludes integrated label parsing, paint judgment and inspection-record persistence. A four-to-six-second
+mechanical round trip leaves limited time for everything else; avoid a multi-stop optical sweep on every inspection.
+
+### Corner overspray and part rotation
+
+Teach the label-side mounting corner in the part's coordinate frame, not at a screen coordinate. For parts with consistent
+landmarks, select the pattern locator's `keypoints` method and mask the template to the part, excluding movable labels
+and background. A rejected alignment prevents dependent paint tools from measuring. The selected corner must still be
+visible, in frame, and resolved; a rotation in the image cannot recover a hidden surface.
+
+Use `color.paint` with `check: measure` and **report only** to commission a patch without a qualified catalogue. It
+records L*a*b*, usable pixels, rejected glare and, when available, the paint code from a successful label read. It does
+not identify the physical paint, even if the label names it. Keep the upper lip as a separate supporting measurement,
+not an average with the corner. Promote a site to a gating match only after checking approved paint and substrate
+references in the same lighting and camera geometry.
+
+### Mixed parts and moving labels
+
+Qualify the overview on both physical part designs, including their maximum footprint and allowed placement
+variation. Select geometry/checks by part identity, not by paint, and allow all approved color variants per part.
+Find label candidates within the located part's surface rather than fixed screen coordinates. Keep candidate
+detection separate from verification: confirm the intended label by expected part/paint fields or payload;
+secondary stickers, clips and unreadable candidates cannot satisfy the identity gate. Aim one close-up at the
+best candidate when resolution is insufficient, retaining the complete overview for other checks. Qualify
+both part designs with alternate label positions/orientations, multiple stickers, missing/wrong labels,
+and representative color variants; inspect any surfaces not visible in the overview from a separate view.

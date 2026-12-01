@@ -27,6 +27,8 @@ import numpy as np
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import JSONResponse, Response
 
+from ...inspect.orientation_training import OrientationViewError, require_proof, review_map
+from ...inspect.partmap import PartMapError, analyze
 from ...model.program import Program
 from ...runtime.services import AppContext, ServiceError
 from ...setup import arch_liner as A
@@ -125,7 +127,7 @@ def _state(meta: dict[str, Any], program: Program) -> dict[str, Any]:
     tools = [t for t in program.tools if not t.id.startswith(A.CLIP_TEMPLATE_PREFIX)]
     return {**meta, "program": {"name": program.name, "number": program.number,
                                 "tools": [{"id": t.id, "name": t.name, "type": t.type, "enabled": t.enabled,
-                                           "fixture": t.fixture,
+                                           "fixture": t.fixture, "required": t.id in (program.resources.get("required_checks") or {}),
                                            "limits": {k: v.model_dump() for k, v in t.limits.items()},
                                            "params": {k: v for k, v in t.params.items()
                                                       if isinstance(v, (int, float, str, bool)) or v is None}}
@@ -157,6 +159,25 @@ def readability(request: Request, body: dict[str, Any] = Body(...)) -> JSONRespo
     return JSONResponse(to_jsonable({"items": items}))
 
 
+def _orientation(frame: np.ndarray, region: Any) -> dict[str, Any]:
+    try:
+        part_map = analyze(frame, region=region, options={"kinds": ["outline", "holes"]})
+        return review_map(frame, part_map)
+    except (OrientationViewError, PartMapError) as exc:
+        raise ServiceError("orientation-view", str(exc),
+                           "Retake the full part with a margin and its fixed mounting holes in focus.") from exc
+
+
+@router.post("/api/quick-setup/orientation")
+def orientation_preview(request: Request, body: dict[str, Any] = Body(...)) -> JSONResponse:
+    require_at_least(request, "engineer")
+    ids = _ids([body.get("image_id")], "image_id", 1)
+    frame = _load_image(get_ctx(request), ids[0])
+    with _engine_slot():
+        view = _orientation(frame, body.get("region"))
+    return JSONResponse(to_jsonable(view))
+
+
 @router.post("/api/quick-setup")
 def create(request: Request, body: dict[str, Any] = Body(...)) -> JSONResponse:
     """Propose and teach the arch liner program on the masters (nothing is saved to the program store yet)."""
@@ -167,11 +188,32 @@ def create(request: Request, body: dict[str, Any] = Body(...)) -> JSONResponse:
     features = _features(ctx, body.get("camera_serial"))
     frames = _frames(ctx, ids)
     with _engine_slot():
+        orientation = _orientation(frames[0], body.get("region")) if body.get("verify_orientation") is True else None
         try:
             program, report = A.propose(frames, name=name, number=_next_number(ctx), region=body.get("region"),
                                         clips=body.get("clips"), paint=body.get("paint"), camera_features=features)
         except A.RecipeError as exc:
             raise ServiceError("bad-request", str(exc), "Check the pictures and the part box.") from exc
+        if orientation:
+            try:
+                require_proof(program, frames[0], orientation)
+            except OrientationViewError as exc:
+                raise ServiceError("orientation-view", str(exc)) from exc
+            report["orientation_training"] = orientation
+            # Gating checks in this new recipe cannot be switched off to get a good score.
+            checks = program.resources["required_checks"]
+            for tool in program.tools:
+                if tool.id == "dm_code" or (tool.id.startswith("clip_") and tool.gating):
+                    checks[tool.id] = {"type": tool.type, "camera_role": tool.camera_role,
+                                       "fixture": tool.fixture, "minimums": {
+                                           key: lim.lo for key, lim in tool.limits.items() if lim.lo is not None},
+                                       "fixed_params": tool.params if tool.id == "dm_code" else {}}
+            readiness = {"report": report}
+            _refresh(readiness, program, frames)
+            if not all(any(t["id"] == "locator" and t["status"] == "OK" for t in r["tools"])
+                       for r in report["masters"]):
+                raise ServiceError("orientation-view", "The taught pose does not pass on every master.",
+                                   "Check the selected face, placement and lighting before training again.")
         boxes = A.rois_on_image(program, frames[0])
     program = program.model_copy(update={"author": user["name"]})
     meta = {"setup_id": uuid.uuid4().hex[:12], "image_ids": ids, "region": report["region"],
@@ -250,6 +292,9 @@ def edit_tool(request: Request, sid: str, tool_id: str, body: dict[str, Any] = B
     spec = program.tool(tool_id)
     if spec is None or tool_id.startswith(A.CLIP_TEMPLATE_PREFIX):
         raise not_found(f"No check '{tool_id}' in this setup.")
+    protected = (program.resources.get("required_checks") or {}).get(tool_id)
+    if protected and (body.get("enabled") is False or body.get("roi") is not None or body.get("limits") is not None):
+        raise ServiceError("required-check", "This check is required. Return to Teach Position to rebuild it.")
     frames = _frames(ctx, meta["image_ids"])
     with _engine_slot():
         try:
@@ -319,6 +364,11 @@ def save(request: Request, sid: str, body: dict[str, Any] = Body(default={})) ->
     program = program.model_copy(update={"number": number, "name": name, "author": user["name"],
                                          "part_numbers": [p.strip() for p in parts if p.strip()][:20] or
                                          program.part_numbers})
+    if meta["report"].get("orientation_training") and not all(
+        any(t["id"] == "locator" and t["status"] == "OK" for t in r["tools"])
+        for r in meta["report"]["masters"]
+    ):
+        raise ServiceError("orientation-view", "Orientation must pass on every master before saving this new part.")
     errors, _ = program_problems(program)
     if errors:
         raise ServiceError("invalid-program", "The program is not valid: " + " ".join(errors[:3]))

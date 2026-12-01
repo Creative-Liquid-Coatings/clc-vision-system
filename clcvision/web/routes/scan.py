@@ -19,6 +19,7 @@ import numpy as np
 from fastapi import APIRouter, Body, Request
 from fastapi.responses import FileResponse, JSONResponse
 
+from ...acquisition.base import FrameStatus
 from ...runtime.services import AppContext, ServiceError
 from ...scan import scan_features
 from ...scan.build import apply_to_program, build_program
@@ -66,13 +67,24 @@ def _frames(ctx: AppContext, body: dict[str, Any], role: str) -> tuple[list[np.n
         n = max(1, min(MAX_FRAMES, n))
         station = station_id(ctx)
         frames = []
+        provenance = []
         for _ in range(n):
             frame = ctx.fleet.grab(station, role)
             img = getattr(frame, "image", None)
-            if not isinstance(img, np.ndarray) or img.size == 0:
-                raise ServiceError("no-image", "The camera returned no image.", "Check the camera, then scan again.")
+            if frame.status not in (FrameStatus.OK, FrameStatus.NON_PRODUCTION) or not isinstance(img, np.ndarray) or not img.size:
+                raise ServiceError("no-image", "The camera did not return a usable image.",
+                                   "Check the camera, then scan again.")
+            info = {"camera_serial": frame.camera_serial, "frame_id": frame.frame_id,
+                    "timestamp_ns": frame.timestamp_ns, "status": frame.status.name,
+                    "settings_sha256": frame.settings_hash}
+            if frames and (info["camera_serial"] != provenance[0]["camera_serial"]
+                           or info["settings_sha256"] != provenance[0]["settings_sha256"]
+                           or img.shape != frames[0].shape):
+                raise ServiceError("camera-changed", "The camera, its settings, or the frame size changed during the scan.",
+                                   "Wait for the camera to settle, then scan again.")
             frames.append(img)
-        return frames, {"source": "camera", "station": station, "role": role}
+            provenance.append(info)
+        return frames, {"source": "camera", "station": station, "role": role, "captures": provenance}
     raise ServiceError("bad-request", "Give 'image_ids' (library images) or 'camera' ({role, frames}).",
                        "Pick an image in the library or use the live camera.")
 
@@ -99,16 +111,18 @@ def scan_create(request: Request, body: dict[str, Any] = Body(...)) -> JSONRespo
     ctx = get_ctx(request)
     program = parse_program(body["program"]) if body.get("program") is not None else None
     role = _role(body, program)
+    t0 = time.perf_counter()
     frames, source = _frames(ctx, body, role)
+    capture_ms = round((time.perf_counter() - t0) * 1000, 1)
     options = dict(body.get("options") or {}) if isinstance(body.get("options"), (dict, type(None))) else {}
     if body.get("max_candidates") is not None:
         options["max_candidates"] = body["max_candidates"]
-    t0 = time.perf_counter()
     try:
         with _engine_slot():
             scan = scan_features(frames, region=body.get("region"), options=options)
     except ValueError as exc:
         raise ServiceError("bad-scan", f"Cannot scan: {exc}", "Check the region and the images.") from exc
+    scan.timing_ms["capture" if source["source"] == "camera" else "load_images"] = capture_ms
     s = program_scale(program, role) if program is not None else 1.0
     proposals = propose(scan, px_per_mm=s)
     meta = {"role": role, "px_per_mm": s, "source": source,

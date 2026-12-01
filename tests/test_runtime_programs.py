@@ -1,6 +1,9 @@
 import pytest
 
 from clcvision.model.program import ToolSpec, format_signature
+from clcvision.model.required_checks import result_errors
+from clcvision.model.results import ToolResult
+from clcvision.model.status import ToolStatus
 from clcvision.runtime.audit import AuditServiceImpl
 from clcvision.runtime.programs import ProgramServiceImpl
 from clcvision.runtime.services import ServiceError
@@ -148,3 +151,119 @@ def test_invalid_program_rejected(svc):
     with pytest.raises(ServiceError) as e:
         programs.save_draft(make_program(), " ")
     assert e.value.code == "user-required"
+
+
+def required_clip_plan(p):
+    p.resources["required_checks"] = {
+        "clip": {"type": "presence.area", "camera_role": "main", "fixture": "locator",
+                 "minimums": {"area_pct": 27.5}}
+    }
+    from clcvision.model.program import Limits
+    p.tool("clip").limits = {"area_pct": Limits(lo=27.5)}
+    return p
+
+
+@pytest.mark.parametrize("change", ["delete", "report", "disable", "weaken", "remove-plan"])
+def test_required_clips_cannot_be_removed_or_weakened_on_save(svc, change):
+    programs, _, _ = svc
+    p = programs.save_draft(required_clip_plan(make_program()), "alice")
+    if change == "delete":
+        p.tools = [t for t in p.tools if t.id != "clip"]
+    elif change == "report":
+        p.tool("clip").gating = False
+    elif change == "disable":
+        p.tool("clip").enabled = False
+    elif change == "weaken":
+        p.tool("clip").limits["area_pct"].lo = 20.0
+    else:
+        del p.resources["required_checks"]
+    with pytest.raises(ServiceError, match="required check|required-check|Required check"):
+        programs.save_draft(p, "alice", new_revision=True)
+    assert programs.get(7, 1).tool("clip").gating
+
+
+def test_required_label_can_pin_additional_parameters_but_cannot_be_bypassed(svc):
+    programs, _, _ = svc
+    draft = make_program()
+    draft.tools.append(ToolSpec(id="label", type="code.read", fixture=None, params={"formats": ["DataMatrix"]}))
+    draft.resources["required_checks"] = {
+        "label": {"type": "code.read", "camera_role": "main", "fixture": None, "minimums": {},
+                  "fixed_params": {"formats": ["DataMatrix"]}},
+    }
+    saved = programs.save_draft(draft, "alice")
+    rule = saved.resources["required_checks"]["label"]
+    rule["fixed_params"]["expected_regex"] = saved.tool("label").params["expected_regex"] = r"9AW\d{6}"
+    saved = programs.save_draft(saved, "alice")
+    payload = ToolResult("label", ToolStatus.OK, {"format": "DataMatrix", "text": "9AW000004"})
+    assert not result_errors(saved, [payload])
+    for values in ({}, {"format": "QR", "text": "9AW000004"}, {"format": "DataMatrix", "text": "2AW000004"}):
+        assert "label" in result_errors(saved, [ToolResult("label", ToolStatus.OK, values)])
+
+    for key, value in (("presence", "if_present"), ("formats", ["QRCode"]), ("expected_regex", ".*")):
+        tampered = saved.model_copy(deep=True)
+        tampered.tool("label").params[key] = value
+        with pytest.raises(ServiceError, match="Required check|Required label"):
+            programs.save_draft(tampered, "alice")
+    del saved.resources["required_checks"]["label"]["fixed_params"]["expected_regex"]
+    with pytest.raises(ServiceError, match="cannot be removed or weakened"):
+        programs.save_draft(saved, "alice")
+
+
+def test_verification_requires_a_rejection_from_the_required_clip(svc, monkeypatch):
+    programs, _, _ = svc
+    programs.save_draft(required_clip_plan(make_program()), "alice")
+    execute = programs._engine.execute
+
+    def wrong_reject(*args, **kwargs):
+        result = execute(*args, **kwargs)
+        if result.first_fail == "clip":
+            result.first_fail = "locator"
+        return result
+
+    with monkeypatch.context() as m:
+        m.setattr(programs._engine, "execute", wrong_reject)
+        report = programs.verify(7, 1, "alice")
+        assert not report["ok"] and report["missing_required_rejects"] == ["clip"]
+    assert programs.verify(7, 1, "alice")["ok"]
+
+
+def test_release_report_is_revision_bound_and_checks_actual_evidence(svc, monkeypatch):
+    programs, _, _ = svc
+    programs.save_draft(make_program(), "alice")
+    assert not programs.release_readiness(7, 1, "quinn")["approval_ready"]
+    programs.verify(7, 1, "alice")
+    review = programs.release_readiness(7, 1, "quinn")
+    assert review["approval_ready"] and review["report"]["ok_samples"] == 1
+    assert not programs.release_readiness(7, 1, "alice")["approval_ready"]
+    decode = programs._library.load
+    monkeypatch.setattr(programs._library, "load", lambda key: image(NG_LEVEL) if key == "ok1" else decode(key))
+    with pytest.raises(ServiceError, match="missing or changed"):
+        programs.approve(7, 1, "quinn")
+    assert not programs.verify(7, 1, "alice")["ok"]
+    assert programs.get(7, 1).state == "draft"
+
+
+def test_approval_refuses_stale_review_token_and_keeps_activation_separate(svc):
+    programs, _, _ = svc
+    programs.save_draft(make_program(), "alice")
+    programs.verify(7, 1, "alice")
+    review = programs.release_readiness(7, 1, "quinn")
+    with pytest.raises(ServiceError) as exc:
+        programs.approve(7, 1, "quinn", expected_review="0" * 64)
+    assert exc.value.code == "review-changed"
+    programs.approve(7, 1, "quinn", expected_review=review["review_token"])
+    assert programs.active(7) is None
+    proposed = programs.save_draft(programs.get(7, 1), "alice")
+    assert proposed.revision == 2
+    assert programs.release_readiness(7, 2, "quinn")["report"] is None
+
+
+def test_legacy_verified_revision_needs_a_fresh_replay_but_is_not_changed_on_view(svc):
+    programs, store, _ = svc
+    draft = programs.save_draft(make_program(), "alice")
+    store.program_save(draft.model_copy(update={"state": "verified"}))
+    assert "No saved replay" in programs.release_readiness(7, 1, "quinn")["blockers"][0]
+    assert programs.get(7, 1).state == "verified"
+    with pytest.raises(ServiceError) as exc:
+        programs.approve(7, 1, "quinn")
+    assert exc.value.code == "release-evidence"

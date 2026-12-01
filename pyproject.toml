@@ -11,6 +11,13 @@ dependencies = [
 [project.optional-dependencies]
 # Industrial cameras: Basler via pypylon (runtime bundled in the wheel), other GigE Vision via a GenTL producer.
 cameras = ["pypylon>=4", "genicam>=1.4", "harvesters==1.4.3"]
+mac-camera = [
+  "pyobjc-framework-AVFoundation>=12; sys_platform == 'darwin'",
+  "pyobjc-framework-Quartz>=12; sys_platform == 'darwin'",
+  "pyobjc-framework-libdispatch>=12; sys_platform == 'darwin'",
+  "pyusb>=1.3,<2; sys_platform == 'darwin'",
+  "libusb-package>=1.0.30,<2; sys_platform == 'darwin'",
+]
 dev = ["pytest>=8", "httpx>=0.27"]
 
 [tool.pytest.ini_options]

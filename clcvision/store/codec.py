@@ -150,4 +150,5 @@ def inspection_result_from_dict(data: dict[str, Any]) -> InspectionResult:
         challenge_part=data.get("challenge_part"),
         evidence={str(k): str(v) for k, v in (data.get("evidence") or {}).items()},
         source=str(data.get("source") or ""),
+        context={str(k): str(v) for k, v in (data.get("context") or {}).items()},
     )

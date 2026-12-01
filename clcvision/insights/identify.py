@@ -103,6 +103,8 @@ class Probe:
         self.px_per_mm = role_scale(program, self.role)
         self.extent_px = _extent_px(self.locator, self.px_per_mm)
         self.search_roi = (self.locator.params or {}).get("search_area") == "roi"
+        self.full_frame = (self.locator.type == "locate.pattern"
+                           and (self.locator.params or {}).get("method") == "keypoints")
         lim = tool_limits(self.locator).get("score")
         if lim is not None and lim.lo is not None:
             self.limit = float(lim.lo)
@@ -258,22 +260,24 @@ class Identifier:
             else:
                 probes.append(pr)
         probes.sort(key=lambda pr: (pr.number != prefer, pr.number))
-        reduced: dict[str | None, tuple[np.ndarray, float]] = {}
+        reduced: dict[tuple[str | None, bool], tuple[np.ndarray, float]] = {}
         for pr in probes:                       # one reduced copy per camera role, shared by every candidate
-            if pr.role not in reduced:
-                reduced[pr.role] = reduce(_image_for(image, pr.role), self.max_side)  # type: ignore[arg-type]
+            key = (pr.role, pr.full_frame)
+            if key not in reduced:
+                frame = _image_for(image, pr.role)
+                reduced[key] = (frame, 1.0) if pr.full_frame else reduce(frame, self.max_side)
         cands: list[dict[str, Any]] = []
         early = False
         if len(probes) <= 1 or self._workers == 1:
             for pr in probes:
-                c = self._locate(pr, *reduced[pr.role])
+                c = self._locate(pr, *reduced[pr.role, pr.full_frame])
                 cands.append(c)
                 if stop_score is not None and c["passed"] and c["score"] >= stop_score and len(cands) < len(probes):
                     early = True
                     break
         else:
             pool = self._executor()
-            futures = {pool.submit(self._locate, pr, *reduced[pr.role]): pr for pr in probes}
+            futures = {pool.submit(self._locate, pr, *reduced[pr.role, pr.full_frame]): pr for pr in probes}
             for fut in as_completed(futures):
                 c = fut.result()
                 cands.append(c)
@@ -284,10 +288,11 @@ class Identifier:
                         early = any(cancelled)
                         cands.extend(f.result() for f in pending if not f.cancelled())
                     break
-        for c in cands:
-            c["stage"] = "full" if reduced[c["role"]][1] == 1.0 else "coarse"
-        cands.sort(key=lambda c: (c["passed"], c["score"]), reverse=True)
         by_number = {pr.number: pr for pr in probes}
+        for c in cands:
+            pr = by_number[c["number"]]
+            c["stage"] = "full" if reduced[pr.role, pr.full_frame][1] == 1.0 else "coarse"
+        cands.sort(key=lambda c: (c["passed"], c["score"]), reverse=True)
         verify = [c for c in cands if c["stage"] == "coarse"][:self.verify_top]
         if verify:
             fine = self._map(self._fine, [(by_number[c["number"]], _image_for(image, c["role"]), c) for c in verify])
@@ -300,7 +305,7 @@ class Identifier:
         return out
 
     def _decide(self, cands: list[dict[str, Any]], probes: list[Probe],
-                reduced: dict[str | None, tuple[np.ndarray, float]]) -> dict[str, Any]:
+                reduced: dict[tuple[str | None, bool], tuple[np.ndarray, float]]) -> dict[str, Any]:
         result: dict[str, Any] = {"best": None, "confidence": 0.0, "margin": None, "decided_by": None,
                                   "candidates": cands, "text": ""}
         if not cands or not cands[0]["passed"]:
@@ -318,7 +323,7 @@ class Identifier:
                 pr = by_number.get(c["number"])
                 if pr is not None and pr.colour_program is not None:
                     try:
-                        c["colour"] = self._colour(pr, *reduced[pr.role])
+                        c["colour"] = self._colour(pr, *reduced[pr.role, pr.full_frame])
                     except Exception as exc:  # noqa: BLE001
                         c["colour"] = {"passed": False, "status": "ERROR", "message": str(exc)}
             winners = [c for c in tied if (c.get("colour") or {}).get("passed")]

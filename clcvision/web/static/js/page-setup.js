@@ -8,11 +8,11 @@ import { el, api, toast, fmtNum, progRev } from "/static/js/common.js";
 import { can, needRole, card, cardHead, button, act, mount, errorBox, signIn, helpTip, confirmBox } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
-const STEPS = [[1, "Camera"], [2, "Master images"], [3, "Part position"], [4, "Checks"], [5, "Test"], [6, "Save & run"]];
+const STEPS = [[1, "Set image"], [2, "Capture masters"], [3, "Teach position"], [4, "Add checks"], [5, "Verify"], [6, "Release workflow"]];
 const PAINTS = [["auto", "Auto (from the Data Matrix)"], ["2AW", "Glacier White (2AW)"], ["1AW", "Midnight (1AW)"]];
 const S = { step: 1, bindings: [], programs: [], cols: [], role: "main", paint: "auto", name: "", part: "", images: [],
   read: null, region: null, clips: [], mark: "part", setup: null, tests: null, extra: [], sel: null, tool: null, draw: null,
-  number: null, saved: null, busy: "", live: { stop: false, url: null, running: false } };
+  verifyOrientation: true, orientation: null, number: null, saved: null, busy: "", live: { stop: false, url: null, running: false } };
 const $id = (id) => document.getElementById(id);
 const imgUrl = (id) => "/api/library/images/" + encodeURIComponent(id) + ".png";
 const thumbUrl = (id) => "/api/library/images/" + encodeURIComponent(id) + "/thumb.jpg";
@@ -27,6 +27,7 @@ const WORD = { good: "Good", sharp: "Sharp", ok: "Good", marginal: "Marginal", s
 
 function reachable(n) {
   if (n <= 2) return true;
+  if (n === 6) return !!S.setup && !!S.tests;
   if (n === 3) return S.images.length > 0;
   return !!S.setup;
 }
@@ -139,7 +140,7 @@ async function tickLive() {
   if (!serial) { info.textContent = ""; livePlaceholder("No camera on role " + S.role + "."); setTimeout(tickLive, 1500); return; }
   if (!can("technician")) { info.textContent = "The live picture needs the Technician role (Sign in, top right)."; S.live.running = false; return; }
   try {
-    const res = await fetch("/api/cameras/live/" + encodeURIComponent(serial) + ".jpg?w=960&t=" + Date.now(), { cache: "no-store" });
+    const res = await fetch("/api/cameras/live/" + encodeURIComponent(serial) + ".jpg?w=960&t=" + Date.now(), { cache: "no-store", signal: AbortSignal.timeout(4500) });
     if (!res.ok) {
       const b = await res.json().catch(() => ({}));
       info.textContent = "";
@@ -151,8 +152,10 @@ async function tickLive() {
       setTimeout(tickLive, [2000, 4000, 8000, 15000][Math.min(3, S.live.fails - 1)]);
       return;
     }
+    const blob = await res.blob();
+    if (img !== $id("qs-live") || serial !== serialFor(S.role)) { setTimeout(tickLive, 0); return; }
     S.live.fails = 0;
-    const url = URL.createObjectURL(await res.blob());
+    const url = URL.createObjectURL(blob);
     img.onload = () => { if (S.live.url) URL.revokeObjectURL(S.live.url); S.live.url = url; };
     img.src = url;
     img.hidden = false;
@@ -259,7 +262,7 @@ function mastersStep() {
     nav(button("Back", () => go(1)), button("Next: part position", () => go(3), { kind: "primary big", disabled: !S.images.length, why: "Take or pick pictures first." })));
 }
 
-function resetSetup() { S.setup = null; S.tests = null; S.saved = null; S.sel = null; S.tool = null; S.region = S.region || null; }
+function resetSetup() { S.orientation = null; S.setup = null; S.tests = null; S.saved = null; S.sel = null; S.tool = null; S.region = S.region || null; }
 
 // ------------------------------------------------------------------------------------------------ 3. part position
 function positionStep() {
@@ -268,26 +271,45 @@ function positionStep() {
   if (S.region) boxes.push({ ...S.region, cls: "part", label: "Part" });
   const cw = size ? Math.max(24, Math.round(0.04 * (S.region ? Math.max(S.region.w, S.region.h) : Math.max(size[0], size[1])))) : 48;
   S.clips.forEach((c, i) => boxes.push({ x: c.x - cw / 2, y: c.y - cw * 0.425, w: cw, h: cw * 0.85, cls: "clip", label: "Clip " + (i + 1) }));
+  for (const site of (S.orientation?.sites || [])) {
+    boxes.push({ x: site.xy[0] - site.radius, y: site.xy[1] - site.radius,
+      w: 2 * site.radius, h: 2 * site.radius, cls: "ok", label: site.id });
+  }
   const pic = picture(imgUrl(S.images[0]), boxes, { size, alt: "Master picture: draw the part box, click the clips",
-    onDraw: S.mark === "part" ? (b) => { S.region = b; resetSetupKeepRegion(); render(); } : null,
+    onDraw: S.mark === "part" ? (b) => { S.region = b; S.orientation = null; resetSetupKeepRegion(); render(); } : null,
     onClick: S.mark === "clips" ? (p) => { if (S.clips.length >= 8) { toast("At most 8 clips.", "warn"); return; } S.clips.push(p); resetSetupKeepRegion(); render(); } : null });
   const seg = el("div", { class: "seg", role: "group", "aria-label": "What to mark" },
     el("button", { type: "button", "aria-pressed": String(S.mark === "part"), onclick: () => { S.mark = "part"; render(); } }, "Part box"),
     el("button", { type: "button", "aria-pressed": String(S.mark === "clips"), onclick: () => { S.mark = "clips"; render(); } }, "Clips"));
   const status = el("div", { id: "qs-build", class: "qs-busy" });
+  const verify = el("input", { type: "checkbox", checked: S.verifyOrientation, onchange: (e) => {
+    S.verifyOrientation = e.target.checked; S.orientation = null; resetSetupKeepRegion(); render();
+  } });
+  const review = button("Review orientation view", (e, b) => act(b, async () => {
+    const image = S.images[0], region = S.region;
+    const result = await api("POST", "/api/quick-setup/orientation", { image_id: image, region });
+    if (S.images[0] === image && S.region === region && S.verifyOrientation) {
+      S.orientation = result; render();
+    }
+  }), { disabled: !S.verifyOrientation || !can("engineer") });
   const build = button(S.setup ? "Build again" : "Build the program", async (e, b) => {
     const t0 = performance.now();
     const tick = setInterval(() => { status.textContent = "Reading the code, finding the sticker, teaching the part and the clips... " + Math.round((performance.now() - t0) / 1000) + " s"; }, 500);
     try {
       const r = await act(b, () => api("POST", "/api/quick-setup", { image_ids: S.images, region: S.region, clips: S.clips, paint: S.paint,
-        name: S.name, camera_serial: serialFor(S.role) }));
-      if (r) { S.setup = r; S.tests = null; S.saved = null; S.tool = null; S.step = 4; render(); }
+        name: S.name, camera_serial: serialFor(S.role), verify_orientation: S.verifyOrientation }));
+      if (r) { S.setup = r; S.orientation = r.report.orientation_training || null; S.tests = null; S.saved = null; S.tool = null; S.step = 4; render(); }
     } finally { clearInterval(tick); status.textContent = ""; }
   }, { kind: "primary big", disabled: !can("engineer"), why: needRole("engineer") });
-  return card(cardHead(el("h2", {}, "3  Part position"), el("span", { class: "small muted" }, "Drag a box around the part. Then click each spring clip.")),
+  return card(cardHead(el("h2", {}, "Teach position"), el("span", { class: "small muted" }, "Drag a box around the part. Then click each spring clip.")),
     el("div", { class: "qs-body" },
       el("div", { class: "stack-s" }, pic),
       el("div", { class: "stack" }, seg,
+        el("label", { class: "row gap-s" }, verify, "Prove hand and orientation (no CAD needed)"),
+        review,
+        S.orientation ? el("div", { class: "banner ok", role: "status" },
+          S.orientation.sites.length + " fixed landmarks visible. View ready for teaching, not qualified for release.") :
+          S.verifyOrientation ? el("div", { class: "small muted" }, "Show the entire part with a margin and keep the fixed mounting holes in focus.") : null,
         el("div", { class: "small" }, S.region ? "Part box: " + S.region.w + " x " + S.region.h + " px." : "No part box: the whole picture is used."),
         el("div", { class: "stack-s" }, el("b", {}, S.clips.length + " clip" + (S.clips.length === 1 ? "" : "s")),
           S.clips.map((c, i) => el("div", { class: "row gap-s" }, el("span", { class: "mono small" }, "Clip " + (i + 1) + " at " + c.x + ", " + c.y),
@@ -329,17 +351,19 @@ function checksStep() {
   const rep = S.setup.report, facts = rep.facts || {};
   const tools = rep.tools || [];
   const list = el("div", { class: "qs-checks" }, tools.map((t) => {
-    const chk = el("input", { type: "checkbox", checked: t.enabled, "aria-label": "Use " + t.name });
+    const required = S.setup.program.tools.some((spec) => spec.id === t.id && spec.required);
+    const chk = el("input", { type: "checkbox", checked: t.enabled, disabled: required,
+      "aria-label": required ? t.name + " (required)" : "Use " + t.name });
     chk.addEventListener("click", (e) => e.stopPropagation());
     chk.addEventListener("change", () => setEnabled(t.id, chk.checked));
     const ok = t.ok === t.n;
     return el("div", { class: "qs-check" + (S.tool === t.id ? " sel" : ""), onclick: () => { S.tool = S.tool === t.id ? null : t.id; render(); } },
-      chk, el("div", {}, el("div", { class: "qs-what" }, t.name), el("div", { class: "small muted" }, t.what),
+      chk, el("div", {}, el("div", { class: "qs-what" }, t.name, required ? " · Required" : ""), el("div", { class: "small muted" }, t.what),
         el("div", { class: "qs-found" }, found(t)), !ok && t.message ? el("div", { class: "small" }, t.message) : null),
       el("span", { class: "badge " + (!t.enabled ? "" : ok ? "ok" : "ng") }, t.enabled ? t.ok + "/" + t.n + " OK" : "off"));
   }));
   const warns = rep.warnings || [];
-  return card(cardHead(el("h2", {}, "4  Checks"), el("span", { class: "small muted" }, "Proposed from the masters. Untick what you do not want; click a check to see its box.")),
+  return card(cardHead(el("h2", {}, "4  Checks"), el("span", { class: "small muted" }, "Click a check to see its box. Required checks cannot be switched off.")),
     el("div", { class: "qs-body" },
       el("div", { class: "stack-s" }, picture(viewUrl(S.setup.image_ids[0]), S.tool ? toolBoxes(S.tool) : [], { size: S.setup.image_size, alt: "Master 1 with the checks" }),
         el("dl", { class: "qs-facts" },
@@ -395,6 +419,8 @@ function fixPanel() {
   const t = tools.find((x) => x.id === S.tool) || tools[0];
   const pick = el("select", { "aria-label": "Check to fix" }, tools.map((x) => el("option", { value: x.id, selected: x.id === t.id }, x.name)));
   pick.addEventListener("change", () => { S.tool = pick.value; S.toolAuto = false; S.draw = null; render(); });
+  if (t.required) return el("div", { class: "stack-s" }, pick,
+    el("p", { class: "small muted" }, "This check is required. Return to Teach position to rebuild it from a better view."));
   const box = S.setup.boxes[t.id];
   const follows = t.fixture === "dm_find" || t.fixture === "sticker_find";
   const drawPic = picture(viewUrl(S.setup.image_ids[0], 1280), [...(box ? [{ ...box, cls: "sel", label: t.name }] : []), ...(S.draw ? [{ ...S.draw, cls: "new", label: "new box" }] : [])],
@@ -451,14 +477,14 @@ function testStep() {
     el("div", { class: "row gap-s wrap" }, el("span", { class: "qs-big " + (cur.ok ? "ok" : "ng") }, cur.ok ? "OK" : "NG"),
       el("span", {}, cur.ok ? "All checks pass." : (cur.first_fail ? el("span", {}, el("b", {}, cur.first_fail.name), ": " + (cur.first_fail.message || "")) : cur.total))),
     cur.total === "NOT_EVALUATED" && !cur.tools.length ? null : picture(viewUrl(cur.image_id), [], { size: S.setup.image_size, alt: "Test picture with the checks" })) : null;
-  return card(cardHead(el("h2", {}, "5  Test"), el("span", { class: "small muted" }, "The program on every master and on any library picture. Fix here without leaving the flow.")),
+  return card(cardHead(el("h2", {}, "Verify on saved images"), el("span", { class: "small muted" }, "The program on every master and on any library picture. Fix here without leaving the flow.")),
     el("div", { class: "row gap-s wrap", style: { marginBottom: "10px" } },
       el("span", { class: "badge " + (res.length && nOk === res.length ? "ok" : res.length ? "ng" : "") }, res.length ? nOk + " / " + res.length + " OK" : "not run"),
       button(S.busy === "test" ? "Testing..." : "Run the test again", () => runTest(), { kind: "primary", disabled: S.busy === "test" }), colSel, add,
       S.busy ? el("span", { class: "qs-busy" }, el("span", { class: "spinner" }), " working...") : null),
     tiles,
     el("div", { class: "qs-body", style: { marginTop: "12px" } }, big || el("div", { class: "muted" }, "Pick a picture."), fixPanel()),
-    nav(button("Back", () => go(4)), button("Next: save & run", () => go(6), { kind: "primary big" })));
+    nav(button("Back", () => go(4)), button("Next: release workflow", () => go(6), { kind: "primary big", disabled: !S.tests })));
 }
 
 // ------------------------------------------------------------------------------------------------ 6. save & run
@@ -478,7 +504,7 @@ function saveStep() {
     if (badMasters.length && !(await confirmBox("Masters fail",
       "The program fails on " + badMasters.length + " of " + res.filter((r) => r.master).length + " master pictures (" +
       [...new Set(badMasters.map((r) => (r.first_fail && r.first_fail.name) || r.total))].join(", ") + "). " +
-      "Good parts will come out NG until that check is fixed in step 5 or switched off in step 4. Save anyway?", "Save anyway"))) return;
+      "Good parts will come out NG until that check is fixed in step 5 before release. Save this as a bench draft anyway?", "Save anyway"))) return;
     // A trial runs in Test mode only (the station refuses it in Production): offer the switch first, never silently.
     const st = await api("GET", "/api/station/status", undefined, { quiet: true }).catch(() => null);
     if (st && st.mode && st.mode !== "test") {
@@ -496,7 +522,7 @@ function saveStep() {
     if (run && r.saved.trial && r.saved.trial.set) location.href = r.run_url || "/run";
     else render();                                    // not on trial: stay and show why (the banner below)
   };
-  return card(cardHead(el("h2", {}, "6  Save & run"), el("span", { class: "small muted" }, "Saved as a draft and put on trial on this station (Test mode). Quality approves later.")),
+  return card(cardHead(el("h2", {}, "Save draft for bench trial"), el("span", { class: "small muted" }, "Saved as a draft and put on trial on this station (Test mode). Quality approves later.")),
     el("div", { class: "qs-body" },
       el("div", { class: "stack" },
         el("label", { class: "f" }, "Program number (the PLC selects it by this number)", num),
@@ -508,7 +534,7 @@ function saveStep() {
           "Program " + progRev(S.saved.number, S.saved.revision) + " saved as a draft."),
           S.saved.trial.set ? "It is on trial: the Run page shows its results (TEST)." : "Not on trial: " + (S.saved.trial.why || ""),
           el("div", { class: "row gap-s wrap", style: { marginTop: "8px" } }, el("a", { class: "btn primary", href: "/run" }, "Open Run"),
-            el("a", { class: "btn", href: "/programs/" + S.saved.number + "/studio" }, "Open in Studio")))) : null),
+            el("a", { class: "btn", href: "/programs/" + S.saved.number + "/studio?rev=" + S.saved.revision }, "Open verification and approval in Studio")))) : null),
       el("div", { class: "stack-s" },
         el("div", { class: "banner " + (res.length && nOk === res.length ? "ok" : "warn") }, el("div", {}, el("div", { class: "b-title" },
           res.length ? "Test: " + nOk + " of " + res.length + " pictures OK." : "Not tested yet."),

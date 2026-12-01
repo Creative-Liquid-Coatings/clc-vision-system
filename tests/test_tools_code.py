@@ -105,7 +105,7 @@ ANYWHERE = {"search": "anywhere", "formats": ["DataMatrix", "QRCode"]}
 def test_search_defaults_to_the_roi_as_before():
     from clcvision.tools.code import CodeRead
     spec = {p.name: p for p in CodeRead.PARAMS}["search"]
-    assert spec.default == "roi" and spec.choices == ("roi", "anywhere")
+    assert spec.default == "roi" and {"roi", "anywhere"} <= set(spec.choices)
 
 
 @pytest.mark.parametrize("cx,cy,angle", [(260, 190, 0.0), (1560, 820, 25.0), (960, 960, -40.0), (1800, 140, 90.0)])
@@ -120,6 +120,21 @@ def test_anywhere_reads_a_small_code_wherever_it_is_in_a_busy_frame(cx, cy, angl
     assert res.values["decode_pass"].startswith(("label", "texture"))
     assert res.values["module_px"] == pytest.approx(3.0, rel=0.3)
     assert elapsed < 1.0
+
+
+def test_close_up_reads_large_paper_label_and_rejects_an_unreadable_one():
+    text = "CLC-12345-A7"
+    patch = np.full((240, 440), 235, dtype=np.uint8)
+    code = code_image(text, "DataMatrix", 6)
+    h, w = code.shape
+    patch[35:35 + h, 225:225 + w] = code
+    img = _place(np.full((450, 650), 75, dtype=np.uint8), patch, 310, 215, 7)
+    spec = tool("c", "code.read", _whole(img), params={"search": "labels", "upscale_3x": True})
+    result = run_tool(img, spec)
+    assert result.status == ToolStatus.OK and result.values["text"] == text
+    assert result.values["decode_pass"].startswith("paper")
+    blank = _place(np.full_like(img, 75), np.full_like(patch, 235), 310, 215, 7)
+    assert run_tool(blank, spec).status == ToolStatus.NG
 
 
 def test_anywhere_counts_every_code_and_the_regex_picks_one():
@@ -279,7 +294,7 @@ def test_find_can_skip_the_spot_an_earlier_finder_chose():
     # search keeps the turned sticker out by its size (its box grows when it is turned).
     from clcvision.testing.programs import context
     from clcvision.tools.base import create
-    img = _place(_place(_dark_clutter(23), _label("26241A63034581AW000039", scale=1), 600, 760), _sticker(), 1140, 410, 70.0)
+    img = _place(_place(_dark_clutter(23), _label("26999Z99999991AW123456", scale=1), 600, 760), _sticker(), 1140, 410, 70.0)
     dm = run_tool(img, tool("dm", "code.find", _whole(img), params={"kinds": "labels", "min_area_mm2": 5500 / S ** 2}))
     assert dm.status == ToolStatus.OK and abs(dm.pose.x - 600) < 60 and abs(dm.pose.y - 760) < 40
     spec = tool("st", "code.find", _whole(img), params={"kinds": "labels", "exclude_tools": ["dm"]})
@@ -297,7 +312,7 @@ def test_find_can_skip_the_spot_an_earlier_finder_chose():
 def test_find_judges_a_turned_label_by_its_own_size_not_its_upright_box():
     # A date sticker turned 45 degrees has an upright box about twice its own area: it passed the Data Matrix label
     # search's minimum area and, scoring higher, could take the label's place (2026-11-22, program 12).
-    img = _place(_place(_dark_clutter(24), _label("26241A63034581AW000039", scale=1), 600, 760), _sticker(), 1140, 410, 45.0)
+    img = _place(_place(_dark_clutter(24), _label("26999Z99999991AW123456", scale=1), 600, 760), _sticker(), 1140, 410, 45.0)
     res = run_tool(img, tool("dm", "code.find", _whole(img), params={"kinds": "labels", "min_area_mm2": 4000 / S ** 2}))
     assert res.status == ToolStatus.OK and res.values["count"] == 1
     assert abs(res.pose.x - 600) < 60 and abs(res.pose.y - 760) < 40

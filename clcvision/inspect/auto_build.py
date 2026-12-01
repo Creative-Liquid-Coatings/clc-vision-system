@@ -306,11 +306,15 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
         if alt["part_number"] != pn and alt.get("pose"):
             cad_res["pose_hints"][alt["part_number"]] = alt["pose"]
     main = CameraRole(role=MAIN, features=dict(home_features or {}), nominal_mm_per_px=round(1.0 / s, 6))
+    prove_orientation = bool(twin or ident.get("hand") in ("LH", "RH"))
+    if prove_orientation and (not ident.get("confident") or ident.get("decided_by") == "single"):
+        raise ValueError("Left and right could not be told apart on this picture. Confirm the actual part number "
+                         "and face, pick its drawing and plan again before teaching.")
     tools: list[ToolSpec] = [ToolSpec(
         id="locator", type="locate.cad", name=f"Part {pn} (from its drawing)", fixture=None,
         roi=ROISpec(shape="rect", cx=round((bx0 + bx1) / 2 / s, 3), cy=round((by0 + by1) / 2 / s, 3),
                     w=round((bx1 - bx0) / s, 3), h=round((by1 - by0) / s, 3)),
-        params={"part_numbers": parts, "expected_part": pn, "focal_px": round(float(ident["focal_px"]), 2),
+        params={"part_numbers": parts[:1] if prove_orientation else parts, "expected_part": pn, "focal_px": round(float(ident["focal_px"]), 2),
                 "search": "auto", "search_area": "roi"},
         reasons=[Reason(code=1, text="Part not found or wrong part", action="Check the part, its hand and that it "
                                                                          "lies in view.")])]
@@ -341,6 +345,26 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                                params={"cad_tool": "locator"}))
     rows["silhouette"] = {"id": "silhouette", "name": "Outline vs drawing", "shot": "overview",
                           "check": "Short shot / flash", "tool": "silhouette"}
+    if prove_orientation:
+        from ..cad import orientation
+
+        locator = prog.tools[0]
+        reference = orientation.teach(_gray(overview), pose, sites, max(bx1 - bx0, by1 - by0))
+        locator.params.update(orientation_required=True, angle_range_deg=12.0)
+        prog.resources["cad_orientation"] = {"locator": reference}
+        prog.resources["required_checks"] = {"locator": {
+            "type": locator.type, "camera_role": locator.camera_role, "fixture": None, "minimums": {},
+            "fixed_params": {k: locator.params[k] for k in ("expected_part", "orientation_required", "angle_range_deg")},
+        }}
+        checked = execute(prog, imgs).tools[0]
+        if checked.status != ToolStatus.OK:
+            raise ValueError(f"Cannot teach a reliable left/right orientation: {checked.message}. "
+                             "Expose at least three spaced, asymmetric mounting holes in the overview, "
+                             "then capture and teach again.")
+        pose = checked.pose or pose
+        rows["locator"]["check"] = f"{pn}: {len(reference['landmarks'])} mounting holes verify hand and orientation"
+        notes.append("Orientation is mandatory. Before approval, verify separate captures of the opposite hand, "
+                     "wrong orientation, and good parts repositioned within the intended placement tolerance.")
     site_px = [(st["x"], st["y"]) for st in sites]
     mask = part_mask
     if mask is None:
@@ -536,6 +560,11 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
     report = _settle(prog, imgs, notes, dropped, rows, part_numbers=parts)
     # lane LABEL: the label's expected fields (part number, hand, colour name) from every good round, the colour named
     report["label"] = teach_label(prog, [imgs] + list(rounds or []), rows, notes, pn, ident.get("hand") or "")
+    if prove_orientation:
+        _require_label_decode(prog, imgs, rows, notes)
+        final = verify(prog, imgs)
+        report["verification"] = {**final, "tools": [
+            {"id": key, **result} for key, result in final["tools"].items()]}
     report["clips"] = clip_summary(sites, prog)
     notes.append(report["clips"]["text"])
     report["rounds"] = 1 + len(rounds or [])
@@ -561,6 +590,8 @@ def build_program(*, overview: np.ndarray, ident: dict[str, Any], plan: dict[str
                    "left_out_sites": left_out, "label_texts": label_texts, "text_reader": read_text,
                    "hand_check": hand_check(ident, label_texts, hands)})
     if report["hand_check"].get("agrees") is False:
+        if prove_orientation:
+            raise ValueError(report["hand_check"]["text"])
         notes.append(report["hand_check"]["text"])
     # lane PIN: the camera's full imaging state the pictures were taken with (exposure, gain, white balance, ...),
     # for the main role and every close-up role of the same camera - the station writes and keeps exactly these
@@ -600,6 +631,33 @@ def hand_check(ident: dict[str, Any], texts: list[str], hands: dict[str, str]) -
             "text": f"{why[0].upper() + why[1:]}, but the part was identified as {pn} {hands.get(pn, '')}: check the "
                     "part and its hand before saving."}
 
+
+
+def _require_label_decode(prog: Program, images: dict[str, np.ndarray], rows: dict[str, dict[str, Any]],
+                          notes: list[str]) -> None:
+    label = prog.tool("label")
+    if label is None:
+        raise ValueError("No label shot was taught. Include a readable label before saving the orientation recipe.")
+    code = label
+    if label.type != "code.read":
+        code = label.model_copy(update={"id": "label_code", "name": "Required label decode",
+                                        "type": "code.read", "limits": {}, "reasons": []}, deep=True)
+        prog.tools.append(code)
+        rows[code.id] = {**rows.get("label", {}), "id": code.id, "tool": code.id, "name": code.name}
+    code.params = {"formats": ["DataMatrix"], "search": "anywhere", "presence": "required"}
+    read = next(r for r in execute(prog, images).tools if r.tool_id == code.id)
+    text = read.values.get("text")
+    if read.status != ToolStatus.OK or not isinstance(text, str) or not text:
+        raise ValueError("The reference Data Matrix could not be read. Reframe or zoom the label shot and teach again.")
+    regex, why = code_pattern(text)
+    code.params["expected_regex"] = regex
+    prog.resources["required_checks"][code.id] = {
+        "type": code.type, "camera_role": code.camera_role, "fixture": code.fixture, "minimums": {},
+        "fixed_params": dict(code.params),
+    }
+    rows[code.id].update({"check": "Matching Data Matrix required on every trigger", "expected": why,
+                          "status": "OK", "type": code.type, "values": read.values})
+    notes.append("A fresh matching Data Matrix is required separately from the mounting-hole orientation check.")
 
 def _label_tools(prog: Program, role: str, fixture: str, roi: ROISpec, label_content: str | None,
                  row: dict[str, Any], rows: dict[str, dict[str, Any]], read_text: bool) -> None:
@@ -1064,7 +1122,16 @@ def leave_out(prog: Program, ids: list[str] | set[str]) -> tuple[Program, list[s
     """A copy of the program without the given checks, the checks that follow them (fixture) and aimed close-up roles
     with no check left. Returns (program, ids removed). The locator always stays."""
     out = prog.model_copy(deep=True)
-    gone = {i for i in ids if i != "locator" and out.tool(i) is not None}
+    from ..model.required_checks import required_checks
+
+    protected = {"locator", *required_checks(out)}
+    parent = {tool.id: tool.fixture for tool in out.tools}
+    for key in list(protected):
+        fixture = parent.get(key)
+        while fixture and fixture not in protected:
+            protected.add(fixture)
+            fixture = parent.get(fixture)
+    gone = {i for i in ids if i not in protected and out.tool(i) is not None}
     changed = True
     while changed:
         changed = False

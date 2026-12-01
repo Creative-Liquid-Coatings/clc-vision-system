@@ -7,6 +7,7 @@ thread with its own wall-clock limit, and an exception in one driver never hides
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -86,6 +87,9 @@ def _build_ptzsim(settings: Any) -> CameraDriver:
 
 
 def _build_uvc(settings: Any) -> CameraDriver:
+    if sys.platform == "darwin":
+        from .uvc_macos import MacUVCDriver
+        return MacUVCDriver()
     from .uvc import UVCDriver
     return UVCDriver()
 

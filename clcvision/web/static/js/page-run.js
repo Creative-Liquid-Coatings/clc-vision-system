@@ -17,6 +17,7 @@ import { el, svgEl, api, fmtNum, fmtTime, badge, statusClass, triggerCount, whyL
 import { can, needRole, errorBox, mount, cardHead, button, act, onLive, fmtAge, lockButton, helpTip, helpTipRight, signIn, confirmBox, limitsText, vbar } from "/static/js/ui.js";
 import { zoomViewer, toolNo } from "/static/js/overlay.js";
 import "/static/js/run-extras.js";   // automatic trigger and part identification (lead), mounted into #rb-extras
+import { refreshQuality } from "/static/js/run-quality.js";
 import { devicePicker } from "/static/js/device-picker.js";
 
 const root = document.getElementById("root");
@@ -67,8 +68,8 @@ const isReject = (name) => !["OK", "CHALLENGE_PASS", "TEST", "NONE"].includes(na
 const pad3 = (n) => String(n).padStart(3, "0");
 
 const TILE = {
-  OK: ["ok", "OK"], NG: ["ng", "NG"], NOT_EVALUATED: ["ne", "NOT EVALUATED"], TIMEOUT: ["ng", "NG - TIMEOUT"],
-  ABORTED: ["ng", "NG - ABORTED"], TEST: ["warn", "TEST"], CHALLENGE_PASS: ["ok", "CHALLENGE PASS"],
+  OK: ["ok", "OK"], NG: ["ng", "NG"], NOT_EVALUATED: ["ne", "NOT EVALUATED"], TIMEOUT: ["ne", "NOT EVALUATED — TIMEOUT"],
+  ABORTED: ["ne", "NOT EVALUATED — ABORTED"], TEST: ["warn", "TEST"], CHALLENGE_PASS: ["ok", "CHALLENGE PASS"],
   CHALLENGE_FAIL: ["ng", "CHALLENGE FAIL"], NONE: ["nr", "NO JUDGEMENT"],
 };
 const SHORT = { OK: "OK", NG: "NG", NOT_EVALUATED: "NE", TIMEOUT: "TO", ABORTED: "AB", TEST: "T", CHALLENGE_PASS: "CP", CHALLENGE_FAIL: "CF", NONE: "-" };
@@ -76,7 +77,7 @@ const CHIP = { OK: "OK", NG: "NG", NOT_EXECUTED: "--", ERROR: "ERR", REPORT_ONLY
 const ms = (v) => (v === null || v === undefined ? "-" : fmtNum(v, 0) + " ms");
 const sleep = (t) => new Promise((r) => setTimeout(r, t));
 const has = (v) => v !== null && v !== undefined;
-const filmClass = (name) => (name === "OK" || name === "CHALLENGE_PASS" ? "ok" : name === "NOT_EVALUATED" ? "ne" : name === "TEST" ? "warn" : "ng");
+const filmClass = (name) => (name === "OK" || name === "CHALLENGE_PASS" ? "ok" : ["NOT_EVALUATED", "TIMEOUT", "ABORTED"].includes(name) ? "ne" : name === "TEST" ? "warn" : "ng");
 
 // Run a part of the screen only when its content changed.
 function changed(part, key) {
@@ -87,6 +88,7 @@ function changed(part, key) {
 
 // ------------------------------------------------------------------------------------------------ judgement
 function judgeView(st, r) {
+  if (st.busy) return ["nr", "INSPECTING", "Waiting for the current result", ""];
   if (view === "hist" && r) {
     const [cls, text] = TILE[r.total_name] || ["nr", r.total_name];
     return [cls, text, whyLine(r), metaLine(r)];
@@ -104,7 +106,7 @@ function judgeView(st, r) {
 
 function whyLine(r) {
   const f = r.first_fail_detail;
-  if (r.total_name === "OK") return "All checks passed";
+  if (r.total_name === "OK") return "Required checks passed";
   return f ? f.name + ": " + (f.message || String(f.status_name || "").replaceAll("_", " ")) : (r.headline || "");
 }
 // night 2 QA: with "Identify part" on, each part is judged by the program that recognised it - the tile names it
@@ -127,7 +129,16 @@ function firstFail(r) {
   const ne = r.total_name === "NOT_EVALUATED";
   return el("div", { class: "firstfail" + (ne ? " ne" : ""), role: "note" },
     el("div", { class: "ff-act", title: (f && f.action) || r.action || "" }, el("span", { class: "ff-label" }, "Action"), (f && f.action) || r.action || "-"),
-    f && f.reason_code !== null ? el("div", { class: "ff-code muted small" }, "Reason code " + f.reason_code) : null);
+    f?.crop_url ? el("a", { href: f.crop_url, target: "_blank", rel: "noopener", class: "ff-crop" },
+      el("img", { src: f.crop_url, alt: f.name + " — recorded failure crop", loading: "lazy",
+        onerror: (event) => { event.currentTarget.parentElement.hidden = true; } })) : null,
+    el("div", { class: "row gap-s wrap" },
+      f?.camera_role ? button("Show check on image", () => {
+        if (view === "live") { view = "last"; render(); }
+        selectTool(f.tool_id, f.camera_role);
+      }, { kind: "sm" }) : null,
+      el("a", { class: "small", href: "/results/" + r.id }, "Open evidence"),
+      f && f.reason_code !== null ? el("span", { class: "ff-code muted small" }, "Reason " + f.reason_code) : null));
 }
 
 function updateFirstFail(r) {
@@ -1192,6 +1203,17 @@ async function loadCams() {
   } catch (err) { cams = {}; }
 }
 
+// In Test mode, prefer the currently bound camera when the saved inspection is from another camera.
+async function showNewCamera() {
+  if (view !== "last" || liveWhy(status)) return;
+  const token = liveToken;
+  await loadCams();
+  if (token !== liveToken || view !== "last" || liveWhy(status)) return;
+  const cameraRole = role || "main";
+  const previous = data?.result?.camera_serials?.[cameraRole];
+  if (cams[cameraRole] && previous && previous !== cams[cameraRole]) void startLive();
+}
+
 // Live image: the newest camera frame a few times per second (same endpoint as the Cameras page live view). It pauses
 // while an inspection runs or the screen is hidden, and a new result switches back to the result image.
 async function startLive() {
@@ -1294,11 +1316,21 @@ async function setMode(m, b) {
 async function doTrigger(b) {
   if (running) return;
   running = true;
+  ++loadSeq; // An older status request cannot replace the result of this trigger.
   busySince = performance.now();
   if (view !== "last" && !holding) { liveToken++; view = "last"; hist = null; newWhileHist = false; keys.viewer = ""; }   // a held NG stays
   render();                                     // "Inspecting..." at once
   try {
-    const r = await act(b, () => api("POST", "/api/station/trigger", { test: false }));
+    const r = await act(b, async () => {
+      try {
+        return await api("POST", "/api/station/trigger", { test: false }, { timeoutMs: 8000 });
+      } catch (error) {
+        if (error.name === "TimeoutError") {
+          throw new Error("The station did not return a result. Checking its status; the trigger was not repeated.");
+        }
+        throw error;
+      }
+    });
     if (r) {
       if (holding) newWhileHist = true;
       data.result = r; checkHold();
@@ -1321,14 +1353,15 @@ function render() {
   root.classList.toggle("is-busy", busy);
   const r = shown();
   updateBar(st, latest, busy);
-  updateStatusLine(st, view === "live" ? latest : r);
+  updateStatusLine(st, busy || view === "live" ? null : r);
   updateHold();
   updateBanners(st, data.challenge);
-  updateJudge(st, r);
-  updateFirstFail(r);
-  updateChecks(r);
+  updateJudge(busy ? { ...st, busy: true } : st, busy ? null : r);
+  updateFirstFail(busy ? null : r);
+  if (!busy) refreshQuality(latest?.id || 0);
+  updateChecks(busy ? null : r);
   updateCounters(st);
-  updateViewer(st, r);
+  if (!busy) updateViewer(st, r);
   updateViewBar(st, view === "live" ? latest : r);
   updateFilm(data.recent);
   updateFilmTools();
@@ -1345,6 +1378,7 @@ async function load() {
     const [d, p] = await Promise.all([api("GET", "/api/run", undefined, { quiet: true }),
       api("GET", "/api/programs", undefined, { quiet: true }).catch(() => progs)]);   // the picker keeps its last list on error
     if (seq !== loadSeq) return;
+    const firstLoad = !data;
     data = d; progs = p || progs;
     status = data.status;
     checkHold();
@@ -1353,6 +1387,7 @@ async function load() {
     // the top bar TIME shows the cycle this screen shows (it said "- ms" after a restart: lane FIX)
     if (data.result && typeof data.result.cycle_ms === "number") window.dispatchEvent(new CustomEvent("clcv:cycle", { detail: data.result.cycle_ms }));
     render();
+    if (firstLoad) void showNewCamera();
   } catch (err) {
     if (!data) mount($("run-judge"), errorBox(err, load));
   }
@@ -1376,7 +1411,7 @@ setInterval(() => { if (document.visibilityState === "visible" && !running && st
 // one-click camera switcher (lane FIX item 11): the main camera as a device chip above the picture
 {
   const slot = document.getElementById("rv-device");
-  if (slot) slot.appendChild(devicePicker({ role: "main", mode: "bind", onSwitched: () => { cams = null; load(); } }).el);
+  if (slot) slot.appendChild(devicePicker({ role: "main", mode: "bind", onSwitched: () => { cams = null; load().then(showNewCamera); } }).el);
 }
 window.addEventListener("clcv:cameras", () => { cams = null; });
 setTab(tab);                                     // the tab used last on this screen

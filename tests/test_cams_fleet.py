@@ -190,6 +190,8 @@ def test_manual_adds_never_return_or_audit_a_password(world):
 
 def test_gige_by_ip_and_unknown_address(world):
     fleet, _ = make_fleet(world)
+    assert fleet.probe_gige_ip("192.168.10.21")["serial"] == "40112233"
+    assert finder.load_gige_ips(world.tmp) == []
     out = fleet.add_gige_by_ip("192.168.10.21", "tech", station=STATION)
     assert out["device"]["serial"] == "40112233" and finder.load_gige_ips(world.tmp) == ["192.168.10.21"]
     with pytest.raises(ServiceError) as exc:

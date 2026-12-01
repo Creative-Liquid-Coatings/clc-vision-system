@@ -136,7 +136,7 @@ def result_summary(r: InspectionResult) -> dict[str, Any]:
         "total": int(total), "total_name": total.name, "first_fail": r.first_fail, "reason_code": r.reason_code,
         "cycle_ms": finite_number(cycle_of(r)), "started_at": r.started_at,
         "finished_at": r.finished_at, "is_test": bool(r.is_test), "challenge_part": r.challenge_part,
-        "source": r.source, "roles": sorted(r.evidence or {}), "passed": r.passed(),
+        "source": r.source, "context": dict(r.context), "roles": sorted(r.evidence or {}), "passed": r.passed(),
     }
 
 
@@ -209,6 +209,10 @@ def result_view(r: InspectionResult, program: Program | None) -> dict[str, Any]:
                  "status_name": t["status_name"] if t else "", "message": t["message"] if t else "",
                  "action": (t["action"] if t else "") or action, "reason_code": r.reason_code}
     rid = r.inspection_id
+    if first and t and t["camera_role"] in roles:
+        first["camera_role"] = t["camera_role"]
+        if any(o["points"] for o in t["overlays"] if o["label"] != "search"):
+            first["crop_url"] = f"/api/results/{rid}/first-failure.jpg"
     images = [{"role": role,
                "image_url": f"/api/results/{rid}/image/{quote(role, safe='')}.png",
                "overlay_url": f"/api/results/{rid}/overlay/{quote(role, safe='')}.jpg",

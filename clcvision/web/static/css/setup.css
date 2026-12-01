@@ -40,6 +40,7 @@
 .qs-box { position: absolute; border: 2px solid var(--info); pointer-events: none; }
 .qs-box.part { border-style: dashed; border-color: var(--accent); }
 .qs-box.clip { border-color: var(--warn); }
+.qs-box.ok { border-color: var(--ok); border-radius: 50%; }
 .qs-box.code { border-color: var(--ok); }
 .qs-box.sticker { border-color: var(--info); }
 .qs-box.sel { border-color: var(--accent-2); border-width: 3px; }

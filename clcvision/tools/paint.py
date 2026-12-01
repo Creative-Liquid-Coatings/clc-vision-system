@@ -50,7 +50,7 @@ from .common import (
 )
 
 KINDS = ("paint", "substrate")
-CHECKS = ("must_be", "report")
+CHECKS = ("must_be", "report", "measure")
 MIN_SPOT_PIXELS = 12
 DARK_LEVEL = 12               # max channel below this: no colour information (shadow, black hole)
 DEFAULT_TOLERANCE = 10.0      # dE00 for an untaught (nominal swatch) entry
@@ -71,6 +71,7 @@ R_AMBIGUOUS = 23
 R_BARE = 24
 R_LABEL = 25
 R_WHITE = 26
+R_LABEL_UNVERIFIED = 27
 
 
 # -------------------------------------------------------------------------------------- colour maths
@@ -357,14 +358,15 @@ def sample_spots(ctx: ToolContext, img: FrameImage, region, params: dict[str, An
     if flat:
         if len(flat) % 2:
             raise ParamError("spots needs x, y pairs (part mm)")
-        radius = params["spot_radius_mm"] * ctx.px_per_mm
+        radius = params["spot_radius_mm"] * ctx.pose.scale
         centres = np.asarray(ctx.pose.apply(np.asarray(flat, np.float64).reshape(-1, 2).tolist()), np.float64)
         angles = np.linspace(0, 2 * math.pi, 16, endpoint=False)
         for cx, cy in centres:
             outline = np.stack([cx + radius * np.cos(angles), cy + radius * np.sin(angles)], axis=1)
             x0, y0 = max(0, int(math.floor(cx - radius))), max(0, int(math.floor(cy - radius)))
             x1, y1 = min(img.width, int(math.ceil(cx + radius)) + 1), min(img.height, int(math.ceil(cy + radius)) + 1)
-            if x1 - x0 < 1 or y1 - y0 < 1:
+            full = (radius <= cx <= img.width - 1 - radius and radius <= cy <= img.height - 1 - radius)
+            if x1 - x0 < 1 or y1 - y0 < 1 or (params["check"] == "measure" and not full):
                 spots.append((np.zeros((0, 3), np.uint8), outline))
                 continue
             yy, xx = np.mgrid[y0:y1, x0:x1]
@@ -534,7 +536,7 @@ class ColorPaint(BaseTool):
         ParamSpec("expected", "str", None, "Paint the part must have: name or paint code (empty = any known paint)",
                   nullable=True),
         ParamSpec("check", "enum", "must_be", "must_be: NG unless identified (as expected); report: only report the "
-                  "paint", choices=CHECKS),
+                  "paint; measure: record colour without a catalogue or paint claim", choices=CHECKS),
         ParamSpec("spots", "float_list", [], "Spot centres x1, y1, x2, y2, ... in part mm (empty = grid over the ROI)",
                   minimum=-100000.0, maximum=100000.0),
         ParamSpec("spot_radius_mm", "float", 2.0, "Spot radius", "mm", minimum=0.05),
@@ -553,6 +555,8 @@ class ColorPaint(BaseTool):
                   length=4, minimum=-100000.0, maximum=100000.0, nullable=True),
         ParamSpec("white_lab", "float_list", None, "Taught L*a*b* of the reference patch (set by teach)", length=3,
                   minimum=-200.0, maximum=200.0, nullable=True),
+        ParamSpec("require_label_match", "bool", False, "In must_be mode, require a successful paint-code read, a "
+                  "taught paint reference, and the full minimum number of agreeing spots."),
         ParamSpec("label_tool", "str", None, "Earlier code.read / text.read whose text holds the paint code",
                   nullable=True),
         ParamSpec("label_regex", "str", None, "Regex with one group for the paint code in the label text (empty = "
@@ -566,17 +570,19 @@ class ColorPaint(BaseTool):
                   action="Uncertain paint: check the light and the spots."),
         ValueSpec("agreement", "", "Share of paint spots naming the same paint"),
         ValueSpec("spots_used", "", "Spots with enough usable pixels", action="Glare or ROI off the part."),
+        ValueSpec("usable_px", "px", "Total usable colour pixels"),
         ValueSpec("bare_spots", "", "Spots that show bare plastic"),
         ValueSpec("glare_pct", "%", "Pixels dropped as glare", action="Too much glare: change the light or ROI."),
         ValueSpec("L", "", "Measured L* (after light correction)"),
         ValueSpec("a", "", "Measured a*"),
         ValueSpec("b", "", "Measured b*"),
         ValueSpec("white_gain", "", "Mean light-correction gain (1 = none)", action="Light changed a lot: check lamps."),
+        ValueSpec("text", "", "Measurement summary when no colour is identified", numeric=False),
         ValueSpec("paint", "", "Identified paint (or unknown / ambiguous / bare plastic)", numeric=False),
         ValueSpec("code", "", "Paint code of the identified paint", numeric=False),
         ValueSpec("second", "", "Runner-up paint", numeric=False),
         ValueSpec("label_code", "", "Paint code read on the label", numeric=False),
-        ValueSpec("decision", "", "identified / unknown / ambiguous / bare plastic", numeric=False),
+        ValueSpec("decision", "", "identified / unknown / ambiguous / bare plastic / measured only (unqualified)", numeric=False),
     )
     REASONS = {
         R_UNKNOWN: ("Paint not recognised", "Unknown paint, contamination or a light change: check the part and the "
@@ -590,6 +596,8 @@ class ColorPaint(BaseTool):
                                               "the spots sit on paint."),
         R_LABEL: ("Label paint code differs", "The label names another paint than the part shows: wrong label or wrong "
                                               "part - quarantine it."),
+        R_LABEL_UNVERIFIED: ("Label paint code unverified", "Read the expected paint code from a verified label "
+                                                       "before accepting the measured paint."),
         R_WHITE: ("White reference unusable", "The reference patch is missing, covered, too dark or overexposed: check "
                                               "it and the exposure."),
     }
@@ -602,12 +610,16 @@ class ColorPaint(BaseTool):
             except re.error as exc:
                 raise ParamError(f"label_regex is not a valid regular expression: {exc}") from exc
         region = self.region(ctx, img, out)
-        entries = tool_catalogue(ctx.resources)
+        measure_only = params["check"] == "measure"
+        if measure_only and self.spec.gating:
+            raise ParamError("measurement-only paint tools must be report-only; use must_be to gate the inspection")
+        entries = [] if measure_only else tool_catalogue(ctx.resources)
         if params["white_roi"] is not None and params["white_lab"] is None:
             raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, "white reference colour not taught - teach the tool")
         m = measure(ctx, img, region, params, entries, params["white_lab"])
         report = params["check"] == "report"
         out.set("spots_used", len(m.paint_spots) + len(m.bare_spots))
+        out.set("usable_px", sum(s.used for s in m.paint_spots + m.bare_spots))
         out.set("bare_spots", len(m.bare_spots))
         out.set("glare_pct", m.glare_pct)
         out.set("white_gain", float(np.mean(m.gains)) if m.gains is not None else 1.0)
@@ -619,12 +631,19 @@ class ColorPaint(BaseTool):
             label = s.nearest or ("glare" if s.lab is None else "")
             out.draw("polygon", s.outline, label, style="warn" if s.lab is None else "info" if s.kind == "substrate"
                      else None)
-        label_code = label_paint_code(ctx, params["label_tool"], label_regex, entries)
+        label_tool = params["label_tool"]
+        required = params["require_label_match"] and not report
+        upstream = ctx.upstream.get(label_tool) if label_tool else None
+        if (required or measure_only) and (upstream is None or upstream.status != ToolStatus.OK):
+            label_code = None
+        else:
+            label_code = label_paint_code(ctx, label_tool, label_regex, entries)
         out.set("label_code", label_code or "")
         usable = len(m.paint_spots) + len(m.bare_spots)
-        if usable == 0:
-            raise ToolFailure(ToolStatus.ERROR, R_PIXELS, f"no spot has {MIN_SPOT_PIXELS} usable pixels "
-                                                          f"({m.glare_pct:.0f} % glare)")
+        minimum = params["min_spots"] if measure_only else 1
+        if usable < minimum:
+            raise ToolFailure(ToolStatus.ERROR, R_PIXELS, f"{usable}/{minimum} required spots have "
+                                                          f"{MIN_SPOT_PIXELS} usable pixels ({m.glare_pct:.0f} % glare)")
         if m.lab is None:
             out.set("paint", "bare plastic")
             out.set("decision", "bare plastic")
@@ -634,6 +653,11 @@ class ColorPaint(BaseTool):
         out.set("L", m.lab[0])
         out.set("a", m.lab[1])
         out.set("b", m.lab[2])
+        if measure_only:
+            out.set("decision", "measured only (unqualified)")
+            lightness, a, b = m.lab
+            out.set("text", f"L* {lightness:.1f}  a* {a:.1f}  b* {b:.1f} · reference not qualified")
+            return
         paints = [e for e in entries if e.kind == "paint"]
         ranked = rank(m.lab, paints, params["lightness_weight"])
         best = ranked[0]
@@ -647,7 +671,7 @@ class ColorPaint(BaseTool):
         out.set("confidence", confidence)
         out.set("agreement", agreement)
         out.set("second", ranked[1].entry.name if len(ranked) > 1 else "")
-        need = min(params["min_spots"], len(votes))
+        need = params["min_spots"] if required else min(params["min_spots"], len(votes))
         why = f"nearest {best.entry.name} dE00 {best.de:.1f} (tolerance {best.entry.tolerance:.1f})"
         if margin is not None:
             why += f", {ranked[1].entry.name} {margin:.1f} further"
@@ -668,6 +692,10 @@ class ColorPaint(BaseTool):
             return
         if reason is not None:
             raise ToolFailure(ToolStatus.NG, reason, why)
+        if required and not label_code:
+            raise ToolFailure(ToolStatus.ERROR, R_LABEL_UNVERIFIED, "no successful label read identified a paint code")
+        if required and not best.entry.taught:
+            raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, f"{best.entry.name} is a nominal swatch, not a taught paint")
         if label_code is not None and best.entry.code.upper() != label_code:
             raise ToolFailure(ToolStatus.NG, R_LABEL, f"label says {label_code}, part looks {best.entry.name} "
                                                       f"({best.entry.code or 'no code'})")

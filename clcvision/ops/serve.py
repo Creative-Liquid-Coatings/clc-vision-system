@@ -155,17 +155,22 @@ def relaunch(settings: Any, *, no_seed: bool = False, popen: Callable[..., Any] 
 
 
 def watch_stop_file(server: object, path: object) -> None:
-    """The watchdog asks for an orderly stop by creating logs/server.stop (cameras and database are closed)."""
+    """Close cameras and the database when asked to stop or when the Unix watchdog itself exits."""
     import threading
     import time
     from pathlib import Path
 
     flag = Path(str(path))
+    supervisor_pid = os.environ.get("CLCV_SUPERVISOR_PID") if os.name == "posix" else None
     with contextlib.suppress(OSError):
         flag.unlink()
 
     def run() -> None:
         while not getattr(server, "should_exit", False):
+            if supervisor_pid is not None and str(os.getppid()) != supervisor_pid:
+                logging.getLogger("clcvision").warning("watchdog exited; releasing the station for recovery")
+                server.should_exit = True  # type: ignore[attr-defined]
+                return
             if flag.exists():
                 with contextlib.suppress(OSError):
                     flag.unlink()

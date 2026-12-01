@@ -207,8 +207,10 @@ async function lifecycle(action) {
   const perm = permission(action);
   if (!perm.ok) { toast(perm.why, "warn"); return; }
   const sig = S.meta.signature_text;
-  if (action === "approve" && !(await confirmDialog("Approve revision", "Approve program No." + String(p.number).padStart(3, "0") + " revision " + p.revision + " (" + sig +
-      ") for production? The approval is recorded under the name " + S.boot.user.name + ".", "Approve", false))) return;
+  if (action === "approve") {
+    location.assign("/programs?release=" + p.number + "." + p.revision);
+    return;
+  }
   if (action === "activate" && !(await confirmDialog("Activate revision", "Make program No." + String(p.number).padStart(3, "0") + " revision " + p.revision + " (" + sig +
       ") the active revision? The station inspects the next parts with it.", "Activate", false))) return;
   let data;

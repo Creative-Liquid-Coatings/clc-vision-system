@@ -161,6 +161,15 @@ def off_target(read_back: dict[str, Any], wanted: dict[str, Any]) -> dict[str, t
     return out
 
 
+def _applied_position(applied: Any, wanted: dict[str, Any]) -> dict[str, tuple[Any, Any]]:
+    """Honor stricter verified UVC readback without changing the legacy optical-lens defaults."""
+    missed = off_target(applied.read_back or {}, wanted)
+    for key, pair in (getattr(applied, "mismatches", None) or {}).items():
+        if key in wanted:
+            missed[key] = pair
+    return missed
+
+
 def aimed_roles(program: Program) -> dict[str, AimSpec]:
     """Aimed camera role -> its AimSpec."""
     return {c.role: c.aim for c in program.cameras if c.aim is not None}
@@ -169,7 +178,13 @@ def aimed_roles(program: Program) -> dict[str, AimSpec]:
 def overview_program(program: Program) -> Program:
     """The program without the tools that need an aimed image: phase 1, which finds the aim targets."""
     aims = aimed_roles(program)
-    return program.model_copy(update={"tools": [t for t in program.tools if t.camera_role not in aims]})
+    deferred = {t.id for t in program.tools if t.camera_role in aims}
+    resources = dict(program.resources)
+    checks = resources.get("required_checks")
+    if isinstance(checks, dict):
+        resources["required_checks"] = {key: rule for key, rule in checks.items() if key not in deferred}
+    return program.model_copy(update={"tools": [t for t in program.tools if t.camera_role not in aims],
+                                      "resources": resources})
 
 
 def target_ok(result: ToolResult) -> bool:
@@ -447,7 +462,10 @@ class AimShooter:
             except Exception:  # noqa: BLE001 - unknown: wait out the delay
                 return False
             got = {k: (v.get("value") if isinstance(v, dict) else None) for k, v in ctl.items()}
-            return not off_target(got, target)
+            if off_target(got, target):
+                return False
+            return all(abs(float(got[key]) - float(want)) <= float(ctl[key]["tolerance"])
+                       for key, want in target.items() if "tolerance" in ctl.get(key, {}))
 
         ready = delay if delay > 0 and not at_home() else 0.0
         frame, waited = self._wait_still(role, 0, limit, ready)
@@ -457,7 +475,7 @@ class AimShooter:
             outcome["features"] = features
         profile = CameraProfile(role=role, imaging_class=home.imaging_class, features=features, strobe=home.strobe)
         applied = self._fleet.apply_profile(self._station, role, profile)
-        missed = off_target(applied.read_back or {}, target)
+        missed = _applied_position(applied, target)
 
         def settled() -> bool:
             if delay <= 0:
@@ -472,7 +490,7 @@ class AimShooter:
             # the camera was on its way there: the program's own view was edited since the last aimed shot, or the
             # camera was moved meanwhile (a power cycle sends the ValueHD to its own home; 2026-11-22)
             applied = self._fleet.apply_profile(self._station, role, profile)
-            missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS if k in features})
+            missed = _applied_position(applied, {k: features[k] for k in HOME_KEYS if k in features})
         if missed:
             return f"the camera of role '{role}' did not return to " + _describe(missed)
         if overshoot and "Focus" in features:
@@ -581,11 +599,12 @@ class AimShooter:
             if frame is None:
                 return None, shot
             applied = self._apply(aim.camera_role, cam, features)     # same values: confirms where it stopped
-            missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
+            missed = _applied_position(applied, {k: features[k] for k in HOME_KEYS})
             ran_off = self._settle_ran_off.pop(aim.camera_role, None)   # the zoom left: no waiting for it (LENS)
             if ran_off is not None and not missed:
                 missed = {"Zoom": (features["Zoom"], ran_off)}
-            if set(missed) == {"Zoom"} and ran_off is None and self._zoom_arrives(aim.camera_role, features["Zoom"]):
+            if (set(missed) == {"Zoom"} and "Zoom" not in (getattr(applied, "mismatches", None) or {})
+                    and ran_off is None and self._zoom_arrives(aim.camera_role, features["Zoom"])):
                 missed = {}                     # the zoom was finishing its last bit: wait for it, do not resend
                 frame = self._fresh(aim.camera_role) or frame
             if missed:
@@ -607,7 +626,7 @@ class AimShooter:
                 if frame is None:
                     return None, shot
                 applied = self._apply(aim.camera_role, cam, features)
-                missed = off_target(applied.read_back or {}, {k: features[k] for k in HOME_KEYS})
+                missed = _applied_position(applied, {k: features[k] for k in HOME_KEYS})
                 if missed:
                     shot.error = "the camera did not reach " + _describe(missed) + " (move sent twice)"
                     return None, shot

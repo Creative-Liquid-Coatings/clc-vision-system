@@ -62,6 +62,8 @@ class InspectionResult:
     # the station default part under the program's own settings (runtime/station.py default_part)
     camera_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
 
+    context: dict[str, str] = field(default_factory=dict)  # batch snapshot at trigger time
+
     def passed(self) -> bool:
         return self.total == TotalStatus.OK and not self.is_test and self.challenge_part is None
 

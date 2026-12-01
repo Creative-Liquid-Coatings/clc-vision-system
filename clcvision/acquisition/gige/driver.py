@@ -33,7 +33,7 @@ from ...model.camera import (
 from ..base import AppliedSettings, Frame, FrameStatus
 from ..common import CameraNotFoundError, CameraUnavailableError, failed_frame
 from ..genicam_profile import apply_features, controls_view
-from . import discovery, netif, nicinfo
+from . import addresses, discovery, netif, nicinfo
 from .device import ControlLost, GigECamera, GigEError, GrabOutcome
 from .gvcp import GVCP_PORT, STATUS_ACCESS_DENIED, GvcpError
 from .gvsp import DEFAULT_RCVBUF
@@ -377,7 +377,9 @@ class GigEVisionDriver:
 
     def discover_devices(self) -> list[discovery.GigEDevice]:
         errors: list[str] = []
-        devices = discovery.discover(self.discovery_timeout_s, self.interfaces, port=self.gvcp_port, errors=errors)
+        remembered = addresses.load(self.data_dir) if self.data_dir is not None else []
+        devices = discovery.discover(self.discovery_timeout_s, self.interfaces, port=self.gvcp_port, errors=errors,
+                                     addresses=remembered)
         with self._lock:
             self.last_errors = errors
             for d in devices:
@@ -411,7 +413,8 @@ class GigEVisionDriver:
     def _fresh_device(self, serial: str) -> discovery.GigEDevice:
         dev = self.device(serial)
         if dev is not None:
-            again = discovery.discover_ip(dev.ip, min(0.5, self.discovery_timeout_s), port=dev.gvcp_port) \
+            again = discovery.discover_ip(dev.ip, min(0.5, self.discovery_timeout_s), port=dev.gvcp_port,
+                                          interface_ip=dev.interface_ip or None) \
                 if dev.reachable else None
             if again is not None and again.key_serial == serial:
                 again.interface_name = again.interface_name or dev.interface_name

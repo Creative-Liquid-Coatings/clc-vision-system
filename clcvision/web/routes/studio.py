@@ -33,6 +33,7 @@ from pydantic import BaseModel, ValidationError
 
 from ...model.geometry import Pose2D
 from ...model.program import Program, ToolSpec, format_signature
+from ...model.required_checks import config_errors
 from ...model.status import ToolStatus, TotalStatus, value_is_valid
 from ...runtime.services import AppContext, ServiceError
 from ..deps import current_user, get_ctx, render, require_role
@@ -342,6 +343,7 @@ def program_problems(program: Program) -> tuple[list[str], list[str]]:
     errors += [f"Challenge part '{p}' is listed more than once." for p in _dups([c.id for c in program.challenge_parts])]
     warnings += [f"Challenge part '{part.id}' expects a result from unknown tool '{tid}'."
                  for part in program.challenge_parts for tid in part.expected_checks if tid not in by_id]
+    warnings.extend(config_errors(program).values())
     reg = regression_sets(program)
     overlap = {json.dumps(s, sort_keys=True) for s in reg["ok"]} & {json.dumps(s, sort_keys=True) for s in reg["ng"]}
     if overlap:
@@ -1063,7 +1065,7 @@ def _regression_row(expected: str, sample: dict[str, str], payload: dict[str, An
     if payload is None:
         return row
     total = payload["total_name"]
-    passed = total == "OK" if expected == "ok" else total != "OK"
+    passed = total == "OK" if expected == "ok" else total == "NG"
     fracs = [(c["margin_frac"], t["tool_id"], c["name"]) for t in payload["tools"] if t.get("gating", True)
              for c in t["checks"] if c.get("margin_frac") is not None]
     worst = min(fracs, default=None)

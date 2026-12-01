@@ -34,6 +34,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .. import __version__
+from ..model.program import Program
+from ..model.required_checks import config_errors, required_checks
 from ..runtime.services import ServiceError
 
 log = logging.getLogger(__name__)
@@ -357,6 +359,33 @@ def _program_label(row: dict[str, Any]) -> str:
     return f"No.{int(row['number']):03d} rev {row['revision']}" + (f" {name}" if name else "")
 
 
+def _required_restore_problems(current: Any, incoming: Any) -> list[str]:
+    """A factory rollback must not erase a registered inspection requirement."""
+    def latest(rows: Any) -> dict[int, Any]:
+        newest: dict[int, Any] = {}
+        for row in rows:
+            n = row["number"]
+            if n not in newest or row["revision"] > newest[n]["revision"]:
+                newest[n] = row
+        return newest
+
+    new = latest(incoming)
+    problems = []
+    for n, row in latest(current).items():
+        current_program = Program.model_validate_json(row["json"])
+        previous = required_checks(current_program)
+        if not previous:
+            continue
+        candidate = new.get(n)
+        restored_program = Program.model_validate_json(candidate["json"]) if candidate else None
+        restored = required_checks(restored_program) if restored_program is not None else {}
+        configured = set(previous) - config_errors(current_program).keys()
+        if (any(key not in restored or not restored[key].preserves(rule) for key, rule in previous.items())
+                or (restored_program is not None and configured.intersection(config_errors(restored_program)))):
+            problems.append(f"Backup would remove or weaken required checks for program {n}.")
+    return problems
+
+
 def preview(path: str | Path, data_dir: str | Path, categories: list[str] | None = None) -> dict[str, Any]:
     """What a restore would change, per category: comes_back (only in the backup), changes, goes (only on the
     station now; kept in the safety backup), same."""
@@ -381,6 +410,11 @@ def preview(path: str | Path, data_dir: str | Path, categories: list[str] | None
             if db.is_file():
                 with contextlib.closing(_ro(db)) as c:
                     cur = {(int(r["number"]), int(r["revision"])): dict(r) for r in c.execute("SELECT * FROM programs")}
+            required_problems = _required_restore_problems(cur.values(), new.values())
+            if required_problems:
+                out["ok"] = False
+                out["problems"].extend(required_problems)
+                return out
             ch = {"comes_back": [], "changes": [], "goes": [], "same": 0}
             for k in sorted(set(new) | set(cur)):
                 a, b = cur.get(k), new.get(k)
@@ -537,6 +571,10 @@ def _apply(data_dir: Path, zpath: Path, cats: set[str]) -> dict[str, Any]:
                 try:
                     if "programs" in cats and "db/programs.json" in listed:
                         rows = json.loads(zf.read("db/programs.json"))
+                        c.row_factory = sqlite3.Row
+                        problems = _required_restore_problems(c.execute("SELECT * FROM programs"), rows)
+                        if problems:
+                            raise ServiceError("backup_refused", " ".join(problems), "Use a backup with the required checks.")
                         c.execute("DELETE FROM programs")
                         for r in rows:
                             keys = [k for k in r if k in cols]

@@ -107,6 +107,38 @@ def test_pattern_rescales_template_for_other_station_scale(locator):
     assert abs(res.values["x_px"] - 400.0) <= 0.7 and abs(res.values["angle_deg"] - 2.0) <= 0.5
 
 
+def test_keypoint_pattern_keeps_a_corner_measurement_on_the_part():
+    master = np.full((440, 640, 3), (25, 30, 35), np.uint8)
+    cv2.rectangle(master, (160, 100), (460, 320), (80, 100, 140), -1)
+    rng = np.random.default_rng(112)
+    for x, y in rng.integers((170, 110), (450, 310), size=(80, 2)):
+        radius = int(rng.integers(3, 10))
+        shade = int(rng.integers(45, 220))
+        cv2.circle(master, (int(x), int(y)), radius, (shade, shade, shade), -1)
+    cv2.rectangle(master, (177, 116), (201, 140), (83, 120, 172), -1)
+    loc = tool("loc", "locate.pattern", roi_rect(310, 210, 300, 220),
+               params={"method": "keypoints", "angle_range_deg": 180})
+    paint = tool("corner", "color.paint", roi_rect(-121, -82, 20, 20), fixture="loc",
+                 gating=False, params={"check": "measure", "min_spots": 1, "grid": 1})
+    prog = program(loc, paint, px_per_mm=1.0)
+    prog = with_outcome(prog, teach_tool(prog, "loc", [{"main": master}]))
+    first = execute(prog, {"main": master}).tools[1]
+    assert first.status == ToolStatus.REPORT_ONLY
+    move = cv2.getRotationMatrix2D((310, 210), 117, 1)
+    move[:, 2] += (31, 4)
+    rotated = cv2.warpAffine(master, move, (640, 440), borderValue=(45, 40, 31))
+    result = execute(prog, {"main": rotated}).tools
+    assert result[0].values["angle_deg"] == pytest.approx(-117, abs=0.5)
+    assert result[1].status == ToolStatus.REPORT_ONLY
+    assert result[1].values["decision"] == "measured only (unqualified)"
+    assert not result[1].values.get("code")
+    for axis in ("L", "a", "b"):
+        assert result[1].values[axis] == pytest.approx(first.values[axis], abs=1)
+    blank = execute(prog, {"main": np.full_like(master, 50)}).tools
+    assert blank[0].status == ToolStatus.NG
+    assert blank[1].status == ToolStatus.NOT_EXECUTED
+
+
 def test_blob_locator_angle_and_position():
     spec = tool("blob", "locate.blob", roi_rect(80, 60, 150, 110), params={"polarity": "bright"})
     prog = program(spec)

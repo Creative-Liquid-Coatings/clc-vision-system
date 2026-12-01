@@ -43,14 +43,14 @@ function stepsBar(active) {
 }
 
 // ---------------------------------------------------------------------- find
-async function find(btn, host) {
+async function find(btn, host, automatic = false) {
   if (busy) return;
   busy = true;
   if (btn) { btn.disabled = true; btn.textContent = "Looking for cameras..."; }
   try {
-    found = await api("POST", "/api/cameras/find");
+    found = await api("POST", "/api/cameras/find", undefined, { quiet: automatic });
     const s = found.summary || {};
-    toast((s.cameras || 0) + " camera(s) found in " + ((found.took_ms || 0) / 1000).toFixed(1) + " s" + (s.attention ? ", " + s.attention + " need attention" : ""), "ok");
+    if (!automatic) toast((s.cameras || 0) + " camera(s) found in " + ((found.took_ms || 0) / 1000).toFixed(1) + " s" + (s.attention ? ", " + s.attention + " need attention" : ""), "ok");
     onChange();
   } catch (err) { /* api() showed the error */ }
   finally { busy = false; if (btn) { btn.disabled = !can("technician"); btn.textContent = "Find cameras"; } render(host); }
@@ -304,17 +304,31 @@ function addInsight(host) {
   host_.focus();
 }
 
+async function probeGige(ip, btn, result) {
+  const r = await act(btn, () => api("POST", "/api/cameras/gige/probe", { ip }));
+  if (!r) return;
+  result.replaceChildren(el("div", { class: "strong" },
+    (r.vendor || "") + " " + (r.model || "GigE Vision camera") + " answered"),
+    kv([["Serial", r.serial || r.mac || "-"], ["Camera", r.ip + " / " + r.subnet],
+        ["Host adapter", [r.interface_name, r.interface_ip, r.interface_mask].filter(Boolean).join(" · ") || "-"]]),
+    el("div", { class: "muted small" }, "Read-only check. No address or station assignment changed."));
+}
+
 function addGige(host) {
   const ip = txt("192.168.10.20");
+  const result = el("div", { "aria-live": "polite" });
   const body = el("div", { class: "stack" },
-    el("p", {}, "For a GigE Vision camera that Find cameras does not see (behind a router, or broadcasts blocked): ask that one address directly. It is remembered for the next Find."),
-    field("Camera IP address", ip));
-  const go = button("Look for it", async (e, b) => {
+    el("p", {}, "Check one GigE Vision address without saving it, or remember it for future searches."),
+    field("Camera IP address", ip), result);
+  ip.addEventListener("input", () => result.replaceChildren());
+  const check = button("Check address", (e, b) => probeGige(ip.value.trim(), b, result),
+    { disabled: !can("technician"), why: needRole("technician") });
+  const go = button("Remember camera", async (e, b) => {
     const r = await act(b, () => api("POST", "/api/cameras/add/gige", { ip: ip.value.trim() }));
     if (!r) return;
     dlg.close(); afterAdd({ ...r, reachable: r.reachable }, host, "GigE Vision camera " + ((r.device && r.device.model) || ""));
   }, { kind: "primary", disabled: !can("technician"), why: needRole("technician") });
-  const dlg = dialog("GigE Vision camera by IP", body, [go]);
+  const dlg = dialog("GigE Vision camera by IP", body, [check, go]);
   ip.focus();
 }
 
@@ -358,6 +372,11 @@ function cardView(c, host) {
   if (A.has("diagnose")) acts.push(button("Diagnostics", () => openDiagnostics(c.serial, c.model || c.serial), { disabled: !tech, why: needRole("technician") }));
   if (A.has("remove")) acts.push(button("Remove", (e, b) => removeCard(c, b, host), { disabled: !tech, why: needRole("technician") }));
   const title = [c.vendor, c.model].filter(Boolean).join(" ") || c.serial || "Camera";
+  const n = c.network;
+  const checked = el("div", { "aria-live": "polite" });
+  if (n && c.address && c.status !== "wrong-subnet") {
+    acts.push(button("Check address", (e, b) => probeGige(c.address, b, checked), { disabled: !tech, why: needRole("technician") }));
+  }
   return el("article", { class: "cam-card st-" + c.status, "aria-label": title + ": " + (STATUS_TEXT[c.status] || c.status) },
     el("div", { class: "cam-card-head" }, icon(c.kind),
       el("div", { class: "grow" }, el("div", { class: "cam-card-title" }, title),
@@ -369,6 +388,10 @@ function cardView(c, host) {
       c.status_text && c.status_text !== STATUS_TEXT[c.status] ? el("div", { class: "small" }, plainError(c.status_text)) : null,
       kv([["Serial", el("span", { class: "mono" }, c.serial || "-")], ["Address", el("span", { class: "mono wrap-any", title: c.address || "" }, shortAddress(c.address))],
         ["Driver", c.driver_label || c.driver || "-"]].concat(c.also_seen_by && c.also_seen_by.length ? [["Also seen by", c.also_seen_by.join(", ")]] : [])),
+      n ? kv([["Network adapter", [n.interface_name, n.interface_ip].filter(Boolean).join(" · ") || "-"],
+        ["Subnet mask", n.subnet || "-"], ["Address mode", n.link_local ? "Link-local (same network only)"
+          : n.ip_config?.persistent ? "Static" : n.ip_config?.dhcp ? "DHCP" : "-"]]) : null,
+      checked,
       (c.capabilities || []).length ? el("div", { class: "chips" }, c.capabilities.map((x) => chip(x))) : null,
       (c.notes || []).length ? el("ul", { class: "cam-notes" }, c.notes.map((n) => el("li", {}, n))) : null),
     el("div", { class: "cam-card-actions" }, acts));
@@ -378,7 +401,8 @@ function driversLine(f) {
   const items = (f.drivers || []).map((d) => el("span", { class: "chip " + (d.ok ? "" : "chip-bad"), title: d.error || "" }, d.label.split(" (")[0] + ": " + (d.ok ? d.count : "failed") + (d.seconds !== null && d.seconds !== undefined ? " (" + d.seconds + " s)" : "")));
   const g = f.gige || {};
   items.push(el("span", { class: "chip" + (g.available ? "" : " chip-warn"), title: g.reason || "" }, "GigE discovery: " + (g.available ? (g.answered || 0) + " answered" : "not in this build")));
-  return el("div", { class: "chips" }, items);
+  return el("div", {}, el("div", { class: "chips" }, items),
+    (g.interfaces || []).length ? el("div", { class: "muted small" }, "GigE adapters searched: " + g.interfaces.join(" · ")) : null);
 }
 
 function producersView(f) {
@@ -429,5 +453,6 @@ export function addCameraCard(ctxFn, changed) {
   onChange = changed || onChange;
   const host = el("div", { class: "add-host" });
   render(host);
+  if (can("technician")) void find(host.querySelector("button"), host, true);
   return host;
 }

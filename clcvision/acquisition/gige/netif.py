@@ -2,15 +2,17 @@
 
 Why: GigE Vision discovery must be sent on every IPv4 interface (cameras usually sit on a dedicated NIC with a
 169.254 link-local or a static address), and the subnet of each interface decides whether a camera is reachable.
-On Windows the adapters come from iphlpapi.GetAdaptersAddresses (ctypes, read-only); elsewhere from the host name
-and the IPv4 address of a UDP route probe, which needs no privileges. Adapters that are up but have no IPv4 address
+On Windows the adapters come from GetAdaptersAddresses (read-only); on macOS from ifconfig.
+Other systems fall back to hostname lookup. Adapters that are up but have no IPv4 address
 are reported with a reason, so the camera page can say "Ethernet 4 has no IPv4 address".
 """
 from __future__ import annotations
 
 import ctypes
 import ipaddress
+import re
 import socket
+import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -158,12 +160,49 @@ def _fallback_interfaces() -> list[NetInterface]:
     return out
 
 
+def _darwin_interfaces() -> list[NetInterface]:
+    result = subprocess.run(["/sbin/ifconfig", "-a"], capture_output=True, text=True, check=True, timeout=1.0)
+    return _parse_darwin_interfaces(result.stdout)
+
+
+def _parse_darwin_interfaces(text: str) -> list[NetInterface]:
+    out = []
+    for block in re.split(r"(?m)^(?=[^\s])", text):
+        head = re.match(r"([^:]+): flags=\d+<([^>]*)> mtu (\d+)", block)
+        if not head:
+            continue
+        name, flags, mtu = head.groups()
+        flags = set(flags.split(","))
+        if "LOOPBACK" in flags or "POINTOPOINT" in flags or not re.fullmatch(r"en\d+", name):
+            continue
+        mac = re.search(r"(?m)^\s+ether ([0-9a-f:]+)", block)
+        media = re.search(r"\b(\d+)base", block)
+        up = "UP" in flags and not re.search(r"(?m)^\s+status: inactive\s*$", block)
+        addresses = re.findall(r"(?m)^\s+inet (\d+\.\d+\.\d+\.\d+) netmask (0x[0-9a-f]+)", block)
+        for ip, mask in addresses or [("", "")]:
+            out.append(NetInterface(name, name, ip, str(ipaddress.IPv4Address(int(mask, 16))) if mask else "",
+                                    mac.group(1) if mac else "", up=up, kind="ethernet", mtu=int(mtu),
+                                    speed_bps=int(media.group(1)) * 1_000_000 if media else 0))
+    return out
+
+
+def bind_interface(sock: socket.socket, name: str) -> None:
+    """On macOS, scope traffic to the selected adapter even when multiple NICs share a subnet."""
+    if sys.platform == "darwin" and re.fullmatch(r"en\d+", name):
+        sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_BOUND_IF", 25), socket.if_nametoindex(name))
+
+
 def all_interfaces() -> list[NetInterface]:
     """Every adapter with its IPv4 addresses (one entry per address; ip "" for adapters without IPv4)."""
     if sys.platform == "win32":
         try:
             return _windows_interfaces()
         except (OSError, AttributeError, ValueError):
+            pass
+    if sys.platform == "darwin":
+        try:
+            return _darwin_interfaces()
+        except (OSError, ValueError, subprocess.SubprocessError):
             pass
     return _fallback_interfaces()
 

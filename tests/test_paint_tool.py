@@ -169,10 +169,10 @@ def test_white_reference_must_be_taught_and_usable():
 
 
 # ------------------------------------------------------------------ label cross-check and errors
-def label_ctx(img, text: str, **params):
+def label_ctx(img, text: str, *, entries=None, label_status=ToolStatus.OK, **params):
     spec = tool("paint", "color.paint", PART, params={"label_tool": "dm", **params})
-    ctx = context(img, spec, px_per_mm=1.0, resources={"paints": catalogue()})
-    ctx.upstream["dm"] = ToolResult("dm", ToolStatus.OK, {"text": text})
+    ctx = context(img, spec, px_per_mm=1.0, resources={"paints": catalogue() if entries is None else entries})
+    ctx.upstream["dm"] = ToolResult("dm", label_status, {"text": text})
     return create(spec).run(ctx)
 
 
@@ -189,6 +189,18 @@ def test_label_paint_code_must_agree_with_the_part():
     assert packed.reason == P.R_LABEL and packed.values["label_code"] == "5AW"
     none = label_ctx(scene(), "PT01356768")
     assert none.status == ToolStatus.OK and none.values["label_code"] == ""
+
+
+def test_strict_cross_check_requires_valid_label_taught_paint_and_enough_spots():
+    args = {"require_label_match": True}
+    assert label_ctx(scene(), "A9E", **args).status == ToolStatus.OK
+    assert label_ctx(scene(), "5AW", **args).reason == P.R_LABEL
+    assert label_ctx(scene(), "no code", **args).reason == P.R_LABEL_UNVERIFIED
+    assert label_ctx(scene(), "A9E", label_status=ToolStatus.NG, **args).reason == P.R_LABEL_UNVERIFIED
+    entries = catalogue()
+    entries["entries"][0]["taught"] = False
+    assert label_ctx(scene(), "A9E", entries=entries, **args).reason == P.R_NOT_TAUGHT
+    assert label_ctx(scene(), "A9E", grid=1, min_spots=2, **args).reason == P.R_AMBIGUOUS
 
 
 def test_configuration_errors():

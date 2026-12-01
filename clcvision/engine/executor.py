@@ -44,6 +44,7 @@ import numpy as np
 
 from ..model.geometry import Pose2D
 from ..model.program import Program, ToolSpec
+from ..model.required_checks import config_errors, result_errors
 from ..model.results import ToolResult
 from ..model.status import ToolStatus, TotalStatus
 from ..tools import base as tool_base
@@ -276,6 +277,18 @@ def execute(program: Program, images: dict[str, np.ndarray], *, px_per_mm: dict[
         timed_out = True
     results = [by_index[i] for i in range(len(program.tools))]
     total, first_fail, reason_code = _judge(results, timed_out)
+    required_errors = result_errors(program, results) if total == TotalStatus.OK else config_errors(program)
+    if required_errors and not timed_out:
+        by_tool = {r.tool_id: r for r in results}
+        for tool_id, message in required_errors.items():
+            result = by_tool.get(tool_id)
+            if result is None:
+                result = ToolResult(tool_id=tool_id, status=ToolStatus.ERROR)
+                results.append(result)
+            result.status, result.gating = ToolStatus.ERROR, True
+            result.reason, result.message = R_CONFIG, message
+            result.action = "Restore the required check in Program Studio."
+        total, first_fail, reason_code = _judge(results, False)
     values = evaluate_all(program.expressions, by_id)
     timings = {r.tool_id: r.time_ms for r in results}
     timings["total"] = (time.perf_counter() - started) * 1000.0
@@ -490,7 +503,7 @@ def _judge(results: list[ToolResult], timed_out: bool) -> tuple[TotalStatus, str
         total = TotalStatus.NOT_EVALUATED
     elif ToolStatus.NG in statuses or ToolStatus.NOT_EXECUTED in statuses:
         total = TotalStatus.NG
-    elif not gating:
+    elif not gating or statuses != {ToolStatus.OK}:
         total = TotalStatus.NOT_EVALUATED
     else:
         total = TotalStatus.OK

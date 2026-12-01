@@ -185,7 +185,7 @@ def _results(prog: Program, img: dict[str, np.ndarray]) -> tuple[Any, dict[str, 
 def make_program(pm: dict[str, Any], image: np.ndarray, *, features: list[str] | None = None, name: str,
                  number: int, part_numbers: list[str] | None = None, author: str = "",
                  capture_id: str | None = None, imaging: dict[str, Any] | None = None,
-                 imaging_camera: str | None = None) -> tuple[Program, dict[str, Any]]:
+                 imaging_camera: str | None = None, verify_orientation: bool = False) -> tuple[Program, dict[str, Any]]:
     img = {ROLE: to_bgr8(image) if image.ndim == 3 else image}
     h, w = image.shape[:2]
     by_id = {f["id"]: f for f in pm.get("features", [])}
@@ -201,6 +201,11 @@ def make_program(pm: dict[str, Any], image: np.ndarray, *, features: list[str] |
     dropped: list[dict[str, str]] = []
     # the part box: outline, else region, else whole picture
     src = pm.get("outline") or pm.get("region") or [[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]]
+    orientation_view = None
+    if verify_orientation:
+        from .orientation_training import require_proof, review_map
+
+        orientation_view = review_map(img[ROLE], pm)
     pcx, pcy, pw, ph = _box_of(src, 1.04, 32.0)
     pw, ph = min(pw, float(w)), min(ph, float(h))
     pcx = float(np.clip(pcx, pw / 2.0, w - pw / 2.0))
@@ -363,6 +368,25 @@ def make_program(pm: dict[str, Any], image: np.ndarray, *, features: list[str] |
     if prog.tool("outline") is not None and not _teach(prog, "outline", img, notes):
         _drop(prog, ["outline"], dropped, "the template could not be taught")
     report = _settle(prog, img, notes, dropped, notes_of)
+    if orientation_view is not None:
+        label = next((t for t in prog.tools if t.type == "code.read" and t.enabled and t.gating
+                      and t.params.get("formats") == ["DataMatrix"] and t.params.get("expected_regex")), None)
+        if label is None:
+            raise AutoProgramError("The view shows the orientation, but no selected Data Matrix could be read. "
+                                   "Capture a sharper label view or select its decoded code before teaching.")
+        prog.resources["required_checks"] = {label.id: {
+            "type": label.type, "camera_role": label.camera_role, "fixture": label.fixture, "minimums": {},
+            "fixed_params": {k: label.params[k] for k in ("formats", "expected_regex", "presence")},
+        }}
+        require_proof(prog, img[ROLE], orientation_view)
+        report["orientation_training"] = orientation_view
+        source, _ = _results(prog, img)
+        if not any(t.tool_id == "locator" and t.status.name == "OK" for t in source.tools):
+            from .orientation_training import OrientationViewError
+
+            raise OrientationViewError("The taught landmarks did not pass on the master: " +
+                                       next((t.message for t in source.tools if t.tool_id == "locator"), "no locator result"))
+        report["source_run"] = _source_report(source)
     prog.notes += "\n" + "\n".join(f"{t.id}: {notes_of[t.id]}" for t in prog.tools if notes_of.get(t.id))
     prog.resources = {**(prog.resources or {}), PART_REF_KEY: part_reference(pm)}
     report.update({"origin": origin, "notes": notes, "dropped": dropped, "unit": unit, "box": list(box),
@@ -496,6 +520,10 @@ def _settle(prog: Program, img: dict[str, np.ndarray], notes: list[str], dropped
                                               f"{r.message or ''}".strip())
             if r.tool_id == "clip_count":
                 _drop(prog, ["clip_model"], dropped, "its clip count was dropped")
-    return {"source_run": {"total": ex.total.name, "ok": ex.total == TotalStatus.OK,
-                           "tools": [{"id": r.tool_id, "status": r.status.name, "message": r.message,
-                                      "time_ms": round(r.time_ms, 1)} for r in ex.tools]}}
+    return {"source_run": _source_report(ex)}
+
+
+def _source_report(ex: Any) -> dict[str, Any]:
+    return {"total": ex.total.name, "ok": ex.total == TotalStatus.OK,
+            "tools": [{"id": r.tool_id, "status": r.status.name, "message": r.message,
+                       "time_ms": round(r.time_ms, 1)} for r in ex.tools]}

@@ -184,7 +184,7 @@ def test_program_list_is_controller_style_and_keeps_the_more_menu() -> None:
 
 def test_setup_keeps_its_six_step_logic_with_a_state_line() -> None:
     setup = src("js/page-setup.js")
-    assert 'const STEPS = [[1, "Camera"], [2, "Master images"], [3, "Part position"], [4, "Checks"], [5, "Test"], [6, "Save & run"]];' in setup
+    assert 'const STEPS = [[1, "Set image"], [2, "Capture masters"], [3, "Teach position"], [4, "Add checks"], [5, "Verify"], [6, "Release workflow"]];' in setup
     bar = between(setup, "function stepBar()", "\n}\n")
     assert "disabled: !reachable(n)" in bar and "stepState(n)" in bar
     assert "function reachable(n) {" in setup

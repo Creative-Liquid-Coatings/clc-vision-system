@@ -309,10 +309,18 @@ def test_station_aims_brackets_focus_reads_and_returns_home(make_station):
 
 
 def test_station_without_a_label_is_ng_and_never_moves(make_station):
-    rig = make_station(world(label=False), ptz_program())
+    program = ptz_program()
+    program.resources["required_checks"] = {
+        "code": {"type": "code.read", "camera_role": "code", "fixture": None, "minimums": {},
+                 "fixed_params": {"formats": ["DataMatrix"], "expected_regex": r"PTZ-OK-\d{4}"}},
+    }
+    rig = make_station(world(label=False), program)
     res = rig.station.trigger(user="alice")
     assert res.total == TotalStatus.NG and res.first_fail == "find"
     assert by_id(res)["code"].status == ToolStatus.NOT_EXECUTED
+    diagnostic = by_id(res)["_label_overview"]
+    assert not diagnostic.gating and diagnostic.values["count"] == 0
+    assert res.timings_ms["label_overview"] > 0
     assert not any(a.get("Zoom") == 12000 for a in rig.fleet.applied)
 
 
@@ -728,3 +736,11 @@ def test_settings_changed_by_hand_are_replaced_before_the_next_inspection(make_s
     rig.station.forget_camera_settings()
     assert rig.station.trigger(user="alice").total == TotalStatus.OK
     assert rig.fleet.applied.count(dict(HOME)) > writes                # written again
+
+
+def test_driver_small_range_position_mismatch_is_not_hidden_by_legacy_tolerance():
+    from types import SimpleNamespace
+    from clcvision.runtime.aim import _applied_position
+
+    applied = SimpleNamespace(read_back={"Zoom": 0}, mismatches={"Zoom": (50, 0), "Width": (3840, 1920)})
+    assert _applied_position(applied, {"Zoom": 50}) == {"Zoom": (50, 0)}

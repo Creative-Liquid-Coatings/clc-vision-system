@@ -32,7 +32,7 @@ def made(tmp_path_factory):
     r = client.post("/api/inspect/analyze", headers=TECH, json={"capture_id": cid, "polygon": synth.region(),
                                                                 "options": {"sensitivity": 0.5}})
     assert get_jobs(ctx).wait(r.json()["job_id"], 60).state == "done"
-    out = client.post("/api/inspect/make-program", headers=ENG, json={"capture_id": cid, "name": "Bracket"}).json()
+    out = client.post("/api/inspect/make-program", headers=ENG, json={"capture_id": cid, "name": "Bracket", "verify_orientation": False}).json()
     return client, ctx, cid, out
 
 

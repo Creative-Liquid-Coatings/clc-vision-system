@@ -193,7 +193,7 @@ def build_tools(*, region, facts: dict[str, Any], clips: list[dict[str, float]],
     tools.append(ToolSpec(
         id="dm_code", type="code.read", name=f"Data Matrix (RH arch liner, {paint or 'any paint'})",
         fixture="dm_find", roi=_rect(0, 0, 2.2 * lw, 2.6 * lh),   # label under 1/4 of the ROI: code.read's label pass
-        params={"formats": ["DataMatrix"], "expected_regex": dm_regex(code), "search": "anywhere",
+        params={"formats": ["DataMatrix"], "expected_regex": dm_regex(code), "search": "labels",
                 "presence": "required", "upscale_3x": True},
         reasons=_reasons((20, "Data Matrix missing or unreadable", "Check the part label; re-label or scrap per quality."),
                          (21, f"Data Matrix is not an RH arch liner in {paint or 'a known paint'}",
@@ -208,6 +208,22 @@ def build_tools(*, region, facts: dict[str, Any], clips: list[dict[str, float]],
                           "Wrong variant: set the part aside for quality."),
                          (20, "Paint colour not recognised", "Check the part and the light; call quality if the part looks right."),
                          (25, "Label paint code does not match the part colour", "Wrong label or wrong part: set aside for quality."))))
+    ids = [f"{CLIP_TEMPLATE_PREFIX}{i}" for i in range(1, len(clips) + 1)]
+    for i, c in enumerate(clips, 1):
+        tools.append(ToolSpec(
+            id=f"clip_{i}", type="presence.pattern_count", name=f"Spring clip {i}", fixture="locator",
+            roi=_rect(c["x"] - lcx, c["y"] - lcy, 2.4 * c["w"], 2.4 * c["h"]),
+            params={"model": ", ".join(ids), "min_score": 0.7, "angle_range_deg": 15.0, "max_count": 2,
+                    "pyramid_levels": 1},
+            limits={"count": Limits(lo=1)},
+            reasons=_reasons((1, f"Spring clip {i} missing",
+                              "Fit the spring clip, then re-inspect. Quality decides on parts already made."))))
+    for i, c in enumerate(clips, 1):
+        tools.append(ToolSpec(
+            id=f"{CLIP_TEMPLATE_PREFIX}{i}", type="locate.pattern", name=f"Clip {i} template (taught on the master)",
+            fixture=None, roi=_rect(c["x"], c["y"], c["w"], c["h"]),
+            params={"angle_range_deg": 15.0, "search_area": "image"}, gating=False, enabled=False))
+    # Report missing critical hardware before date-sticker OCR on the same image.
     st = facts.get("sticker") or {}
     sticker_reasons = _reasons(
         (20, "Date sticker missing or unreadable", "Check the CLC date sticker; re-apply a dated sticker."),
@@ -245,21 +261,6 @@ def build_tools(*, region, facts: dict[str, Any], clips: list[dict[str, float]],
             id="sticker_date", type="text.read", name="Date sticker (date read twice, not in the future)",
             fixture="locator", roi=_rect(scx - lcx, scy - lcy, side, side),
             params={**base, "max_labels": 3, "paper_only": False, "all_labels_read": False}, reasons=sticker_reasons))
-    ids = [f"{CLIP_TEMPLATE_PREFIX}{i}" for i in range(1, len(clips) + 1)]
-    for i, c in enumerate(clips, 1):
-        tools.append(ToolSpec(
-            id=f"clip_{i}", type="presence.pattern_count", name=f"Spring clip {i}", fixture="locator",
-            roi=_rect(c["x"] - lcx, c["y"] - lcy, 2.4 * c["w"], 2.4 * c["h"]),
-            params={"model": ", ".join(ids), "min_score": 0.7, "angle_range_deg": 15.0, "max_count": 2,
-                    "pyramid_levels": 1},
-            limits={"count": Limits(lo=1)},
-            reasons=_reasons((1, f"Spring clip {i} missing",
-                              "Fit the spring clip, then re-inspect. Quality decides on parts already made."))))
-    for i, c in enumerate(clips, 1):
-        tools.append(ToolSpec(
-            id=f"{CLIP_TEMPLATE_PREFIX}{i}", type="locate.pattern", name=f"Clip {i} template (taught on the master)",
-            fixture=None, roi=_rect(c["x"], c["y"], c["w"], c["h"]),
-            params={"angle_range_deg": 15.0, "search_area": "image"}, gating=False, enabled=False))
     return tools
 
 
@@ -334,6 +335,9 @@ def teach_all(program: Program, frames: list[np.ndarray], report: dict[str, Any]
                      "x_px": Limits(lo=round(loc_v["x_px"] - tol, 1), hi=round(loc_v["x_px"] + tol, 1), unit="px"),
                      "y_px": Limits(lo=round(loc_v["y_px"] - tol, 1), hi=round(loc_v["y_px"] + tol, 1), unit="px"),
                      "angle_deg": Limits(lo=-2.0, hi=2.0, unit="deg")}
+        if lt.params.get("orientation_required") is True:
+            from ..inspect.orientation_training import guided_placement
+            guided_placement(lt, frames[0].shape, loc_v["x_px"], loc_v["y_px"])
     return prog
 
 

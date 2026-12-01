@@ -71,8 +71,22 @@ def revisions(number: int, request: Request) -> dict[str, Any]:
     return {"items": [program_summary(p, active) for p in sorted(revs, key=lambda p: -p.revision)]}
 
 
+@router.get("/{number}/{revision}/release")
+def release_readiness(number: int, revision: int, request: Request) -> dict[str, Any]:
+    user = require_at_least(request, "technician")
+    ctx = get_ctx(request)
+    _get(ctx, number, revision)
+    report = _service_fn(ctx, "release_readiness")(number, revision, user["name"])
+    report["can_approve"] = report["approval_ready"] and user["role"] in ("quality", "admin")
+    return report
+
+
+class ApproveBody(BaseModel):
+    expected_review: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 @router.post("/{number}/{revision}/approve")
-def approve(number: int, revision: int, request: Request) -> dict[str, Any]:
+def approve(number: int, revision: int, request: Request, body: ApproveBody | None = None) -> dict[str, Any]:
     """Quality approval. The author check is repeated here (defence in depth); the service enforces it too."""
     user = require_at_least(request, "quality")
     ctx = get_ctx(request)
@@ -80,7 +94,8 @@ def approve(number: int, revision: int, request: Request) -> dict[str, Any]:
     if program.author and program.author.strip().lower() == user["name"].strip().lower():
         raise ServiceError("own_program", "You cannot approve a program revision you authored.",
                            "Ask another quality approver to review and approve it.")
-    return program_summary(ctx.programs.approve(number, revision, user["name"]), active_program_key(ctx))
+    precondition = {"expected_review": body.expected_review} if body else {}
+    return program_summary(ctx.programs.approve(number, revision, user["name"], **precondition), active_program_key(ctx))
 
 
 class CopyBody(BaseModel):

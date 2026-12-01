@@ -168,7 +168,7 @@ class GigECamera:
                             f"Use Fix IP to give it {dev.suggested_ip or 'an address in that subnet'}.")
         local_ip = dev.interface_ip if dev.interface_ip and not dev.interface_ip.startswith("0.") else "0.0.0.0"
         self.client = GvcpClient(dev.ip, dev.gvcp_port, local_ip=local_ip, timeout_s=self.control_timeout_s,
-                                 retries=self.retries)
+                                 retries=self.retries, interface=dev.interface_name)
         self._closed = False
         try:
             self._take_control()

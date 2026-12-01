@@ -2,21 +2,23 @@
 // controller-style pass (lane SETUP, 2026-11-25): a controller-style program list - No.000 numbers, name, state chip (with the
 // ACTIVE / TRIAL marker), revision, last change, checks, signature, one main action + More (night-2 behaviour kept).
 import { el, api, fmtTime, fmtSig, progRev } from "/static/js/common.js";
-import { can, needRole, empty, errorBox, mount, card, table, button, act, helpTipRight, menuButton, confirmBox } from "/static/js/ui.js";
+import { can, needRole, empty, errorBox, mount, card, table, button, act, helpTipRight, menuButton, confirmBox, dialog } from "/static/js/ui.js";
 
 const root = document.getElementById("root");
 let items = [];
+let linkedRelease = new URLSearchParams(location.search).get("release");
 const expanded = new Map();   // number -> revisions
 
 // Night UI2: one row = one line. The main action is a button; everything else sits in a small "More" menu (keyboard:
 // Tab to More, Enter opens, Tab through, Escape closes). Main = the life-cycle step this user can take now, else Studio.
 // Actions this role may not take stay in the menu, locked: a tap says why and offers the sign-in.
 function actionItems(p, withRevs) {
-  const studio = { key: "studio", node: () => el("a", { class: "btn", href: "/programs/" + p.number + "/studio" }, "Open in Studio") };
+  const studio = { key: "studio", node: () => el("a", { class: "btn", href: "/programs/" + p.number + "/studio?rev=" + p.revision }, "Open in Studio") };
   const out = [studio];
-  if (p.state === "verified") {
-    out.push({ key: "approve", ready: can("quality"), node: (main) => button("Approve", (e, b) => approve(p, b), { kind: main ? "primary" : null,
-      disabled: !can("quality"), why: needRole("quality") + " The author of a revision cannot approve it." }) });
+  if (p.state !== "retired") {
+    out.push({ key: "release", ready: p.state === "verified" && can("technician"),
+      node: (main) => button("Release evidence", (e, b) => releaseReview(p, b),
+        { kind: main ? "primary" : null, disabled: !can("technician"), why: needRole("technician") }) });
   }
   if (p.state === "approved") {
     out.push({ key: "activate", ready: can("engineer"), node: (main) => button("Activate", (e, b) => activate(p, b), { kind: main ? "primary" : null,
@@ -147,9 +149,46 @@ async function toggle(number, b) {
   if (res) { expanded.set(number, res.items); render(); }
 }
 
-async function approve(p, b) {
-  if (!(await confirmBox("Approve program", "Approve program " + progRev(p.number, p.revision) + " (" + p.name + ")? Signature " + fmtSig(p.signature) + ". Your name is recorded as approver.", "Approve"))) return;
-  if (await act(b, () => api("POST", "/api/programs/" + p.number + "/" + p.revision + "/approve"), "Approved " + progRev(p.number, p.revision))) load();
+async function releaseReview(p, b) {
+  const url = "/api/programs/" + p.number + "/" + p.revision;
+  const review = await act(b, () => api("GET", url + "/release"));
+  if (!review) return;
+  const report = review.report;
+  const gaps = [...new Set([...(review.blockers || []), ...(review.evidence_gaps || [])])];
+  const proof = new Set(report?.isolated_rejects || []);
+  const required = review.required_checks || [];
+  const checks = required.length ? el("ul", {}, required.map((check) => el("li", {},
+    check.name + " — " + (proof.has(check.id) ? "isolated reject replay passed" : "no isolated reject shown here"))))
+    : el("p", {}, "No locked critical checks declared for this revision; review the tool list in Studio.");
+  const samples = (report?.images || []).map((sample) => el("li", {}, [
+    (sample.pass ? "Matched" : "Did not match") + " · " + sample.expected + " → " + sample.actual,
+    sample.first_fail ? " · " + sample.first_fail : "",
+    sample.message ? " — " + sample.message : "",
+    ...(sample.evidence || []).map((item) => el("span", {}, " · ",
+      el("a", {href: "/api/library/images/" + encodeURIComponent(item.id) + ".png", target: "_blank", rel: "noopener"},
+        item.role + " frame"))),
+  ]));
+  const body = el("div", { class: "stack" },
+    el("p", {}, p.name + " · r" + review.revision + " · " + fmtSig(review.signature) + " · " + review.state),
+    el("h3", {}, gaps.length ? "Needs attention" : review.approval_ready ? "Ready for Quality review" : "Revision evidence"),
+    gaps.length ? el("ul", {}, gaps.map((gap) => el("li", {}, gap))) : null,
+    report ? el("p", {}, report.passed + "/" + (report.passed + report.failed) + " replay outcomes matched (" +
+      report.ok_samples + " good / " + report.ng_samples + " reject). Verified by " + report.verified_by + " · " + fmtTime(report.ts)) : null,
+    el("h3", {}, "Required checks"), checks,
+    samples.length ? el("details", {}, el("summary", {}, "Per-sample evidence"), el("ul", {}, samples)) : null,
+    (report?.warnings || []).length ? el("details", {}, el("summary", {}, "Warnings"),
+      el("ul", {}, report.warnings.map((w) => el("li", {}, w)))) : null,
+    el("p", { class: "small muted" }, "Replay is not physical qualification or full cycle timing. Approval does not activate this revision."),
+    p.revision > 1 ? el("p", { class: "small muted" }, "Use Studio › Compare revisions to review changes before approval.") : null);
+  const actions = [el("a", { class: "btn", href: "/programs/" + p.number + "/studio?rev=" + p.revision }, "Open Studio")];
+  let dlg;
+  if (review.can_approve) actions.push(button("Approve revision", async (e, control) => {
+    if (!(await confirmBox("Approve exact revision", "Approve " + progRev(p.number, p.revision) + " at " + fmtSig(review.signature) + "? This does not activate it.", "Approve"))) return;
+    if (await act(control, () => api("POST", url + "/approve", { expected_review: review.review_token }), "Approved " + progRev(p.number, p.revision))) {
+      dlg.close(); load();
+    }
+  }, { kind: "primary" }));
+  dlg = dialog("Release evidence", body, actions);
 }
 
 async function activate(p, b) {
@@ -188,6 +227,17 @@ async function load() {
     items = (await api("GET", "/api/programs?include_retired=1", undefined, { quiet: true })).items;
     for (const n of expanded.keys()) expanded.set(n, (await api("GET", "/api/programs/" + n + "/revisions", undefined, { quiet: true })).items);
     render();
+    if (linkedRelease && /^\d+\.\d+$/.test(linkedRelease) && can("technician")) {
+      const [number, revision] = linkedRelease.split(".").map(Number);
+      linkedRelease = null;
+      history.replaceState(null, "", "/programs");
+      let row = items.find((p) => p.number === number && p.revision === revision);
+      if (!row) {
+        const history = await api("GET", "/api/programs/" + number + "/revisions");
+        row = history.items.find((p) => p.revision === revision);
+      }
+      if (row) await releaseReview(row, null);
+    }
   } catch (err) { mount(root, errorBox(err, load)); }
 }
 load();

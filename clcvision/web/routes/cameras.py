@@ -774,6 +774,14 @@ def add_insight_camera(body: InsightBody, request: Request) -> dict[str, Any]:
         trigger="none" if body.trigger == "none" else "sw8", replace=bool(body.replace)))
 
 
+@router.post("/gige/probe")
+def probe_gige_ip(body: GigeIpBody, request: Request) -> dict[str, Any]:
+    """Verify one GigE Vision address without saving it or claiming the camera."""
+    require_at_least(request, "technician")
+    ip = clean_text(body.ip, "ip", max_len=45, required=True)
+    return jsonable(_fleet_fn(get_ctx(request), "probe_gige_ip")(ip))
+
+
 @router.post("/add/gige")
 def add_gige_by_ip(body: GigeIpBody, request: Request) -> dict[str, Any]:
     """GigE Vision camera by IP address (unicast discovery; remembered for the next Find)."""

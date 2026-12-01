@@ -22,7 +22,7 @@ import time
 from types import SimpleNamespace
 from collections import deque
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
@@ -33,7 +33,8 @@ import numpy as np
 
 from ..acquisition.base import Frame, FrameStatus
 from ..model.camera import BindingState, CameraProfile
-from ..model.program import Program, format_signature
+from ..model.program import Program, ROISpec, format_signature
+from ..model.required_checks import config_errors, required_checks, result_errors
 from ..model.results import InspectionResult, ToolResult
 from ..model.status import ToolStatus, TotalStatus
 from ..plc.map import (NR_CAMERA, NR_CHALLENGE, NR_FAULT, NR_HEARTBEAT, NR_OFFLINE, NR_PROGRAM, NR_SETTINGS,
@@ -116,6 +117,7 @@ class _Run:
     is_test: bool
     challenge_part: str | None
     source: str
+    context: dict[str, str] = field(default_factory=dict)
     triggered: bool = True
     serials: dict[str, str] = field(default_factory=dict)
     hashes: dict[str, str] = field(default_factory=dict)
@@ -268,6 +270,9 @@ class StationServiceImpl:
         self._fleet = fleet
         self._programs = programs
         self._store = store
+        from .shadow import ShadowPilot
+
+        self._shadow = ShadowPilot(store)
         self._audit = audit
         self._engine = engine
         self._library = library
@@ -284,6 +289,7 @@ class StationServiceImpl:
         self._busy = False
         self._abort = threading.Event()
         self._pool: ThreadPoolExecutor | None = None
+        self._pending_grabs: dict[str, Future[Frame]] = {}
         self._cycle: deque[float] = deque(store.recent_cycle_times(CYCLE_WINDOW), maxlen=CYCLE_WINDOW)
         last = store.query_results(1)
         self._last: dict[str, Any] | None = self._summary(last[0]) if last else None
@@ -369,6 +375,7 @@ class StationServiceImpl:
         self._emit("status", self.status())
 
     def close(self) -> None:
+        self._shadow.close()
         if hasattr(self, "auto_trigger"):
             self.auto_trigger.stop()
         if hasattr(self, "_evidence_bg"):
@@ -490,6 +497,9 @@ class StationServiceImpl:
         if prog.state == "retired":                  # lane OPSFIX: a retired program never runs (Bring back first)
             raise ServiceError("program-retired", f"No.{int(number):03d} is retired.",
                                "Bring it back on the Programs page (More > Bring back) to try it again.")
+        check_errors = config_errors(prog)
+        if check_errors:
+            raise ServiceError("required-checks", " ".join(check_errors.values()), fault(3004).action)
         if not any(t.enabled and t.gating for t in prog.tools):
             raise ServiceError("program-incomplete", f"No.{int(number):03d} rev {revision} has no enabled gating "
                                "checks.", fault(3004).action)
@@ -570,10 +580,12 @@ class StationServiceImpl:
 
     def _reasons(self, program: Program | None, prog_reasons: list[Reason], purpose: str) -> list[Reason]:
         """Live not-ready reasons for a production or challenge trigger (engineering triggers are not gated)."""
+        required = [reason(3004, NR_PROGRAM, message, fault(3004).action)
+                    for message in config_errors(program).values()] if program is not None else []
         if purpose == ENGINEERING:
             if not self._initialized:
                 return [reason(0, NR_STARTING, "Station is starting")]
-            return self._ptz_job_reasons(program)     # never mid-PTZ-job, even in Test mode
+            return required + self._ptz_job_reasons(program)     # never mid-PTZ-job, even in Test mode
         out: list[Reason] = []
         if not self._initialized:
             out.append(reason(0, NR_STARTING, "Station is starting", "Wait for start-up to finish"))
@@ -581,6 +593,7 @@ class StationServiceImpl:
         # Test mode is a choice, not a problem: it adds no reason. The PLC interface decides whether a test-mode
         # station is online for the PLC (only while a PLC owns the outputs), and every test-mode result is TEST.
         out.extend(prog_reasons)
+        out.extend(required)
         out.extend(reason(int(f["code"]), NR_FAULT, str(f["text"]), str(f.get("action", ""))) for f in self.faults())
         if program is not None:
             out.extend(self._camera_reasons(program, purpose, mode))
@@ -885,12 +898,48 @@ class StationServiceImpl:
             self._trigger_lock.release()
             self._emit_status()
 
+    def shadow_result(self, inspection_id: int) -> dict[str, Any] | None:
+        return self._shadow.read(inspection_id)
+
+    def quality_context(self) -> dict[str, str]:
+        from .quality_watch import CONTEXT_KEY
+
+        return dict(self._store.kv_get(CONTEXT_KEY) or {})
+
+    def set_quality_context(self, context: dict[str, str], user: str) -> dict[str, str]:
+        from .quality_watch import CONTEXT_KEY
+
+        with self._store.transaction():
+            before = self.quality_context()
+            self._store.kv_set(CONTEXT_KEY, context)
+            self._audit.log("quality.context", user, {"before": before, "after": context})
+        return context
+
+    def quality_notes(self) -> dict[str, Any]:
+        from .quality_watch import NOTES_KEY
+
+        return dict(self._store.kv_get(NOTES_KEY) or {})
+
+    def acknowledge_quality_alert(self, alert_id: str, note: str, user: str) -> dict[str, Any]:
+        from .quality_watch import NOTES_KEY
+
+        with self._store.transaction():
+            notes = self.quality_notes()
+            if alert_id in notes:
+                raise ServiceError("already-acknowledged", "This quality alert already has a response.")
+            entry = {"at": iso(self._clock()), "by": user, "note": note}
+            notes[alert_id] = entry
+            self._store.kv_set(NOTES_KEY, dict(sorted(notes.items(), key=lambda item: item[1]["at"])[-500:]))
+            self._audit.log("quality.alert_response", user, {"id": alert_id, **entry})
+        return entry
+
     def _new_run(self, *, part_seq: int | None, variant: int, is_test: bool, challenge_part: str | None,
                  source: str, triggered: bool) -> _Run:
         now = self._clock()
         return _Run(iid=self._store.allocate_result_id(), started=iso(now), t0=time.perf_counter(),
                     day=now.astimezone().date(), part_seq=int(part_seq or 0), variant=int(variant or 0),
-                    is_test=is_test, challenge_part=challenge_part, source=source, triggered=triggered)
+                    is_test=is_test, challenge_part=challenge_part, source=source, triggered=triggered,
+                    context=self.quality_context() if triggered and not challenge_part else {})
 
     def _run_trigger(self, source: str, part_seq: int | None, test: bool, challenge_part: str | None,
                      variant: int, user: str) -> InspectionResult:
@@ -925,22 +974,29 @@ class StationServiceImpl:
     def _grab_all(self, roles: list[str], timeout_ms: int) -> dict[str, Frame | BaseException]:
         def grab(role: str) -> Frame:
             return self._fleet.grab(self._station_id, role, timeout_ms=timeout_ms)
-        if len(roles) == 1:
-            try:
-                return {roles[0]: grab(roles[0])}
-            except Exception as exc:  # noqa: BLE001
-                return {roles[0]: exc}
+        out: dict[str, Frame | BaseException] = {}
+        futures: dict[str, tuple[Future[Frame], float]] = {}
         with self._lock:
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="clcv-grab")
-            pool = self._pool
-        futures = {role: pool.submit(grab, role) for role in roles}
-        out: dict[str, Frame | BaseException] = {}
-        for role, fut in futures.items():
+            for role in roles:
+                previous = self._pending_grabs.get(role)
+                if previous is not None and not previous.done():
+                    out[role] = TimeoutError(f"the previous capture for {role} is still waiting for its camera")
+                    continue
+                deadline = time.monotonic() + self._grab_wait_s(role, timeout_ms)
+                future = self._pool.submit(grab, role)
+                self._pending_grabs[role] = future
+                futures[role] = (future, deadline)
+        for role, (future, deadline) in futures.items():
             try:
-                out[role] = fut.result(timeout=self._grab_wait_s(role, timeout_ms))
+                out[role] = future.result(timeout=max(0.0, deadline - time.monotonic()))
             except Exception as exc:  # noqa: BLE001 (TimeoutError included)
+                future.cancel()
                 out[role] = exc
+            finally:
+                if future.done():
+                    self._pending_grabs.pop(role, None)
         return out
 
     def _grab_wait_s(self, role: str, timeout_ms: int) -> float:
@@ -1056,22 +1112,62 @@ class StationServiceImpl:
                 # the test set did not give this part to one of its programs: nobody judges it (lane REVIEW R2)
                 problem = reason(2010, NR_PROGRAM, decision.text, "Check that the part is one of the test set's "
                                  "parts and sits in the holder, or switch part identification off on the Run page.")
-                return AutoSelect.record(self._save_evidence(run, program, self._not_evaluated(run, program, [problem]),
-                                                             images), decision)
+                overview_label = self._label_read_from_overview(run, program, images)
+                failed = self._not_evaluated(run, program, [problem])
+                if overview_label is not None:
+                    failed.tools.append(overview_label)
+                return AutoSelect.record(self._save_evidence(run, program, failed, images), decision)
             if new is not None:
                 run.identified = True
-                if not AutoSelect.same_frame(program, new):    # the new program's settings, a fresh grab
+                if not AutoSelect.same_frame(program, new, before_aim=decision.kind == "test_set"):
                     return AutoSelect.record(self._acquire_and_execute(run, new, purpose, mode), decision)
                 program = new
+                aims = aimed_roles(program)
+        overview_label = None
         if aims:
             aim_problems = self._aimed_shots(run, program, aims, images, mode, purpose)
+            if aim_problems or any(role not in images for role in aims):
+                overview_label = self._label_read_from_overview(run, program, images)
             if aim_problems:
-                return self._save_evidence(run, program, self._not_evaluated(run, program, aim_problems), images)
+                failed = self._not_evaluated(run, program, aim_problems)
+                if overview_label is not None:
+                    failed.tools.append(overview_label)
+                return self._save_evidence(run, program, failed, images)
         # writing a new program's camera settings (exposure, white balance, PTZ view: about 2 s on the ValueHD) is a
         # changeover, not inspection time: the first part after a program change failed as TIMEOUT (budget 1 ms)
         # (the wait for the camera's return from the last close-ups is not inspection time either; lane REVIEW F9)
         budget = max(1, int(program.max_cycle_ms - ((time.perf_counter() - run.t0) * 1000.0 - settings_ms - home_ms)))
-        return AutoSelect.record(self._execute(run, program, images, budget), decision)
+        return AutoSelect.record(self._execute(run, program, images, budget, overview_label=overview_label), decision)
+
+    def _label_read_from_overview(self, run: _Run, program: Program,
+                                  images: dict[str, np.ndarray]) -> ToolResult | None:
+        """Try the current overview when the required close-up can't run; never use this to pass a part."""
+        label = next((program.tool(key) for key, rule in required_checks(program).items()
+                      if rule.type == "code.read"), None)
+        if label is None:
+            return None
+        detail = next((cam for cam in program.cameras if cam.role == label.camera_role), None)
+        if detail is None or detail.aim is None or detail.aim.camera_role not in images:
+            return None
+        role = detail.aim.camera_role
+        height, width = images[role].shape[:2]
+        scan = label.model_copy(update={
+            "id": "_label_overview", "name": "Overview label read (diagnostic)", "camera_role": role,
+            "fixture": None, "gating": False, "limits": {},
+            "roi": ROISpec(cx=width / 2, cy=height / 2, w=width, h=height),
+            "params": {"formats": label.params.get("formats", ["DataMatrix"]), "search": "labels"},
+        })
+        probe = program.model_copy(update={"tools": [scan], "resources": {}, "expressions": {}})
+        t0 = time.perf_counter()
+        try:
+            return self._engine.execute(probe, {role: images[role]}, px_per_mm={role: 1.0},
+                                        time_budget_ms=None).tools[0]
+        except Exception:  # diagnostic errors must not replace the original inspection failure
+            log.exception("overview label read failed for inspection %s", run.iid)
+            return ToolResult(tool_id=scan.id, status=ToolStatus.ERROR,
+                              gating=False, message="Overview label read could not run.")
+        finally:
+            run.timings["label_overview"] = _ms(t0)
 
     def _ptz_job_reasons(self, program: Program | None) -> list[Reason]:
         """A role whose camera a PTZ job holds: not ready, in every mode (a test trigger would write the program's
@@ -1885,7 +1981,7 @@ class StationServiceImpl:
         return dict(n) if n else None
 
     def _execute(self, run: _Run, program: Program, images: dict[str, np.ndarray],
-                 budget_ms: int | None) -> InspectionResult:
+                 budget_ms: int | None, *, overview_label: ToolResult | None = None) -> InspectionResult:
         t_ex = time.perf_counter()
         try:
             # the aim target search already ran this program's overview tools on these images: the tools before the
@@ -1904,11 +2000,18 @@ class StationServiceImpl:
             result.tools = list(ex.tools)
             result.first_fail = ex.first_fail
             result.reason_code = ex.reason_code
+            if total == TotalStatus.OK:
+                errors = result_errors(program, result.tools)
+                if errors:
+                    result = self._not_evaluated(run, program, [
+                        reason(3004, NR_PROGRAM, message, fault(3004).action) for message in errors.values()])
         except Exception as exc:  # noqa: BLE001 - engine failure: NOT_EVALUATED, evidence still kept
             log.exception("engine failed on inspection %s", run.iid)
             run.timings["process"] = _ms(t_ex)
             result = self._not_evaluated(run, program, [reason(
                 4002, NR_FAULT, f"Inspection engine error: {type(exc).__name__}: {exc}")])
+        if overview_label is not None:
+            result.tools.append(overview_label)
         return self._save_evidence(run, program, result, images)
 
     def _base_result(self, run: _Run, program: Program | None, total: TotalStatus) -> InspectionResult:
@@ -2163,6 +2266,7 @@ class StationServiceImpl:
                 log.exception("challenge evaluation failed for %s", run.iid)
                 evaluation = None
                 result.total = TotalStatus.NOT_EVALUATED
+        result.context = run.context
         self._store.add_result(result)
         self._count(result, purpose == PRODUCTION and not run.is_test, run)
         if evaluation is not None:
@@ -2175,6 +2279,13 @@ class StationServiceImpl:
                 self._cycle.append(float(result.timings_ms["cycle"]))
             self._last = self._summary(result)
         self._emit("result", to_jsonable(result.to_dict()))
+        if (run.triggered and result.is_test and self._mode == "test"
+                and self._shadow.enabled and not self.evidence_after()):
+            try:
+                shadow_program = self._programs.get(result.program_number, result.program_revision) if run.identified else program
+                self._shadow.submit(shadow_program, result)
+            except Exception:
+                log.exception("Shadow pilot could not accept inspection %s", result.inspection_id)
         return result
 
     def _count(self, result: InspectionResult, production: bool, run: _Run) -> None:

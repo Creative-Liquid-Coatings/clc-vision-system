@@ -131,3 +131,28 @@ def test_cancel_restores_the_start_pose(built):
     assert n["shots"] == 1
     pose = ptz.pose()
     assert (pose["pan"], pose["tilt"], pose["zoom"]) == (HOME["pan"], HOME["tilt"], HOME["zoom"])
+
+
+def test_handed_builder_requires_one_pose_and_keeps_label_required(built):
+    import cv2
+
+    prog = built["prog"]
+    assert prog.resources["required_checks"]["locator"]["fixed_params"]["orientation_required"]
+    label = prog.tool("label_code") or prog.tool("label")
+    assert prog.resources["required_checks"][label.id]["fixed_params"]["formats"] == ["DataMatrix"]
+    art = {"main": built["over"], **{s["id"]: s["image"] for s in built["cap"]["shots"]}}
+    h, w = art["main"].shape[:2]
+    locator_only = prog.model_copy(update={
+        "cameras": prog.cameras[:1], "tools": [prog.tool("locator")],
+        "resources": {**prog.resources, "required_checks": {"locator": prog.resources["required_checks"]["locator"]}},
+    })
+    move = cv2.getRotationMatrix2D((w / 2, h / 2), 4, 1.0)
+    move[:, 2] += (20, -12)
+    shifted = cv2.warpAffine(art["main"], move, (w, h), borderMode=cv2.BORDER_REPLICATE)
+    assert auto_build.verify(locator_only, {"main": shifted})["ok"]
+    wrong = cv2.flip(art["main"], 1)
+    assert not auto_build.verify(locator_only, {"main": wrong})["ok"]
+
+    # The default selection of unstable checks cannot remove either mandatory check or its fixture.
+    cut, removed = auto_build.leave_out(prog, [label.id, label.fixture, "locator"])
+    assert not removed and cut.tool(label.id) is not None

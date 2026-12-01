@@ -1,6 +1,7 @@
 """Auto-detect web API (lane S): scan library images or the live camera, images, draft program, studio apply."""
 from __future__ import annotations
 
+from dataclasses import replace
 from urllib.parse import quote
 
 import cv2
@@ -81,7 +82,22 @@ def test_scan_with_region_and_live_camera(env):
     assert len(d["candidates"]) <= 8 and d["region"]["kind"] == "rect"
     r = client.post("/api/scan", json={"camera": {"role": "main", "frames": 2}})
     assert r.status_code == 200, r.text
-    assert r.json()["frames"] == 2 and r.json()["source"]["source"] == "camera"
+    data = r.json()
+    assert data["frames"] == 2 and data["source"]["source"] == "camera"
+    captures = data["source"]["captures"]
+    assert len(captures) == 2 and captures[0]["camera_serial"] == captures[1]["camera_serial"]
+    assert data["timing_ms"]["request"] >= data["timing_ms"]["capture"]
+    assert client.get(f"/api/scan/{data['scan_id']}").json()["source"]["captures"] == captures
+
+
+def test_live_scan_rejects_camera_switch(env, monkeypatch):
+    ctx, client, _, _, _ = env
+    grab = ctx.fleet.grab
+    frame = grab(ctx.settings.station_id, "main")
+    frames = iter([frame, replace(frame, camera_serial="different-camera")])
+    monkeypatch.setattr(ctx.fleet, "grab", lambda *args: next(frames))
+    result = client.post("/api/scan", json={"camera": {"role": "main", "frames": 2}})
+    assert result.status_code == 409 and code_of(result) == "camera-changed"
 
 
 def test_scan_to_draft_program(env):

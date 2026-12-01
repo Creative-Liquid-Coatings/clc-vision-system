@@ -326,16 +326,32 @@ function renderTools() {
 function watchJob(id, label, onDone, onPartial) {
   if (!id) return;
   let since = 0;
+  let failedPolls = 0;
+  const started = performance.now();
   S.job = { id, label }; renderTools();
   const box = $("job"); box.hidden = false; box.className = "ins-job";
   const bar = el("i"); const txt = el("span", {}, label + ": starting");
   const cancel = button("Cancel", async () => { try { await api("POST", "/api/jobs/" + encodeURIComponent(id) + "/cancel", {}); txt.textContent = "Cancelling... (finishes the current step)"; } catch { /* shown */ } }, { kind: "sm" });
   mount(box, el("strong", {}, label), el("span", { class: "bar" }, bar), txt, cancel);
   const tick = async () => {
-    let j; try { j = await api("GET", "/api/jobs/" + encodeURIComponent(id) + "?partial_since=" + since, undefined, { quiet: true }); } catch { setTimeout(tick, 1000); return; }
+    let j;
+    try {
+      j = await api("GET", "/api/jobs/" + encodeURIComponent(id) + "?partial_since=" + since, undefined, { quiet: true, timeoutMs: 2500 });
+      failedPolls = 0;
+    } catch (error) {
+      if (error.status !== 404 && ++failedPolls < 3) {
+        txt.textContent = "Reconnecting to the inspection job…";
+        setTimeout(tick, 750);
+      } else {
+        S.job = null; renderTools(); cancel.remove(); box.className = "ins-job err";
+        txt.textContent = error.status === 404 ? "This job is no longer available. Check the station before retrying."
+          : "The station stopped reporting progress. This does not cancel the job; check before retrying.";
+      }
+      return;
+    }
     if (onPartial && j.partial && j.partial.length) { since = j.partial_next || since + j.partial.length; onPartial(j.partial, j); }
     bar.style.width = Math.round((j.progress || 0) * 100) + "%";
-    txt.textContent = j.cancel_requested && j.state === "running" ? "Cancelling... (finishes the current step)" : (j.text || j.state);
+    txt.textContent = j.cancel_requested && j.state === "running" ? "Cancelling... (finishes the current step)" : (j.text || j.state) + " · " + Math.round((performance.now() - started) / 1000) + " s";
     if (["done", "error", "cancelled", "failed"].includes(j.state)) {
       S.job = null; renderTools(); cancel.remove();
       if (j.state === "done") { box.className = "ins-job done"; bar.style.width = "100%"; txt.textContent = label + " finished"; await onDone(j.result); setTimeout(() => { if (!S.job) box.hidden = true; }, 2500); }
@@ -688,6 +704,7 @@ function programTab() {
   const name = el("input", { type: "text", id: "pname", placeholder: "Program name", value: (S.pm.summary.part_numbers || [])[0] ? "Part " + S.pm.summary.part_numbers[0]
     : "Draft from " + short((S.cap && capTitle(S.cap)) || "picture", 40) });
   const num = el("input", { type: "number", id: "pnum", min: 1, placeholder: "next free" });
+  const poseCheck = el("input", { type: "checkbox", checked: true });
   const rows = S.plan.map((r) => el("label", {}, el("input", { type: "checkbox", checked: r.fixed || (r.feature_id && S.planSel.has(r.feature_id)), disabled: r.fixed,
     onchange: (e) => { if (e.target.checked) S.planSel.add(r.feature_id); else S.planSel.delete(r.feature_id); } }),
     // TIDYA h2 (QA3-A #16): the raw tool type (quality.image, code.find ...) is not shown; a plain word is the tooltip
@@ -696,9 +713,11 @@ function programTab() {
     best ? el("div", { class: "ins-warn" }, "This looks like " + (best.number != null ? progNo(best.number) + " " : "") + (best.name || "") + ": check it is not already programmed.") : null,
     el("div", { class: "ins-row" }, name), el("div", { class: "ins-row" }, el("span", { class: "small" }, "Number"), num),
     el("div", { class: "ins-plan" }, rows),
+    el("label", { class: "ins-row" }, poseCheck, "Check the training view for left/right or orientation"),
+    el("div", { class: "ins-note" }, "Leave this on for handed parts. Show the whole part and its fixed mounting holes. No drawing needed."),
     el("div", { class: "ins-row", style: { marginTop: "8px" } }, button("Make draft program", (e) => act(e.currentTarget, async () => {
       const n = $("pname").value.trim(); if (!n) { $("pname").focus(); throw new Error("Type a program name first."); }   // QA3: no false "saved"
-      const body = { capture_id: S.cap.id, name: n, feature_ids: [...S.planSel] };
+      const body = { capture_id: S.cap.id, name: n, feature_ids: [...S.planSel], verify_orientation: poseCheck.checked };
       if (S.plan.some((r) => r.feature_id === "outline")) { /* outline / surface ids travel with the features */ }
       const v = parseInt($("pnum").value, 10); if (v > 0) body.number = v;
       S.made = await api("POST", "/api/inspect/make-program", body); renderTab();
@@ -708,6 +727,9 @@ function programTab() {
     const sr = S.made.report.source_run;
     out.push(el("div", { class: "ins-made" }, "Draft " + progNo(S.made.number) + " rev " + S.made.revision + " saved. On its own picture (" + (S.cap ? S.cap.id : "") + "): " + sr.total + ". ",
       el("a", { href: S.made.url }, "Open in Studio"),
+      S.made.report.orientation_training ? el("div", { class: "ins-note" },
+        "Training view ready: " + S.made.report.orientation_training.landmarks.length +
+        " visible mounting holes. Test with a repositioned good part and the opposite hand before release.") : null,
       // lane CAM2 opens the draft on its source picture (source_image_id); the old warning stays only when that copy failed
       S.made.source_image_id ? el("div", { class: "ins-note" }, "Studio opens on this picture.")
         : el("div", { class: "ins-note" }, "Studio opens on the station camera's picture, not this one: take a picture of this part there before judging the tool positions."),
@@ -719,5 +741,5 @@ function programTab() {
 
 // ------------------------------------------------------------------ start
 layout(); renderTabs(); renderTab(); renderTools(); hint();
-if (can("technician")) $("page-actions")?.append(el("a", { class: "btn", href: "/auto-program", title: "Build a full program (all clips, holes and the label with PTZ close-ups) from this picture's part", onclick: (e) => { if (S.cap) e.currentTarget.href = "/auto-program?capture=" + encodeURIComponent(S.cap.id); } }, "Build a full program"));
+if (can("technician")) $("page-actions")?.append(el("a", { class: "btn", href: "/auto-program", title: "Build a full program (all clips, holes and the label with PTZ close-ups) from this picture's part", onclick: (e) => { if (S.cap) e.currentTarget.href = "/auto-program?capture=" + encodeURIComponent(S.cap.id); } }, "Build from CAD (optional)"));
 loadSources().then(() => { const c = qs.get("capture"); if (c) openCapture(c).catch(() => toast("That picture is gone.", "error")); });

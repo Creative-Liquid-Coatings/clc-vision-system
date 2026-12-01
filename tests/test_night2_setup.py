@@ -146,7 +146,7 @@ def test_recipe_builds_a_complete_fixed_camera_program(black):
     assert facts["dm_text"] == TEXT_1AW and facts["paint_code"] == "1AW" and facts["paint"] == "Midnight"
     dm = program.tool("dm_code")
     assert dm.params["expected_regex"] == r"\d{5}[A-Z]6303458" + "1AW" + r"\d{6}"
-    assert dm.params["upscale_3x"] is True and dm.params["search"] == "anywhere" and dm.fixture == "dm_find"
+    assert dm.params["upscale_3x"] is True and dm.params["search"] == "labels" and dm.fixture == "dm_find"
     assert program.tool("dm_find").params["kinds"] == "labels" and program.tool("dm_find").fixture == "locator"
     paint = program.tool("part_colour")
     assert paint.params["expected"] == "Midnight" and paint.params["label_tool"] == "dm_code"

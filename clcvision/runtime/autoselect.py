@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 
 from ..model.program import Program
+from ..model.required_checks import config_errors
 from ..model.results import InspectionResult, ToolResult
 from ..model.status import ToolStatus
 from .services import ServiceError
@@ -40,7 +41,7 @@ USER = "auto-select"
 # TEST results; every switch is an audited trial start by user "auto-identify". Production never uses the test set.
 KV_TEST_SET = "station.test_set"
 TEST_SET_USER = "auto-identify"
-TEST_SET_MAX = 8
+TEST_SET_MAX = 9
 TEST_SET_DEFAULTS: dict[str, Any] = {"enabled": False, "programs": [], "min_confidence": 0.6}
 
 
@@ -179,6 +180,9 @@ class AutoSelect:
             except ServiceError as exc:
                 raise ServiceError("test-set-invalid", f"Program {e['number']} rev {e['revision']} does not exist.",
                                    "Pick the programs from the list.") from exc
+            errors = config_errors(prog)
+            if errors:
+                raise ServiceError("required-checks", " ".join(errors.values()), "Complete the recipe in Studio.")
             if not any(t.enabled and t.gating for t in prog.tools):
                 raise ServiceError("test-set-invalid", f"Program {prog.number} rev {prog.revision} has no enabled "
                                    "gating checks.", "Finish the program in the Studio first.")
@@ -306,12 +310,12 @@ class AutoSelect:
         return new
 
     @staticmethod
-    def same_frame(old: Program, new: Program) -> bool:
-        """True when the frame grabbed for old is valid for new: same camera roles, identical settings, no aims."""
-        if any(c.aim is not None for c in old.cameras) or any(c.aim is not None for c in new.cameras):
+    def same_frame(old: Program, new: Program, *, before_aim: bool = False) -> bool:
+        """Reuse only images captured under identical overview camera roles and settings."""
+        if not before_aim and any(c.aim is not None for c in (*old.cameras, *new.cameras)):
             return False
-        a = {c.role: (c.features, c.strobe) for c in old.cameras}
-        b = {c.role: (c.features, c.strobe) for c in new.cameras}
+        a = {c.role: (c.features, c.strobe, c.imaging_class) for c in old.cameras if c.aim is None}
+        b = {c.role: (c.features, c.strobe, c.imaging_class) for c in new.cameras if c.aim is None}
         return set(b) <= set(a) and all(a[r] == b[r] for r in b)
 
     @staticmethod

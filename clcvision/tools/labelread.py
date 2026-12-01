@@ -39,7 +39,7 @@ from .common import (
     ValueSpec,
     register_tool,
 )
-from .text import find_labels, run_tesseract, stack_views, upright
+from .text import find_labels, find_tesseract, run_tesseract, stack_views, upright
 
 R_NO_LABEL = 30
 R_UNREADABLE = 31
@@ -118,7 +118,7 @@ def read_label(gray: np.ndarray, params: dict[str, Any]) -> dict[str, Any]:
     out["letter_px"], out["letters"] = lp, n
     if params["read_code"]:
         out["code"], out["code_format"] = decode_label_code(patch, params["formats"])
-    if lp is None or lp < params["min_letter_px"]:
+    if lp is None or lp < params["min_letter_px"] or find_tesseract() is None:
         out["values"] = lf.vote([lf.code_fields(out["code"])]) if out["code"] else {}
         return out
     expected = lf.parse_expected(params.get("expected"))

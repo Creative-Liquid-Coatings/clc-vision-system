@@ -43,7 +43,12 @@ tip: Finds an ONVIF IP camera and logs in to get its stream.
 tip: Adds a Cognex In-Sight smart camera by its IP address (Test mode only until proven).
 
 ### GigE Vision by IP
-tip: Adds a GigE Vision camera that discovery cannot see (another subnet, a router in between).
+tip: Checks a known camera IPv4 address without saving it, or remembers it for future searches.
+
+- Use **Check address** to confirm a GigE Vision reply and see the camera and host adapter addresses. It does not start acquisition.
+- Use **Remember camera** when broadcasts cannot reach a GigE Vision camera (for example, across a routed camera VLAN). A reply is not proof that the image stream reaches this station.
+- Cognex CIC GigE Vision cameras use **Find cameras** or **GigE Vision by IP**. Cognex In-Sight smart cameras using Native Mode use the separate **Cognex In-Sight** setup.
+- **Fix IP** is temporary. Use your camera manufacturer's supported tool for persistent addresses or DHCP changes.
 
 ### Watch folder
 tip: Uses the newest picture file in a folder as the camera (any device that saves or FTPs pictures).

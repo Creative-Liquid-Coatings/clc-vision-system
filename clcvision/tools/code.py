@@ -33,7 +33,7 @@ from .common import BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, 
 from .parallel import pmap
 
 PASSES = ("plain", "clahe", "inverted", "upscale2x")
-SEARCH_MODES = ("roi", "anywhere")
+SEARCH_MODES = ("roi", "anywhere", "labels")
 PRESENCE_MODES = ("required", "if_present")
 MAX_CANDIDATES = 12            # candidate crops decoded per image (labels first, then dense-edge patches)
 UPSCALE_MAX_PX = 1_000_000     # "anywhere": the whole-ROI 2x pass only runs on ROIs up to about 1 MP
@@ -201,11 +201,25 @@ def _decode_crop(crop: np.ndarray, formats: Any, allow_3x: bool = False) -> tupl
 
 
 def search_codes(gray: np.ndarray, formats: Any,
-                 max_candidates: int = MAX_CANDIDATES, allow_3x: bool = False) -> tuple[list[tuple[Any, np.ndarray]], str]:
+                 max_candidates: int = MAX_CANDIDATES, allow_3x: bool = False, *,
+                 labels_first: bool = False) -> tuple[list[tuple[Any, np.ndarray]], str]:
     """Decode every code candidate; returns (barcode, corners in gray px) without duplicates, and the first pass name."""
     decoded: list[tuple[Any, np.ndarray]] = []
     used = ""
-    cands = code_candidates(gray, max_candidates)
+    paper = []
+    if labels_first:
+        # Close-ups can fill the crop with paper; the overview blob finder intentionally excludes such large regions.
+        from .text import find_labels
+        h, w = gray.shape
+        cands = []
+        paper = find_labels(gray, min_short_px=24, max_labels=min(max_candidates, 4))
+        for label in paper:
+            corners = label.corners()
+            x0, y0 = np.floor(corners.min(axis=0)).astype(int) - 16
+            x1, y1 = np.ceil(corners.max(axis=0)).astype(int) + 16
+            cands.append(("paper", (max(0, x0), max(0, y0), min(w, x1), min(h, y1))))
+    else:
+        cands = code_candidates(gray, max_candidates)
     # every crop is decoded on its own (side by side, lane SPEED); merged in the candidate order as before
     crops = pmap(lambda c: _decode_crop(gray[c[1][1]:c[1][3], c[1][0]:c[1][2]], formats, allow_3x), cands)
     for (kind, (x0, y0, _x1, _y1)), (found, scale, how) in zip(cands, crops):
@@ -216,6 +230,20 @@ def search_codes(gray: np.ndarray, formats: Any,
                 continue
             decoded.append((b, corners))
             used = used or kind + how
+    if not decoded and paper:
+        # A skewed sticker or nearby white trim can make an axis-aligned crop unreadable.
+        from .text import upright_transform
+        for label in paper[:2]:
+            rotation, size = upright_transform(label, margin=4.0)
+            upright = cv2.warpAffine(gray, rotation, size, flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            found, scale, how = _decode_crop(upright, formats, allow_3x)
+            if found:
+                inverse = cv2.invertAffineTransform(rotation)
+                for b in found:
+                    corners = (_corners(b) + 0.5) / scale - 0.5
+                    decoded.append((b, corners @ inverse[:, :2].T + inverse[:, 2]))
+                used = "paper-deskew" + how
+                break
     return decoded, used
 
 
@@ -249,7 +277,7 @@ class CodeRead(BaseTool):
         ParamSpec("upscale_3x", "bool", False, "search anywhere: also try 3x on small code candidates when 1x and 2x "
                   "read nothing (only slower when a read fails)"),
         ParamSpec("search", "enum", "roi", "Decode the ROI as one image, or find codes anywhere in it (labels, "
-                  "code-like patches) first", choices=SEARCH_MODES),
+                  "code-like patches) first; labels = find paper stickers in a close-up", choices=SEARCH_MODES),
         ParamSpec("presence", "enum", "required", "required: no code is NG. if_present: no code is OK (count 0), "
                   "for one close-up of a label tour; judge the part's codes with code.summary",
                   choices=PRESENCE_MODES),
@@ -276,11 +304,12 @@ class CodeRead(BaseTool):
             raise ParamError(f"expected_regex is not a valid regular expression: {exc}") from exc
         region = self.region(ctx, img, out)
         gray = img.gray_u8(region.box)
-        anywhere = params["search"] == "anywhere"
+        anywhere = params["search"] != "roi"
         decoded: list[tuple[Any, np.ndarray]] = []
         used, tried = "", ["code candidates"] if anywhere else []
         if anywhere:
-            decoded, used = search_codes(gray, formats, allow_3x=bool(params["upscale_3x"]))
+            decoded, used = search_codes(gray, formats, allow_3x=bool(params["upscale_3x"]),
+                                         labels_first=params["search"] == "labels")
         if not decoded:
             names = [n for n in PASSES if not (anywhere and n == "upscale2x" and gray.size > UPSCALE_MAX_PX)]
 
@@ -381,8 +410,8 @@ class CodeFind(BaseTool):
                   minimum=0.0, maximum=1.0),
         ParamSpec("kinds", "enum", "any", "Candidates: labels and bare code-like texture, or labels only",
                   choices=("any", "labels")),
-        ParamSpec("order", "enum", "score", "Rank by code-likeness (labels first) or by position (top to bottom)",
-                  choices=("score", "position")),
+        ParamSpec("order", "enum", "score", "Rank by code-likeness, position (top to bottom), or largest label first",
+                  choices=("score", "position", "size")),
         ParamSpec("rank", "int", 1, "Which candidate gives the pose: 1 = first, 2 = second, ...", minimum=1,
                   maximum=20),
         ParamSpec("min_area_mm2", "float", 0.0, "Smallest candidate area: keeps bright hardware such as metal clips "
@@ -430,6 +459,8 @@ class CodeFind(BaseTool):
                           score))
         if params["order"] == "position":        # reading order: top to bottom, then left to right
             found.sort(key=lambda f: ((f[4][1] + f[4][3]) / 2.0, (f[4][0] + f[4][2]) / 2.0))
+        elif params["order"] == "size":
+            found.sort(key=lambda f: (f[0], f[2], f[1]))
         else:
             found.sort(key=lambda f: f[:3])
         pick = params["rank"] - 1

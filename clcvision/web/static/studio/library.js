@@ -3,7 +3,7 @@
 // Regression membership lives in the program (resources.regression) so it is versioned and approved with it;
 // the library's own label is shown as a hint only.
 import { api, el } from "/static/js/common.js";
-import { S, on, emit, canonical, regression, regressionLabel, setRegression, sampleId, canEdit } from "./store.js";
+import { S, on, emit, canonical, commit, regression, regressionLabel, setRegression, sampleId, canEdit } from "./store.js";
 
 export const thumbUrl = (id) => "/api/library/images/" + encodeURIComponent(id) + "/thumb.jpg";
 export const imageUrl = (id) => "/api/library/images/" + encodeURIComponent(id) + ".png";
@@ -175,19 +175,51 @@ export class LibraryPane {
     if (this.regResult) for (const row of this.regResult.rows) rowsBy[row.expected + "|" + row.image_id] = row;
     const parts = [el("div", { class: "row gap-s wrap" }, runBtn, verifyBtn),
       el("p", { class: "pf-small" }, "OK images must pass and NG images must fail. Mark images with the OK / NG buttons on the thumbnails; the sets are saved with the program and used by Verify.")];
+    if (this.orientationRole()) {
+      parts.push(el("p", { class: "pf-small" }, "Orientation approval needs good captures at different placements, " +
+        "plus separate Opposite hand and Wrong orientation NG captures. Set each challenge below."));
+    }
     if (this.regResult) {
       parts.push(this.summary(this.regResult.summary));
       if (this.regCanon !== canonical(S.program)) parts.push(el("div", { class: "pf-small s-warn" }, "The program changed since this run; run the set again."));
     }
     for (const [label, list] of [["ok", r.ok], ["ng", r.ng]]) {
       parts.push(el("h4", { class: "pf-small", style: { margin: "6px 0 2px" } }, label.toUpperCase() + " set (" + list.length + ")"));
-      parts.push(list.length ? el("div", { class: "reg-list" }, list.map((s) => this.regRow(sampleId(s), label, rowsBy[label + "|" + sampleId(s)])))
+      parts.push(list.length ? el("div", { class: "reg-list" }, list.map((s) => this.regRow(s, label, rowsBy[label + "|" + sampleId(s)])))
         : el("div", { class: "pf-small faint" }, "empty"));
     }
     h.replaceChildren(...parts);
   }
 
-  regRow(id, label, row) {
+  orientationRole() {
+    const check = Object.values(S.program?.resources?.required_checks || {})
+      .find((rule) => rule?.fixed_params?.orientation_required === true);
+    return check?.camera_role;
+  }
+
+  orientationTag(sample) {
+    const role = this.orientationRole();
+    const id = typeof sample === "string" ? sample : sample?.[role];
+    if (!id || !role) return null;
+    const selected = S.program.resources.regression?.orientation_ng?.[id] || "";
+    const select = el("select", { title: "Orientation challenge", "aria-label": "Orientation challenge",
+      disabled: !canEdit(), onclick: (e) => e.stopPropagation(), onchange: (e) => {
+        const kind = e.target.value;
+        commit("classify orientation challenge", (p) => {
+          const reg = p.resources.regression;
+          const tags = { ...(reg.orientation_ng || {}) };
+          if (kind) tags[id] = kind;
+          else delete tags[id];
+          reg.orientation_ng = tags;
+        }, { rerun: false });
+      } }, [["", "Other NG"], ["opposite_hand", "Opposite hand"], ["wrong_orientation", "Wrong orientation"]]
+        .map(([value, text]) => el("option", { value }, text)));
+    select.value = selected;
+    return select;
+  }
+
+  regRow(sample, label, row) {
+    const id = sampleId(sample);
     const m = S.libraryById[id];
     let res = null;
     if (row) {
@@ -199,7 +231,7 @@ export class LibraryPane {
     return el("div", { class: "reg-row" + (S.images[S.role] === id ? " current" : ""), title: m ? m.filename || id : id, onclick: () => this.pick(id) },
       el("img", { src: thumbUrl(id), alt: "", loading: "lazy" }),
       el("span", { class: "nm" }, m ? m.filename || id : id),
-      el("span", { class: "row gap-s" }, res, canEdit() ? el("button", { class: "btn sm", type: "button", title: "Remove from the set",
+      el("span", { class: "row gap-s" }, res, label === "ng" ? this.orientationTag(sample) : null, canEdit() ? el("button", { class: "btn sm", type: "button", title: "Remove from the set",
         onclick: (e) => { e.stopPropagation(); setRegression(id, ""); } }, "x") : null));
   }
 

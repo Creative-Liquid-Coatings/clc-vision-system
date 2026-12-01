@@ -15,7 +15,7 @@ const qs = new URLSearchParams(location.search);
 const S = { step: "camera", cams: [], cam: null, cap: null, img: null, ident: null, plan: null, build: null, saved: null,
   parts: null, job: null, tiles: [], poly: [], drawing: false, detail: "normal", off: new Set(), panel: null,
   label: null, moves: {}, pick: null,     // step 3: a clicked label {x, y}, sites moved by hand, what the next click sets
-  rounds: Math.max(3, Math.min(20, Number(qs.get("rounds")) || 5)), leave: new Set() };   // TUNE: rounds; checks switched off in Review
+  rounds: Math.max(1, Math.min(20, Number(qs.get("rounds")) || 1)), leave: new Set() };   // TUNE: rounds; checks switched off in Review
 const root = document.getElementById("root");
 const $ = (id) => document.getElementById(id);
 const enc = encodeURIComponent;
@@ -178,15 +178,30 @@ async function runJob(id, label, box, onPartial) {
   const bar = el("span");
   const txt = el("div", { class: "small", role: "status" }, label + "...");
   let since = 0;
+  let failedPolls = 0;
+  const started = performance.now();
   const cancel = button("Cancel", async () => { try { await api("POST", "/api/jobs/" + enc(id) + "/cancel", {}); txt.textContent = "Cancelling... (finishes the current step)"; } catch { /* shown */ } }, { kind: "sm" });
   mount(box, el("div", { class: "ap-job" }, el("strong", {}, label), el("div", { class: "ap-bar" }, bar), txt, el("div", {}, cancel)));
   S.job = id; renderSteps();
   try {
     for (;;) {
       let j;
-      try { j = await api("GET", "/api/jobs/" + enc(id) + "?partial_since=" + since, undefined, { quiet: true }); } catch { await sleep(1000); continue; }
+      try {
+        j = await api("GET", "/api/jobs/" + enc(id) + "?partial_since=" + since, undefined, { quiet: true, timeoutMs: 2500 });
+        failedPolls = 0;
+      } catch (error) {
+        if (error.status !== 404 && ++failedPolls < 3) {
+          txt.textContent = "Reconnecting to the capture job…";
+          await sleep(750);
+          continue;
+        }
+        txt.textContent = error.status === 404 ? "This capture job is no longer available. Check the station before starting another."
+          : "The station stopped reporting capture progress. This does not cancel the job; check before starting another.";
+        txt.className = "small ng-text";
+        return null;
+      }
       bar.style.width = Math.round((j.progress || 0) * 100) + "%";
-      txt.textContent = j.cancel_requested && j.state === "running" ? "Cancelling... (finishes the current step)" : (j.text || j.state);
+      txt.textContent = j.cancel_requested && j.state === "running" ? "Cancelling... (finishes the current step)" : (j.text || j.state) + " · " + secs((performance.now() - started) / 1000);
       const items = j.partial || j.partials || [];
       if (items.length && onPartial) { items.forEach(onPartial); }
       if (typeof j.partial_next === "number") since = j.partial_next; else since += items.length;
@@ -395,15 +410,15 @@ function stepCapture() {
     disabled: !can("technician"), why: needRole("technician") });
   // lane TUNE: rounds of the good part - every close-up and the overview again, back to the overview pose in between,
   // so the limits come from the spread of the good values (aim and focus repeatability included), not from one picture
-  const rounds = el("input", { type: "number", min: "3", max: "20", step: "1", value: String(S.rounds), class: "ap-rounds", "aria-label": "Rounds of pictures of the good part" });
+  const rounds = el("input", { type: "number", min: "1", max: "20", step: "1", value: String(S.rounds), class: "ap-rounds", "aria-label": "Rounds of pictures of the good part" });
   const est = el("span", { class: "small muted", id: "cap-est" });
-  const showEst = () => { const k = Math.max(3, Math.min(20, Number(rounds.value) || 5)); est.textContent = n ? "about " + secs(k * (S.plan.estimate_s || 0) + 3 * (k - 1)) + " with the good part in view" : k + " overview pictures"; };
-  rounds.addEventListener("input", () => { S.rounds = Math.max(3, Math.min(20, Number(rounds.value) || 5)); showEst(); });
+  const showEst = () => { const k = Math.max(1, Math.min(20, Number(rounds.value) || 1)); est.textContent = n ? "about " + secs(k * (S.plan.estimate_s || 0) + 3 * (k - 1)) + " with the good part in view" : k + " overview pictures"; };
+  rounds.addEventListener("input", () => { S.rounds = Math.max(1, Math.min(20, Number(rounds.value) || 1)); showEst(); });
   showEst();
   mount(panel, el("div", { class: "ap-card" }, el("h2", {}, "4  Capture and teach"),
     el("p", { class: "ap-note" }, n ? "The camera visits " + n + " close-ups (about " + secs(S.plan.estimate_s) + " a round), focuses, takes each picture and goes back to the overview. It does this for every round on the same GOOD part, then teaches every check and sets each limit from the spread of all rounds." : "Every check is taught on the overview picture; each round takes a new overview picture of the good part."),
     el("div", { class: "ap-row" }, el("label", { class: "ap-field ap-inline" }, "Rounds", rounds), est,
-      helpTip("", "3 to 20 rounds (5 by default). Keep the same good part in view and do not touch it. More rounds show more of the real spread (aim, focus, light): a limit taught on one picture can raise NG on a good part. Checks whose good values spread too much are flagged 'unstable here' in the Review step.")),
+      helpTip("", "One round for a quick draft; use multiple rounds to check repeatability before approval. Keep the same good part in view and do not touch it. More rounds show more of the real spread (aim, focus, light): a limit taught on one picture can raise NG on a good part. Checks whose good values spread too much are flagged 'unstable here' in the Review step.")),
     el("div", { class: "ap-row ap-actions" }, start), box), el("div", { class: "ap-card" }, el("h2", {}, "Close-ups"), tiles));
   paintTiles();
   if (S.build) mount(box, el("div", { class: "small" }, "Draft built: verification " + ((S.build.verification || {}).total || "-") + ". ", button("Review", () => go("review"), { kind: "sm primary" })));
@@ -414,7 +429,7 @@ function paintTiles() {
   if (!t) return;
   const shots = (S.plan && S.plan.shots) || [];
   t.replaceChildren(...shots.map((s) => {
-    const got = S.tiles.filter((x) => x.shot === s.id).pop();    // the latest round's picture
+    const got = S.tiles.findLast((x) => x.shot === s.id);    // the latest round's picture
     return el("figure", { class: "ap-tile" + (got ? "" : " wait"), style: "margin:0" },
       got ? el("img", { src: prev(got.capture_id, 480), alt: "Close-up " + s.order }) : el("div", { class: "ph", "aria-hidden": "true" }),
       el("figcaption", { class: "cap" }, el("strong", {}, String(s.order) + " "), (s.names || []).join(", "),
@@ -426,7 +441,14 @@ async function capture(b) {
   const r = await act(b, () => api("POST", "/api/auto/build", { capture_id: S.cap.id, serial: S.cam, rounds: S.rounds }));
   if (!r) return;
   S.tiles = []; S.build = null; S.saved = null; paintTiles();
-  const res = await runJob(r.job_id, "Capture and teach", $("cap-job"), (item) => { if (item.shot) { S.tiles.push(item); paintTiles(); } });
+  const res = await runJob(r.job_id, "Capture and teach", $("cap-job"), (item) => {
+    if (item.overview && item.capture_id) {
+      const thumb = new Image();
+      thumb.onload = () => { if (S.step === "capture") { S.img = thumb; draw(); } };
+      thumb.src = prev(item.capture_id, 1600);
+    }
+    if (item.shot) { S.tiles.push(item); paintTiles(); }
+  });
   if (!res) { offerFoundPart(); return; }
   try { const st = await api("GET", "/api/auto/captures/" + enc(S.cap.id)); S.build = st.build; } catch { return; }
   S.leave = new Set(((S.build && S.build.tune) || {}).off_default || []);

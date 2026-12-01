@@ -85,7 +85,7 @@ def test_identify_plan_and_make_program(app_ctx, analysed):
     cid, _ = analysed
     rows = client.get(f"/api/inspect/captures/{cid}/program-plan", headers=ENG).json()["rows"]
     assert rows[0]["tool_type"] == "quality.image" and any(r["kind"] == "clip" and r["default"] for r in rows)
-    body = {"capture_id": cid, "name": "Inspect bracket"}
+    body = {"capture_id": cid, "name": "Inspect bracket", "verify_orientation": False}
     assert client.post("/api/inspect/make-program", headers=TECH, json=body).status_code in (403, 409)
     r = client.post("/api/inspect/make-program", headers=ENG, json=body)
     assert r.status_code == 200, r.text
@@ -106,3 +106,54 @@ def test_identify_plan_and_make_program(app_ctx, analysed):
         else None
     if events is not None:
         assert events and events[-1]["details"]["number"] == out["number"]
+
+
+def test_training_rejects_an_underconstrained_view_by_default(app_ctx, analysed):
+    client, ctx = app_ctx
+    cid, _ = analysed
+    before = len(ctx.programs.list())
+    r = client.post("/api/inspect/make-program", headers=ENG,
+                    json={"capture_id": cid, "name": "Left or right"})
+    assert r.status_code == 409 and "mounting holes" in r.json()["message"], r.text
+    assert len(ctx.programs.list()) == before
+
+
+def test_image_training_needs_no_drawing_and_pins_the_label(app_ctx, monkeypatch):
+    client, ctx = app_ctx
+    monkeypatch.setattr(synth, "HOLES", [*synth.HOLES, (650, 735, 21), (1150, 330, 19)])
+    img = synth.make_part(0, fmt="DataMatrix", code="26241A63034581AW000039")
+    cid = _upload(client, img)
+    job = client.post("/api/inspect/analyze", headers=TECH, json={
+        "capture_id": cid, "polygon": synth.region(), "options": {"sensitivity": 0.5}})
+    _wait(ctx, job.json()["job_id"])
+    res = client.post("/api/inspect/make-program", headers=ENG, json={"capture_id": cid, "name": "Handed panel"})
+    assert res.status_code == 200, res.text
+    draft = res.json()
+    prog = ctx.programs.get(draft["number"], draft["revision"])
+    assert "cad" not in prog.resources
+    assert draft["report"]["orientation_training"]["status"] == "view_ready"
+    assert all(t.type != "locate.cad" for t in prog.tools)
+    checks = prog.resources["required_checks"]
+    assert any(check["type"] == "code.read" for check in checks.values())
+    assert checks["locator"]["fixed_params"]["orientation_required"] is True
+
+    from clcvision.engine import execute
+    from clcvision.model.status import ToolStatus
+    from clcvision.cad.orientation import ORIENTATION_REASON
+
+    size = img.shape[:2][::-1]
+    move = cv2.getRotationMatrix2D(tuple(x / 2 for x in size), 3, 1)
+    move[:, 2] += [18, -14]
+    shifted = cv2.warpAffine(img, move, size)
+    moved = next(t for t in execute(prog, {"main": shifted}).tools if t.tool_id == "locator")
+    assert moved.status == ToolStatus.OK and moved.values["orientation_holes"] >= 3
+    # Remove only the orientation evidence; the original outline and readable label remain.
+    edited = img.copy()
+    for site in draft["report"]["orientation_training"]["sites"]:
+        x, y = [round(v) for v in site["xy"]]
+        radius = round(site["radius"] * 1.5)
+        cv2.circle(edited, (x, y), radius, tuple(int(v) for v in img[y, x + radius + 3]), -1)
+    rejected = execute(prog, {"main": edited})
+    loc = next(t for t in rejected.tools if t.tool_id == "locator")
+    assert loc.status == ToolStatus.NG and loc.reason == ORIENTATION_REASON
+    assert rejected.first_fail == "locator"

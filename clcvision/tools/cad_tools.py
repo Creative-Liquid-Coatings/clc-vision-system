@@ -14,7 +14,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from ..cad import views as cadviews
+from ..cad import orientation, views as cadviews
 from ..cad.match2d import Features, PosePrior, SearchWindow, locate
 from ..model.geometry import Pose2D
 from ..model.program import Limits
@@ -91,6 +91,7 @@ class CadLocate(BaseTool):
                   maximum=90.0),
         ParamSpec("focal_px", "float", None, "Camera focal length in px for teach (empty = 0.615 x image width)",
                   "px", minimum=10.0, nullable=True),
+        ParamSpec("orientation_required", "bool", False, "Verify several taught mounting holes before accepting the pose"),
         ParamSpec("final_level", "int", 1, "Finest pyramid level (0 = full resolution, slower; 1 = half)", minimum=0,
                   maximum=2),
     )
@@ -122,10 +123,14 @@ class CadLocate(BaseTool):
         ValueSpec("poses", "", "Distinct poses the fine search ended in"),
         ValueSpec("pose_from", "", "best (highest score) or taught pose (kept: within the margin of the best)",
                   numeric=False),
+        ValueSpec("orientation_holes", "", "Number of agreeing mounting-hole landmarks"),
+        ValueSpec("orientation_score", "", "Mounting-hole consensus at the accepted pose"),
+        ValueSpec("orientation_rival", "", "Strongest alternative orientation consensus"),
     )
     REASONS = {
         R_NOT_FOUND: ("Part not found", "Check that the part is in view and inside the search area."),
         R_WRONG_PART: ("Wrong part or wrong hand", "Take the part out: it is not the part this program inspects."),
+        orientation.ORIENTATION_REASON: ("Orientation not proven", "Check part hand, visible face and mounting holes."),
     }
     DEFAULT_LIMITS = {"score": Limits(lo=0.6), "contrast": Limits(lo=0.5)}
     PROVIDES_POSE = True
@@ -138,6 +143,18 @@ class CadLocate(BaseTool):
             raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, f"{exc} - teach the CAD locator") from exc
         if not models:
             raise ParamError(f"none of {params['part_numbers']} has a taught view")
+        expected = params["expected_part"].strip()
+        reference = None
+        if params["orientation_required"]:
+            references = ctx.resources.get("cad_orientation", {})
+            reference = references.get(self.spec.id) if isinstance(references, dict) else None
+            if not expected or not orientation.valid(reference):
+                raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT,
+                                  "teach at least three separated, non-collinear mounting holes on the overview")
+            # The expected hand may lose the outline contest on a good frame. Its holes must decide instead.
+            models = [m for m in models if m.part_number == expected]
+            if not models:
+                raise ParamError(f"no taught drawing for expected part {expected}")
         feat = Features(img.image)
         hint = entry.get("hint") if isinstance(entry.get("hint"), dict) else None
         found: list[Any] = []
@@ -163,19 +180,48 @@ class CadLocate(BaseTool):
                 out.draw("polygon", poly, "search", style="info")
                 b = region_from_polygon(poly, img.shape).box
                 box = (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
-            found = locate(feat, models, SearchWindow(box, 0.0, params["angle_range_deg"], params["scale_min"],
+            angle_search = 180.0 if reference is not None else params["angle_range_deg"]
+            found = locate(feat, models, SearchWindow(box, 0.0, angle_search, params["scale_min"],
                                                       params["scale_max"]), final_level=params["final_level"])
             mode = "full"
         if not found:
             raise ToolFailure(ToolStatus.NG, R_NOT_FOUND, "no drawing outline matched")
         best = found[0]
+        dx, dy = 0, 0
+        if reference is not None:
+            ppm = float(entry["px_per_mm"])
+            heading = math.radians(float(hint["angle_deg"])) if hint else 0.0
+            candidates = [c for c in (best, best.alt) if c is not None and
+                          c.support >= lo and c.visible >= 0.98 and
+                          abs(math.remainder(c.theta - heading, math.tau)) <= math.radians(params["angle_range_deg"])]
+            if not candidates and best.support >= lo and best.visible >= 0.98:
+                raise ToolFailure(ToolStatus.NG, orientation.ORIENTATION_REASON,
+                                  "part is rotated outside its taught presentation range")
+            poses = [Pose2D(c.x, c.y, c.theta, ppm * c.scale) for c in candidates]
+            proof = orientation.select(img.gray_u8(), poses, reference)
+            if proof is None:
+                raise ToolFailure(ToolStatus.NG, R_NOT_FOUND, "no usable expected outline to check orientation")
+            index, score, rival, (dx, dy), points, hits = proof
+            best = candidates[index]
+            count = int(np.count_nonzero(hits >= orientation.HOLE_MIN_SCORE))
+            out.set("orientation_holes", count)
+            out.set("orientation_score", score)
+            out.set("orientation_rival", rival)
+            out.set("orientation_dx_px", dx)
+            out.set("orientation_dy_px", dy)
+            for site, point, hit in zip(reference["landmarks"], points, hits, strict=True):
+                out.draw("point", [point], f"{site['id']} {hit:.2f}",
+                         style="info" if hit >= orientation.HOLE_MIN_SCORE else "warn")
+            if score <= 0.0 or (rival > 0.0 and score - rival < orientation.RIVAL_MARGIN):
+                raise ToolFailure(ToolStatus.NG, orientation.ORIENTATION_REASON,
+                                  f"{count}/{len(hits)} holes; fit {score:.2f}, alternative {rival:.2f}")
         model = models[best.model]
         margin = best.support - max((c.support for c in found[1:]), default=0.0)
         out.set("score", best.support)
         out.set("contrast", best.contrast)
         out.set("hand_margin", margin)
-        out.set("x_px", best.x)
-        out.set("y_px", best.y)
+        out.set("x_px", best.x + dx)
+        out.set("y_px", best.y + dy)
         out.set("angle_deg", math.degrees(best.theta))
         out.set("scale", best.scale)
         out.set("part_number", model.part_number)
@@ -190,7 +236,7 @@ class CadLocate(BaseTool):
             out.set("alt_scale", best.alt.scale)
         out.set("poses", best.poses)
         out.set("pose_from", best.pose_from or "best")
-        pose = Pose2D(best.x, best.y, best.theta, float(entry["px_per_mm"]) * best.scale)
+        pose = Pose2D(best.x + dx, best.y + dy, best.theta, float(entry["px_per_mm"]) * best.scale)
         out.pose = pose
         view = cadviews.view_for(entry, model.part_number) or {}
         outline = cadviews.outline_in_image(view, entry, pose)
@@ -200,9 +246,8 @@ class CadLocate(BaseTool):
             out.draw("point", holes, "holes", style="info")
         axis = 0.15 * model.radius * best.scale
         r = _rotation(best.theta)
-        out.draw("point", [[best.x, best.y]])
-        out.draw("line", [[best.x, best.y], [best.x + axis * r[0, 0], best.y + axis * r[1, 0]]])
-        expected = params["expected_part"].strip()
+        out.draw("point", [[pose.x, pose.y]])
+        out.draw("line", [[pose.x, pose.y], [pose.x + axis * r[0, 0], pose.y + axis * r[1, 0]]])
         if expected and model.part_number != expected:
             raise ToolFailure(ToolStatus.NG, R_WRONG_PART,
                               f"found {model.part_number} {model.hand}, expected {expected}")

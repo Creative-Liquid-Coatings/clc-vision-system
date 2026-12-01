@@ -16,13 +16,14 @@ may offer. Presence is updated per driver that answered (a driver that failed ke
 """
 from __future__ import annotations
 
-import json
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 from ..acquisition import gige_adapter, onvif, usbscan
+from ..acquisition.gige import netif
+from ..acquisition.gige.addresses import load as load_gige_ips
+from ..acquisition.gige.driver import GigEVisionDriver
 from ..acquisition.registry import FIND_LIMIT_S, PRIORITY
 from ..model.camera import CameraInfo, IdentityStrength
 from . import usbbusy
@@ -39,29 +40,6 @@ CONFIGURED_DRIVERS = ("netcam", "insight", "folder")
 OVERALL_S = 3.6
 ONVIF_PROBE_S = 1.5
 GIGE_SCAN_S = 0.8
-
-
-def gige_ips_path(data_dir: Path) -> Path:
-    return Path(data_dir) / "fleet" / "gige_ips.json"
-
-
-def load_gige_ips(data_dir: Path) -> list[str]:
-    path = gige_ips_path(data_dir)
-    try:
-        return [str(x) for x in json.loads(path.read_text(encoding="utf-8"))] if path.is_file() else []
-    except (OSError, ValueError):
-        return []
-
-
-def save_gige_ip(data_dir: Path, ip: str) -> None:
-    ips = load_gige_ips(data_dir)
-    if ip not in ips:
-        ips.append(ip)
-    path = gige_ips_path(data_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(ips, indent=1), encoding="utf-8")
-    tmp.replace(path)
 
 
 def kind_of(driver_id: str, details: dict[str, Any]) -> str:
@@ -136,6 +114,11 @@ def _bindings(fleet: Any) -> dict[str, list[dict[str, Any]]]:
     return out
 
 
+def _gige_network(device: dict[str, Any]) -> dict[str, Any]:
+    return {k: device.get(k) for k in ("interface_name", "interface_ip", "interface_mask", "subnet",
+                                        "gateway", "link_local", "ip_config")}
+
+
 def camera_card(fleet: Any, info: CameraInfo, station: str, bound: dict[str, list[dict[str, Any]]],
                 labels: dict[str, str], *, also: list[str] | None = None,
                 gige_raw: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -206,6 +189,7 @@ def camera_card(fleet: Any, info: CameraInfo, station: str, bound: dict[str, lis
             "unproven": unproven, "capabilities": capabilities(info, kind), "notes": notes, "actions": actions,
             "also_seen_by": [labels.get(a, a) for a in (also or [])], "known": True, "present": bool(info.reachable),
             "relay": relay if status != "offline" else None,
+            **({"network": _gige_network(d if d.get("interface_ip") else raw or d)} if kind == "gige" else {}),
             **({"kind_label": "Relay on this PC"} if relay and status != "offline" else {})}
 
 
@@ -241,7 +225,7 @@ def _gige_card(dev: dict[str, Any], gige_ok: bool, gige_reason: str) -> dict[str
                             "firmware": dev.get("device_version"), "identity": "strong", "production": False,
                             "unproven": False, "capabilities": ["GigE Vision"], "notes": [], "actions": [],
                             "also_seen_by": [], "known": False, "present": True, "bindings": [],
-                            "user_name": dev.get("user_name")}
+                            "user_name": dev.get("user_name"), "network": _gige_network(dev)}
     if status == "wrong-subnet" or dev.get("reachable") is False:
         card.update(status="wrong-subnet", status_text=f"Wrong subnet: {dev.get('ip')} / {dev.get('subnet')}",
                     actions=["fix-ip"])
@@ -324,10 +308,12 @@ def find(fleet: Any, station: str, *, options: dict[str, Any] | None = None) -> 
     def gige_scan() -> list[dict[str, Any]]:
         devices = gige_adapter.scan(GIGE_SCAN_S)
         macs = {d.get("mac") for d in devices}
-        for ip in load_gige_ips(fleet._data_dir):
-            dev = gige_adapter.scan_ip(ip, GIGE_SCAN_S)
-            if dev and dev.get("mac") not in macs:
-                devices.append(dev)
+        if not isinstance(registry.driver("gige"), GigEVisionDriver):
+            for ip in load_gige_ips(fleet._data_dir):
+                dev = gige_adapter.scan_ip(ip, GIGE_SCAN_S)
+                if dev and dev.get("mac") not in macs:
+                    macs.add(dev.get("mac"))
+                    devices.append(dev)
         return devices
 
     def onvif_scan() -> list[onvif.OnvifDevice]:
@@ -410,7 +396,8 @@ def find(fleet: Any, station: str, *, options: dict[str, Any] | None = None) -> 
     return {"station": station, "took_ms": round((time.monotonic() - t0) * 1000.0), "cards": cards,
             "drivers": drivers, "late": late, "errors": errors, "producers": results["producers"] or [],
             "looks": fleet.look_notes() if callable(getattr(fleet, "look_notes", None)) else [],
-            "gige": {"available": gige_ok, "reason": gige_reason, "answered": len(gige_devices)},
+            "gige": {"available": gige_ok, "reason": gige_reason, "answered": len(gige_devices),
+                     "interfaces": [n.describe() for n in netif.ipv4_interfaces()]},
             "summary": {"cameras": len(cards), "ready": sum(c["status"] == "ready" for c in cards),
                         "attention": sum(c["status"] in ("wrong-subnet", "needs-driver", "needs-software",
                                                           "needs-login", "offline") for c in cards),

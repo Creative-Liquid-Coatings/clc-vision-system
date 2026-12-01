@@ -22,6 +22,7 @@ from fastapi.responses import FileResponse, Response
 from ...model.results import InspectionResult
 from ...model.status import TotalStatus
 from ...runtime.services import AppContext, ServiceError
+from ...runtime.quality_watch import BATCH_FIELDS
 from ..deps import get_ctx
 from ._common import not_found, program_or_none, station_id
 from ._imaging import draw_overlays, encode_jpeg, encode_png, read_image_file
@@ -112,7 +113,7 @@ def export_csv(request: Request, total: str | None = None, program: int | None =
     w = csv.writer(out, lineterminator="\r\n")
     w.writerow(["inspection_id", "started_at", "finished_at", "program", "revision", "signature", "variant",
                 "part_seq", "total", "first_fail", "reason_code", "source", "is_test", "challenge_part", "cycle_ms",
-                "camera_serials", "settings_hashes"])
+                "camera_serials", "settings_hashes", *BATCH_FIELDS])
     offset = 0
     while offset < MAX_CSV_ROWS:
         rows = ctx.station.results(limit=min(MAX_PAGE, MAX_CSV_ROWS - offset), offset=offset, filters=filters)
@@ -124,7 +125,8 @@ def export_csv(request: Request, total: str | None = None, program: int | None =
                 "" if s["reason_code"] is None else s["reason_code"], s["source"], int(s["is_test"]),
                 s["challenge_part"] or "", "" if s["cycle_ms"] is None else round(s["cycle_ms"], 1),
                 ";".join(f"{k}={v}" for k, v in sorted((r.camera_serials or {}).items())),
-                ";".join(f"{k}={v}" for k, v in sorted((r.settings_hashes or {}).items())))])
+                ";".join(f"{k}={v}" for k, v in sorted((r.settings_hashes or {}).items())),
+                *(r.context.get(key, "") for key in BATCH_FIELDS))])
         if len(rows) < MAX_PAGE:
             break
         offset += len(rows)
@@ -140,6 +142,8 @@ def result_detail(inspection_id: int, request: Request) -> dict[str, Any]:
     r = get_result(ctx, inspection_id)
     view = result_view(r, program_or_none(ctx, r.program_number, r.program_revision))
     view["pinned"] = _is_pinned(ctx, inspection_id)
+    shadow = getattr(ctx.station, "shadow_result", None)
+    view["cosmetic_shadow"] = shadow(inspection_id) if callable(shadow) else None
     return view
 
 
@@ -244,4 +248,61 @@ def evidence_overlay(inspection_id: int, role: str, request: Request) -> Respons
     view = result_view(r, program_or_none(ctx, r.program_number, r.program_revision))
     overlays = [o for t in view["tools"] if t["camera_role"] == role for o in t["overlays"]]
     return Response(encode_jpeg(draw_overlays(img, overlays)), media_type="image/jpeg",
+                    headers={"Cache-Control": EVIDENCE_CACHE})
+
+
+@router.get("/results/{inspection_id}/first-failure.jpg")
+def failure_crop(inspection_id: int, request: Request) -> Response:
+    """Crop the failed tool's recorded image coordinates, not a new camera frame."""
+    ctx = get_ctx(request)
+    result = get_result(ctx, inspection_id)
+    view = result_view(result, program_or_none(ctx, result.program_number, result.program_revision))
+    first = view["first_fail_detail"] or {}
+    if not first.get("crop_url"):
+        raise not_found("No failure crop was recorded for this inspection.")
+    _, _, image = _evidence(ctx, inspection_id, first["camera_role"])
+    tool = next(t for t in view["tools"] if t["tool_id"] == result.first_fail)
+    overlays = [o for o in tool["overlays"] if o["label"] != "search"]
+    points = np.array([p[:2] for o in overlays for p in o["points"] if len(p) >= 2], dtype=float)
+    if not points.size:
+        raise not_found("The failed check has no usable image coordinates.")
+    height, width = image.shape[:2]
+    left, top = np.floor(np.clip(points.min(axis=0) - 24, 0, [width, height])).astype(int)
+    right, bottom = np.ceil(np.clip(points.max(axis=0) + 25, 0, [width, height])).astype(int)
+    if left >= right or top >= bottom:
+        raise not_found("The failed check is outside the recorded image.")
+    crop = image[top:bottom, left:right]
+    if crop.shape[1] > 520:
+        crop = cv2.resize(crop, (520, max(1, round(520 * crop.shape[0] / crop.shape[1]))),
+                          interpolation=cv2.INTER_AREA)
+    return Response(encode_jpeg(crop), media_type="image/jpeg", headers={"Cache-Control": EVIDENCE_CACHE})
+
+
+@router.get("/results/{inspection_id}/shadow-crop.jpg")
+def shadow_crop(inspection_id: int, request: Request) -> Response:
+    from ...runtime.shadow import Pilot, aligned_crop
+
+    ctx = get_ctx(request)
+    result = get_result(ctx, inspection_id)
+    read = getattr(ctx.station, "shadow_result", None)
+    prediction = read(inspection_id) if callable(read) else None
+    program = program_or_none(ctx, result.program_number, result.program_revision)
+    if (not prediction or prediction["status"] != "complete" or not program
+            or result.program_signature != program.plc_signature()):
+        raise not_found("No matching AI crop is available.")
+    pilot = Pilot.model_validate(program.resources["cosmetic_shadow"])
+    check = next(t for t in result.tools if t.tool_id == pilot.locator)
+    _, _, image = _evidence(ctx, inspection_id, program.tool(pilot.locator).camera_role)
+    crop = aligned_crop(image, check.pose, pilot.box)
+    # Confirm this is the exact crop sent to the model before displaying its boxes.
+    import hashlib
+
+    ok, png = cv2.imencode(".png", crop)
+    if not ok or hashlib.sha256(png.tobytes()).hexdigest() != prediction["crop_sha256"]:
+        raise not_found("The stored evidence no longer matches the AI input.")
+    h, w = crop.shape[:2]
+    overlays = [{"kind": "polygon", "style": "warn", "label": "AI",
+                 "points": [[x*w, y*h], [(x+dx)*w, y*h], [(x+dx)*w, (y+dy)*h], [x*w, (y+dy)*h]]}
+                for x, y, dx, dy in prediction["regions"]]
+    return Response(encode_jpeg(draw_overlays(crop, overlays)), media_type="image/jpeg",
                     headers={"Cache-Control": EVIDENCE_CACHE})

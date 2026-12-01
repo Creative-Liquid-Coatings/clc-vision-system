@@ -12,14 +12,21 @@ Rules enforced here (fail closed):
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import threading
 import time
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from pydantic import ValidationError
+
+from ..cad.orientation import ORIENTATION_REASON
 from ..model.program import APPROVAL_FIELDS, Program, format_signature
-from ..model.status import TotalStatus
+from ..model.required_checks import config_errors, required_checks, result_errors
+from ..model.status import ToolStatus, TotalStatus
 from ..store.db import KV_ACTIVE_PROGRAM, KV_LAST_ACTIVATION, Store, iso, utc_now
 from .services import AuditService, ServiceError
 
@@ -137,17 +144,89 @@ class ProgramServiceImpl:
                 new = program.model_copy(update={**clear, "revision": latest.revision + 1, "author": user},
                                          deep=True)
                 editors, event = [user], "program.new_revision"
+            try:
+                proposed = required_checks(new)
+                # Contract lives with the program number, not with one editable list of tools.
+                protected = [required_checks(old) for old in (latest, target) if old is not None]
+            except ValidationError as exc:
+                raise ServiceError("required-checks", "The required-check plan is malformed.",
+                                   "Restore a valid inspection requirement plan.") from exc
+            if any(key not in proposed or not proposed[key].preserves(req)
+                   for plan in protected for key, req in plan.items()):
+                raise ServiceError("required-checks", "A required-check declaration cannot be removed or weakened.",
+                                   "Keep the established inspection requirements on this program.")
+            errors = config_errors(new)
+            # A blank reserved draft can be authored, but once a check is configured it cannot be lost on save.
+            protected_tools = {t.id for old in (latest, target) if old is not None
+                               for t in old.tools if t.enabled and t.gating}
+            lost = [message for key, message in errors.items() if key in protected_tools or new.tool(key) is not None]
+            if lost:
+                raise ServiceError("required-checks", " ".join(lost), "Restore the required checks in Program Studio.")
             self._store.program_save(new, approved_sha256=None, editors=editors)
             self._audit.log(event, user, {**program_summary(new), "based_on": program.revision})
         return new
 
     # ------------------------------------------------------------------ verification
+    @staticmethod
+    def _release_key(number: int, revision: int) -> str:
+        return f"program.release_evidence.v1.{int(number)}.{int(revision)}"
+
+    @staticmethod
+    def _image_fingerprint(frame: Any) -> str:
+        digest = hashlib.sha256()
+        digest.update(f"{frame.shape}:{frame.dtype}|".encode())
+        digest.update(frame.tobytes())
+        return digest.hexdigest()
+
+    def release_readiness(self, number: int, revision: int, user: str) -> dict[str, Any]:
+        """Read the last replay report for this exact revision and confirm its images still match."""
+        program = self.get(number, revision)
+        meta = self._store.program_meta(program.number, program.revision) or {}
+        sha = program.content_sha256()
+        receipt = self._store.kv_get(self._release_key(number, revision))
+        report = receipt if receipt and receipt.get("sha256") == sha else None
+        blockers = list(config_errors(program).values())
+        evidence_gaps = []
+        if not report:
+            evidence_gaps.append("No saved replay for this exact revision. Run Verify in Program Studio.")
+        elif not report["ok"]:
+            evidence_gaps.extend(report["coverage_gaps"])
+            if report["failed"]:
+                evidence_gaps.append(f"{report['failed']} replay sample(s) did not produce the expected verdict.")
+        else:
+            checked = {}
+            for sample in report["images"]:
+                for item in sample["evidence"]:
+                    image_id = item["id"]
+                    if image_id not in checked:
+                        try:
+                            checked[image_id] = self._image_fingerprint(self._library.load(image_id))
+                        except Exception:  # missing or unreadable evidence is not current proof
+                            checked[image_id] = None
+                    if checked[image_id] != item["sha256"]:
+                        evidence_gaps.append(f"Evidence image {image_id} is missing or changed. Run Verify again.")
+            evidence_gaps = list(dict.fromkeys(evidence_gaps))
+        if sha != meta.get("sha256"):
+            blockers.append("The stored recipe signature does not match its content.")
+        if program.state not in ("approved", "active"):
+            blockers.extend(evidence_gaps)
+            if program.state != "verified":
+                blockers.append(f"This revision is {program.state}, not verified.")
+            if any(_same_person(user, editor) for editor in [program.author, *meta.get("editors", [])]):
+                blockers.append("The author or an editor cannot approve this revision.")
+        return {**program_summary(program), "approval_ready": program.state == "verified" and not blockers,
+                "review_token": hashlib.sha256(json.dumps(report, sort_keys=True).encode()).hexdigest() if report else None,
+                "blockers": blockers, "evidence_gaps": evidence_gaps, "report": report,
+                "required_checks": [{"id": key, "name": program.tool(key).name if any(t.id == key for t in program.tools)
+                                     else key} for key in required_checks(program)]}
+
     def verify(self, number: int, revision: int, user: str) -> dict[str, Any]:
         user = _user(user)
         if self._engine is None or self._library is None:
             raise ServiceError("engine-unavailable", "Verification needs the inspection engine and image library.",
                                "Restart the runtime with the engine enabled, or call engineering.")
         program = self.get(number, revision)
+        self._check_required_configuration(program)
         reg = program.resources.get("regression") or {}
         ok_set, ng_set = list(reg.get("ok") or []), list(reg.get("ng") or [])
         if not ok_set or not ng_set:
@@ -156,12 +235,28 @@ class ProgramServiceImpl:
                 f"Program No.{int(number):03d} rev {revision} needs at least one OK and one NG regression image "
                 f"(has {len(ok_set)} OK, {len(ng_set)} NG).",
                 "Add OK and NG images in Program Studio > Regression")
-        items = [self._regress_one(program, e, TotalStatus.OK) for e in ok_set] + \
-                [self._regress_one(program, e, TotalStatus.NG) for e in ng_set]
+        requirements = required_checks(program)
+        orientation = next((key for key, check in requirements.items()
+                            if check.fixed_params.get("orientation_required") is True), None)
+        items = [self._regress_one(program, entry, expected, orientation)
+                 for group, expected in ((ok_set, TotalStatus.OK), (ng_set, TotalStatus.NG)) for entry in group]
+        covered = {i["isolated_reject"] for i in items if i["pass"] and i.get("isolated_reject")}
+        missing_rejects = sorted(set(requirements) - covered - {orientation})
+        orientation_gaps = self._orientation_gaps(program, orientation, items) if orientation else []
         passed = sum(1 for i in items if i["pass"])
-        ok = passed == len(items)
+        ok = passed == len(items) and not missing_rejects and not orientation_gaps
         slow = [i for i in items if i.get("time_ms", 0.0) > program.max_cycle_ms]
         warnings = [f"{len(slow)} image(s) took longer than max_cycle_ms={program.max_cycle_ms}"] if slow else []
+        if missing_rejects:
+            warnings.append("Missing isolated NG examples for: " + ", ".join(missing_rejects))
+        warnings.extend(orientation_gaps)
+        stamp = iso(self._clock())
+        coverage_gaps = (["Missing isolated NG examples for: " + ", ".join(missing_rejects)]
+                         if missing_rejects else []) + orientation_gaps
+        receipt = {"sha256": program.content_sha256(), "ok": ok, "passed": passed, "failed": len(items) - passed,
+                   "ok_samples": len(ok_set), "ng_samples": len(ng_set), "isolated_rejects": sorted(covered),
+                   "coverage_gaps": coverage_gaps, "warnings": warnings, "images": items,
+                   "verified_by": user, "ts": stamp}
         with self._lock, self._store.transaction():
             current = self.get(number, revision)
             if current.content_sha256() != program.content_sha256():
@@ -175,17 +270,45 @@ class ProgramServiceImpl:
             if state != current.state:
                 self._store.program_save(current.model_copy(update={"state": state}))
             summary = {**program_summary(current), "state": state, "ok": ok, "passed": passed,
-                       "failed": len(items) - passed}
+                       "failed": len(items) - passed, "orientation_gaps": orientation_gaps}
+            self._store.kv_set(self._release_key(number, revision), receipt)
             self._audit.log("program.verify", user, {**summary, "images": [
                 {"image": i["image"], "expected": i["expected"], "actual": i["actual"]} for i in items]})
-        return {**summary, "images": items, "warnings": warnings, "verified_by": user, "ts": iso(self._clock())}
+        return {**summary, "images": items, "warnings": warnings, "missing_required_rejects": missing_rejects, "verified_by": user, "ts": stamp}
 
-    def _regress_one(self, program: Program, entry: Any, expected: TotalStatus) -> dict[str, Any]:
+    @staticmethod
+    def _orientation_gaps(program: Program, key: str, items: list[dict[str, Any]]) -> list[str]:
+        from ..cad.orientation import QUALIFICATION_CHALLENGES
+
+        good = [r for r in items if r["pass"] and r.get("orientation_pose")]
+        gaps = []
+        # Compare image hashes as well as pose: importing a second copy of the same photo is not a holdout.
+        if not any(a["orientation_image"] != b["orientation_image"]
+                   and (math.dist(a["orientation_pose"][:2], b["orientation_pose"][:2]) >= 8
+                        or abs(math.remainder(a["orientation_pose"][2] - b["orientation_pose"][2], math.tau))
+                        >= math.radians(3))
+                   for i, a in enumerate(good) for b in good[:i]):
+            gaps.append("Orientation: add passing captures of a good part in at least two placements "
+                        "(at least 8 px of movement or 3° of rotation).")
+        tags = program.resources["regression"].get("orientation_ng") or {}
+        tags = tags if isinstance(tags, dict) else {}
+        seen = {r["orientation_image"] for r in good}
+        for kind, label in QUALIFICATION_CHALLENGES.items():
+            proof = next((r for r in items if r.get("orientation_reject") == key
+                          and r["orientation_image"] not in seen and tags.get(r["orientation_image_id"]) == kind), None)
+            if proof:
+                seen.add(proof["orientation_image"])
+            else:
+                gaps.append(f"Orientation: add an NG capture marked '{label}' that fails the orientation check itself.")
+        return gaps
+
+    def _regress_one(self, program: Program, entry: Any, expected: TotalStatus,
+                     orientation: str | None = None) -> dict[str, Any]:
         roles = [c.role for c in program.cameras]
         aimed = {c.role for c in program.cameras if c.aim is not None}   # no aimed image when the target is NG
         item: dict[str, Any] = {"image": entry, "expected": expected.name, "actual": TotalStatus.NOT_EVALUATED.name,
                                 "pass": False, "first_fail": None, "reason_code": None, "time_ms": 0.0,
-                                "message": ""}
+                                "message": "", "evidence": []}
         if isinstance(entry, dict):
             mapping = {str(k): str(v) for k, v in entry.items()}
         elif len(roles) == 1:
@@ -202,6 +325,8 @@ class ProgramServiceImpl:
         except Exception as exc:  # noqa: BLE001 - reported per image, never a pass
             item["message"] = f"image could not be loaded: {exc}"
             return item
+        item["evidence"] = [{"role": role, "id": mapping[role], "sha256": self._image_fingerprint(frame)}
+                            for role, frame in images.items()]
         t0 = time.perf_counter()
         try:
             ex = self._engine.execute(program, images, px_per_mm=None, time_budget_ms=None)
@@ -216,13 +341,41 @@ class ProgramServiceImpl:
         item["reason_code"] = ex.reason_code
         fail_tool = next((t for t in ex.tools if t.tool_id == ex.first_fail), None)
         item["message"] = fail_tool.message if fail_tool is not None else ""
+        if orientation:
+            role = program.tool(orientation).camera_role
+            frame = images.get(role)
+            check = next((t for t in ex.tools if t.tool_id == orientation), None)
+            if frame is not None and check is not None and item["pass"]:
+                item["orientation_image"] = hashlib.sha256(frame.tobytes()).hexdigest()
+                item["orientation_image_id"] = mapping[role]
+                if expected == TotalStatus.OK and check.status == ToolStatus.OK and check.pose is not None:
+                    item["orientation_pose"] = [check.pose.x, check.pose.y, check.pose.theta]
+                elif (expected == TotalStatus.NG and ex.first_fail == orientation and check.gating
+                      and check.status == ToolStatus.NG and check.reason == ORIENTATION_REASON):
+                    item["orientation_reject"] = orientation
+        required = required_checks(program)
+        if expected == TotalStatus.OK and item["pass"] and result_errors(program, ex.tools):
+            item.update({"pass": False, "message": "Not all required checks returned OK."})
+        if (expected == TotalStatus.NG and item["pass"] and ex.first_fail in required
+                and fail_tool is not None and fail_tool.gating and fail_tool.status == ToolStatus.NG):
+            gates = {t.id for t in program.tools if t.enabled and t.gating}
+            others = {t.tool_id for t in ex.tools if t.gating and t.status == ToolStatus.OK}
+            if gates - {ex.first_fail} <= others:
+                item["isolated_reject"] = ex.first_fail
         return item
 
+    @staticmethod
+    def _check_required_configuration(program: Program) -> None:
+        errors = config_errors(program)
+        if errors:
+            raise ServiceError("required-checks", " ".join(errors.values()), "Restore the required checks in Studio.")
+
     # ------------------------------------------------------------------ approval / activation
-    def approve(self, number: int, revision: int, user: str) -> Program:
+    def approve(self, number: int, revision: int, user: str, *, expected_review: str | None = None) -> Program:
         user = _user(user)
         with self._lock, self._store.transaction():
             prog = self.get(number, revision)
+            self._check_required_configuration(prog)
             meta = self._store.program_meta(prog.number, prog.revision) or {}
             if prog.state != "verified":
                 raise ServiceError("not-verified",
@@ -238,6 +391,13 @@ class ProgramServiceImpl:
             if sha != meta.get("sha256"):
                 raise ServiceError("signature-mismatch", "Stored program content does not match its hash.",
                                    "Restore the revision from backup and investigate the change log.")
+            review = self.release_readiness(number, revision, user)
+            if expected_review is not None and expected_review != review["review_token"]:
+                raise ServiceError("review-changed", "The verification evidence changed after review.",
+                                   "Close and reopen Release evidence to review the new report.")
+            if not review["approval_ready"]:
+                raise ServiceError("release-evidence", " ".join(review["blockers"]),
+                                   "Open Release evidence and verify the exact revision again.")
             approved = prog.model_copy(update={"state": "approved", "approved_by": user,
                                                "approved_at": iso(self._clock())})
             self._store.program_save(approved, approved_sha256=sha)
@@ -255,6 +415,7 @@ class ProgramServiceImpl:
             if prog.state not in ("approved", "active"):
                 raise ServiceError("not-approved", f"Program No.{int(number):03d} rev {revision} is {prog.state}; "
                                    "only an approved revision can be activated.", "Ask quality to approve it first.")
+            self._check_required_configuration(prog)
             check = self.integrity(prog.number, prog.revision)
             if not check["ok"]:
                 raise ServiceError("signature-mismatch",

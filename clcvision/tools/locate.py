@@ -12,6 +12,7 @@ from typing import Any
 import cv2
 import numpy as np
 
+from ..cad import orientation
 from ..model.geometry import Pose2D
 from ..model.program import Limits, ROISpec
 from ..model.status import ToolStatus
@@ -19,7 +20,7 @@ from .base import ToolContext
 from .common import (R_NOT_TAUGHT, BaseTool, FrameImage, ParamError, ParamSpec, ResultBuilder, ToolFailure,
                      ValueSpec, binarize, local_frame, region_from_polygon, register_tool, roi_polygon,
                      short_label)
-from .matching import PatternModel
+from .matching import KeypointModel, PatternModel
 from .options import fast_locator
 from .resources import LruCache, digest, png_b64_decode
 
@@ -126,6 +127,9 @@ class PatternLocate(BaseTool):
     CATEGORY = "locate"
     DESCRIPTION = "Finds the taught pattern (rotation +/- range) and provides the part pose for fixtured tools."
     PARAMS = (
+        ParamSpec("orientation_required", "bool", False, "Verify the taught fixed mounting holes"),
+        ParamSpec("method", "enum", "correlation", "Correlation, or rotation-invariant keypoints for a textured part",
+                  choices=("correlation", "keypoints")),
         ParamSpec("angle_range_deg", "float", 15.0, "Search rotation range (+/-)", "deg", minimum=0.0, maximum=180.0),
         ParamSpec("search_area", "enum", "image", "Search the whole image or around the taught ROI",
                   choices=("image", "roi")),
@@ -135,22 +139,21 @@ class PatternLocate(BaseTool):
                   nullable=True),
     )
     VALUES = (
-        ValueSpec("score", "", "Normalised correlation of the best match (1 = identical)", teach="lo",
+        ValueSpec("score", "", "Correlation or geometrically consistent keypoint share (0–1 for keypoints)", teach="lo",
                   action="Part missing, wrong part or badly seated: reseat the part; check nest and lighting."),
         ValueSpec("x_px", "px", "Image x of the part origin", action="Reseat the part; check the nest."),
         ValueSpec("y_px", "px", "Image y of the part origin", action="Reseat the part; check the nest."),
         ValueSpec("angle_deg", "deg", "Part rotation vs. the template (clockwise-positive)",
                   action="Reseat the part; check the nest."),
     )
-    REASONS = {20: ("Pattern not found", "Enlarge the search margin or check that the part is in view.")}
+    REASONS = {20: ("Pattern not found", "Enlarge the search margin or check that the part is in view."),
+               orientation.ORIENTATION_REASON: ("Orientation not proven", "Check part hand, visible face and mounting holes.")}
     DEFAULT_LIMITS = {"score": Limits(lo=0.6)}
     ROI_SHAPES = ("rect", "circle", "polygon")
     PROVIDES_POSE = True
 
     def evaluate(self, ctx: ToolContext, img: FrameImage, params: dict[str, Any], out: ResultBuilder) -> None:
         res = template_resource(ctx.resources, self.spec.id)
-        model = pattern_model(res, ctx.px_per_mm, params["angle_range_deg"], params["pyramid_levels"],
-                              fast=fast_locator(ctx.resources))
         box = (0, 0, img.width, img.height)
         if params["search_area"] == "roi":
             frame = local_frame(self.spec.roi)
@@ -160,21 +163,58 @@ class PatternLocate(BaseTool):
             poly = roi_polygon(window, ctx.pose)
             out.draw("polygon", poly, "search", style="info")
             box = region_from_polygon(poly, img.shape).box
-        matches = model.find(img.gray(box))
-        if not matches:
-            raise ToolFailure(ToolStatus.NG, 20, "search window smaller than the template")
-        m = matches[0]
+        scale = 1.0
+        if params["method"] == "keypoints":
+            model = _MODELS.get_or_create(digest("keypoints", res.key),
+                                           lambda: KeypointModel(res.template, res.mask, res.ref))
+            found = model.find(img.gray_u8(box))
+            if found is None:
+                raise ToolFailure(ToolStatus.NG, 20, "not enough consistent part landmarks")
+            m, image_scale = found
+            if abs(m.angle_deg) > params["angle_range_deg"] + 0.1:
+                raise ToolFailure(ToolStatus.NG, 20, "part rotation outside the taught range")
+            scale = image_scale * res.px_per_mm / ctx.px_per_mm
+            w, h = model.size
+            ref = model.ref
+            # The match is in pixels of the original template, unlike the resized correlation template.
+            outline_scale = image_scale
+        else:
+            model = pattern_model(res, ctx.px_per_mm, params["angle_range_deg"], params["pyramid_levels"],
+                                  fast=fast_locator(ctx.resources))
+            matches = model.find(img.gray(box))
+            if not matches:
+                raise ToolFailure(ToolStatus.NG, 20, "search window smaller than the template")
+            m = matches[0]
+            w, h = model.size
+            ref = np.asarray(model.levels[0].ref)
+            outline_scale = 1.0
         x, y = m.x + box[0], m.y + box[1]
         out.set("score", m.score)
         out.set("x_px", x)
         out.set("y_px", y)
         out.set("angle_deg", m.angle_deg)
-        out.pose = Pose2D(x, y, math.radians(m.angle_deg), float(ctx.px_per_mm))
-        w, h = model.size
+        out.pose = Pose2D(x, y, math.radians(m.angle_deg), float(ctx.px_per_mm) * scale)
+        if params["orientation_required"]:
+            reference = ctx.resources.get("pattern_orientation", {}).get(self.spec.id)
+            if not orientation.valid(reference):
+                raise ToolFailure(ToolStatus.NG, orientation.ORIENTATION_REASON, "No usable taught orientation landmarks")
+            _, score, alternative, (dx, dy), points, hits = orientation.select(img.gray_u8(), [out.pose], reference)
+            accepted = hits >= orientation.HOLE_MIN_SCORE
+            out.set("orientation_holes", int(np.count_nonzero(accepted)))
+            out.set("orientation_score", score)
+            out.set("orientation_rival", alternative)
+            for site, point, good in zip(reference["landmarks"], points, accepted, strict=True):
+                out.draw("point", [point], site["id"], style="ok" if good else "ng")
+            if score <= 0 or (alternative > 0 and score - alternative < orientation.RIVAL_MARGIN):
+                raise ToolFailure(ToolStatus.NG, orientation.ORIENTATION_REASON,
+                                  "Fixed mounting holes do not prove the taught hand and face")
+            x, y = x + dx, y + dy
+            out.set("x_px", x)
+            out.set("y_px", y)
+            out.pose = Pose2D(x, y, out.pose.theta, out.pose.scale)
         r = _rotation(m.angle_deg)
-        ref = np.asarray(model.levels[0].ref)
         corners = np.array([[-0.5, -0.5], [w - 0.5, -0.5], [w - 0.5, h - 0.5], [-0.5, h - 0.5]])
-        outline = (corners - ref) @ r.T + np.array([x, y])
+        outline = outline_scale * (corners - ref) @ r.T + np.array([x, y])
         out.draw("polygon", outline, f"{short_label(self.spec)} {m.score:.2f}")
         out.draw("point", [[x, y]])
         axis = 0.25 * min(w, h)

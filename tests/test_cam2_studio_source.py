@@ -32,7 +32,7 @@ def made(tmp_path_factory):
                                                                  "options": {"sensitivity": 0.5}})
     job = get_jobs(ctx).wait(r.json()["job_id"], 60)
     assert job is not None and job.state == "done"
-    r = client.post("/api/inspect/make-program", headers=ENG, json={"capture_id": cid, "name": "Bracket"})
+    r = client.post("/api/inspect/make-program", headers=ENG, json={"capture_id": cid, "name": "Bracket", "verify_orientation": False})
     assert r.status_code == 200, r.text
     return client, ctx, cid, r.json()
 

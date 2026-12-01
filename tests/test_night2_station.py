@@ -172,7 +172,7 @@ class KV:
 
 
 def prog(number: int, revision: int = 1) -> SimpleNamespace:
-    return SimpleNamespace(number=number, revision=revision, name=f"P{number}", state="draft", cameras=[],
+    return SimpleNamespace(number=number, revision=revision, name=f"P{number}", state="draft", cameras=[], resources={},
                            tools=[SimpleNamespace(enabled=True, gating=True)])
 
 
@@ -251,6 +251,24 @@ def test_a_station_with_a_test_set_judges_each_part_with_the_program_that_recogn
     assert tool.values["kind"] == "test_set" and tool.values["action"] == "switched"
     status = rig.station.status()
     assert status["test_set"]["enabled"] is True and status["auto_trigger"]["available"] is True
+
+
+def test_unrecognised_part_still_gets_a_label_read_attempt_but_cannot_pass(make_station):
+    program = ptz_program()
+    program.resources["required_checks"] = {
+        "code": {"type": "code.read", "camera_role": "code", "fixture": None, "minimums": {},
+                 "fixed_params": {"formats": ["DataMatrix"]}},
+    }
+    rig = make_station(world(), program)
+    second = rig.programs.save_draft(program.model_copy(update={"number": 98}), "alice")
+    picks = [{"number": p.number, "revision": p.revision} for p in (program, second)]
+    rig.station.auto_select.update_test_set({"enabled": True, "programs": picks}, "alice", mode="test")
+    rig.station.auto_select.identifier = identifier(None)
+    result = rig.station.trigger(user="alice")
+    assert result.total == TotalStatus.NOT_EVALUATED and "main" in result.evidence
+    checks = {t.tool_id: t for t in result.tools}
+    assert checks["_identify"].values["action"] == "unrecognised"
+    assert not checks["_label_overview"].gating and result.timings_ms["label_overview"] > 0
 
 
 def test_the_api_answers_on_a_station_without_these_features(tmp_path):

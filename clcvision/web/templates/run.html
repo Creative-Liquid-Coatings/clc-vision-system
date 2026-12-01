@@ -21,7 +21,7 @@
     </div>
     <div class="rv-stage" id="rv-stage">
       <div class="rv-hold" id="rv-hold" role="alert" hidden></div>
-      <div class="rv-busy" aria-hidden="true"><span class="spinner"></span>Inspecting...</div>
+      <div class="rv-busy" role="status"><span class="spinner" aria-hidden="true"></span>Inspecting · image held until the result</div>
     </div>
     <div class="fs-row">
       <div class="fs-tools" id="fs-tools"></div>
@@ -40,6 +40,7 @@
     <div class="run-banners" id="run-banners"></div>
     <div class="run-judge" id="run-judge" aria-live="polite"><div class="loading"><span class="spinner"></span>Loading...</div></div>
     <div id="run-firstfail"></div>
+    <details id="run-quality" class="run-quality" hidden></details>
     <section class="card run-card run-tabs" id="run-tabs" aria-label="Result, statistics, trend and histogram">
       <div class="rt-head" role="tablist" aria-label="Right panel">
         <button type="button" role="tab" id="tab-result" data-tab="result" aria-controls="run-checks" aria-selected="true">Result</button>

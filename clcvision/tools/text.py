@@ -420,14 +420,19 @@ def find_labels(gray: np.ndarray, min_short_px: float = 24.0, max_labels: int = 
             for r in kept]
 
 
-def upright(gray: np.ndarray, region: TextRegion, turn: int = 0, margin: float = 0.0) -> np.ndarray:
-    """The region cut out with its long side horizontal, then turned by turn (0/90/180/270) degrees clockwise."""
+def upright_transform(region: TextRegion, margin: float = 0.0) -> tuple[np.ndarray, tuple[int, int]]:
+    """Affine mapping from the observed image to an upright, padded rectangle."""
     length, width = region.length + 2 * margin, region.width + 2 * margin
     rot = cv2.getRotationMatrix2D((region.cx, region.cy), region.angle, 1.0)
     rot[0, 2] += (length - 1) / 2.0 - region.cx
     rot[1, 2] += (width - 1) / 2.0 - region.cy
-    patch = cv2.warpAffine(gray, rot, (max(2, int(round(length))), max(2, int(round(width)))), flags=cv2.INTER_CUBIC,
-                           borderMode=cv2.BORDER_REPLICATE)
+    return rot, (max(2, int(round(length))), max(2, int(round(width))))
+
+
+def upright(gray: np.ndarray, region: TextRegion, turn: int = 0, margin: float = 0.0) -> np.ndarray:
+    """The region cut out with its long side horizontal, then turned by turn (0/90/180/270) degrees clockwise."""
+    rot, size = upright_transform(region, margin)
+    patch = cv2.warpAffine(gray, rot, size, flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     return turn_view(patch, turn)
 
 

@@ -153,3 +153,22 @@ def test_programs_page_offers_copy_retire_and_bring_back():
               "include_retired=1", 'confirmBox("Copy program"', 'confirmBox("Retire program"',
               'confirmBox("Bring back program"'):
         assert s in js, s
+
+
+def test_release_evidence_route_and_review_precondition(client, rig):
+    p = rig.programs.save_draft(make_program(83), "Eng")
+    rig.programs.verify(83, p.revision, "Eng")
+    url = "/api/programs/83/1"
+    _as(client, "operator", "Op")
+    assert client.get(url + "/release").status_code == 403
+    _as(client, "technician", "Tech")
+    review = client.get(url + "/release").json()
+    assert review["approval_ready"] and not review["can_approve"]
+    _as(client, "quality", "QA")
+    review = client.get(url + "/release").json()
+    assert review["can_approve"] and len(review["report"]["images"]) >= 2
+    assert client.post(url + "/approve", json={"expected_review": "0" * 64}).status_code >= 400
+    response = client.post(url + "/approve", json={"expected_review": review["review_token"]})
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "approved"
+    assert rig.programs.active(83) is None

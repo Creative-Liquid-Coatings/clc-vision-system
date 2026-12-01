@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -58,6 +59,28 @@ def test_grab_error_gives_stored_not_evaluated(rig):
     assert "not reachable" in r.tools[0].message and r.tools[0].status == ToolStatus.ERROR
     assert rig.station.result(r.inspection_id).total == TotalStatus.NOT_EVALUATED
     assert rig.engine.calls == calls      # the engine never ran on a missing image
+
+
+def test_stalled_single_camera_does_not_hang_or_queue_another_grab(rig, monkeypatch):
+    release = Event()
+    calls = []
+    original = rig.fleet.grab
+
+    def stuck(*args, **kwargs):
+        calls.append(args)
+        release.wait(2)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(rig.fleet, "grab", stuck)
+    monkeypatch.setattr(rig.station, "_grab_wait_s", lambda *_: 0.1)
+    try:
+        first = rig.station.trigger()
+        second = rig.station.trigger()
+        assert first.total == second.total == TotalStatus.NOT_EVALUATED
+        assert 2004 in _codes(first) and 2004 in _codes(second)
+        assert len(calls) == 1 and not rig.station.status()["busy"]
+    finally:
+        release.set()
 
 
 def test_frame_timeout_and_config_mismatch(rig):
@@ -269,3 +292,22 @@ def test_a_failed_plc_program_load_keeps_the_trial(tmp_path):
     rig.station.load_program(7, "plc")                        # an approved program really loads: trial ends
     assert rig.station.trial() is None
     rig.close()
+
+
+def test_passing_engine_result_cannot_omit_a_required_clip(rig, monkeypatch):
+    from tests.test_runtime_programs import required_clip_plan
+
+    rig.station.set_mode("test", "eng")
+    draft = rig.programs.save_draft(required_clip_plan(rig.programs.get(7)), "eng")
+    rig.station.set_trial(draft.number, draft.revision, "eng")
+    execute = rig.engine.execute
+
+    def incomplete(*args, **kwargs):
+        result = execute(*args, **kwargs)
+        result.tools = [t for t in result.tools if t.tool_id != "clip"]
+        return result
+
+    monkeypatch.setattr(rig.engine, "execute", incomplete)
+    result = rig.station.trigger(test=True)
+    assert result.total == TotalStatus.NOT_EVALUATED
+    assert "did not return a gating OK" in result.tools[0].message

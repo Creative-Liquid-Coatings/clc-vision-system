@@ -154,6 +154,8 @@ class Supervisor:
         with contextlib.suppress(OSError):
             self.server_stop.unlink()
         env = {**os.environ, **self.env, "CLCV_SUPERVISED": "1", "PYTHONUNBUFFERED": "1"}
+        if os.name == "posix":
+            env["CLCV_SUPERVISOR_PID"] = str(os.getpid())
         out = open(self.logs / "server.out.txt", "ab")  # noqa: SIM115 - handed to the child
         err = open(self.logs / "server.err.txt", "ab")  # noqa: SIM115
         try:

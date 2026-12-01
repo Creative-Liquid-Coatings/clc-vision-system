@@ -219,3 +219,18 @@ def test_services_daily_backup_timer_and_audit(station):
     changed = ops.update_settings({"keep_ok_days": 20}, "eng")
     assert changed.keep_ok_days == 20 and audit.events[-1][0] == "ops.settings"
     assert audit.events[-1][2]["changes"]["keep_ok_days"] == [30, 20]
+
+
+def test_program_restore_cannot_drop_registered_checks(station):
+    from clcvision.store.db import Store
+    from tests.test_runtime_programs import required_clip_plan
+
+    old = bk.create_backup(station, include=["programs"])
+    store = Store(station / "clcvision.db")
+    try:
+        store.program_save(required_clip_plan(store.program_get(7, 2)))
+    finally:
+        store.close()
+    assert not bk.preview(old["path"], station)["ok"]
+    with pytest.raises(ServiceError, match="required checks"):
+        bk.stage_restore(station, old["path"], user="eng", categories=["programs"])

@@ -32,6 +32,25 @@ uv pip install -e ".[cameras,dev]"
 Settings (environment): `CLCV_DATA` (default `~/code/clc-vision-data`), `CLCV_PORT` (8780), `CLCV_HOST` (127.0.0.1),
 `CLCV_STATION` (station-1), `CLCV_MODBUS_PORT` (1502), `CLCV_UVC=0` to skip USB webcam discovery.
 
+### macOS: external USB cameras (Test mode)
+
+Install the native capture extra, then start locally from Terminal:
+
+```sh
+uv venv --python 3.11
+uv pip install -e '.[mac-camera,dev]'
+CLCV_DEV_CAMERAS=1 .venv/bin/python -m clcvision serve
+```
+
+Allow the launcher in **System Settings → Privacy & Security → Camera** if prompted by a capture application.
+The Cameras page lists attached USB cameras without opening them, and refreshes on plug/unplug.
+Select **Use for this station** to bind the desired camera. V2 opens it by its macOS device ID, not its
+position in the device list. The built-in webcam and Continuity Camera are excluded from this USB path.
+For cameras that expose standard USB Video Class lens controls, **Live view** shows the hardware Zoom,
+Autofocus and manual Focus controls, with ranges and read-back from the camera. The video stream stays in
+AVFoundation; the control backend does not claim or detach the OS camera interface. Windows-specific
+controls and format selection are not available on this backend. USB webcam frames remain non-production.
+
 ## Ten-minute tour
 
 1. **Run** (operator screen): a big OK / NG tile, the image with overlays, every check's value against its limits,

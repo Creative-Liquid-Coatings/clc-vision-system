@@ -64,6 +64,49 @@ def test_device_from_ack_marks_wrong_subnet_and_suggests_an_address():
     assert ok.reachable and ok.status == "ok" and ok.suggested_ip is None and ok.key_serial == "21812345"
 
 
+def test_macos_adapters_keep_real_mask_and_link_state():
+    adapters = netif._parse_darwin_interfaces(
+        "en9: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+        "\tinet 169.254.20.8 netmask 0xffff0000 broadcast 169.254.255.255\n"
+        "\tmedia: autoselect (1000baseT <full-duplex>)\n\tstatus: active\n"
+        "en8: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+        "\tmedia: autoselect (none)\n\tstatus: inactive\n"
+        "utun0: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1380\n"
+    )
+    assert [(a.name, a.ip, a.mask, a.up) for a in adapters] == [
+        ("en9", "169.254.20.8", "255.255.0.0", True), ("en8", "", "", False)
+    ]
+    assert adapters[0].speed_bps == 1_000_000_000 and adapters[0].mtu == 1500
+
+
+def test_unicast_tries_matching_links_before_routed_fallback(monkeypatch):
+    a = netif.NetInterface("en8", "", "169.254.10.8", "255.255.0.0")
+    b = netif.NetInterface("en9", "", "169.254.20.8", "255.255.0.0")
+    monkeypatch.setattr(netif, "ipv4_interfaces", lambda: [a, b])
+    seen = []
+
+    def collect(pairs, timeout_s, port, *, first_reply):
+        seen.extend(pairs)
+        assert first_reply and timeout_s == 0.5
+        return []
+
+    monkeypatch.setattr(discovery, "_collect", collect)
+    assert discovery.discover_ip("169.254.7.11", 0.5) is None
+    assert seen == [(a, "169.254.7.11"), (b, "169.254.7.11")]
+
+
+def test_remembered_address_found_by_driver_without_camera_broadcast(monkeypatch, tmp_path, emu):
+    from clcvision.acquisition.gige import addresses
+    from clcvision.acquisition.gige.driver import GigEVisionDriver
+
+    monkeypatch.setattr(discovery, "_targets", lambda nif: [])
+    driver = GigEVisionDriver(tmp_path, interfaces=["127.0.0.1"], gvcp_port=emu.gvcp_port, discovery_timeout_s=0.1)
+    assert driver.discover() == []
+    addresses.remember(tmp_path, "127.0.0.1")
+    cameras = driver.discover()
+    assert len(cameras) == 1 and cameras[0].identity.serial == "EMU0001" and cameras[0].reachable
+
+
 def test_suggest_ip_avoids_taken_and_special_addresses():
     first = discovery.suggest_ip("192.168.1.103", "255.255.255.0", seed=0)
     assert first == "192.168.1.200"

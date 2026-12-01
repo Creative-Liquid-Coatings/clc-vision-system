@@ -111,13 +111,17 @@ def suggest_ip(interface_ip: str, mask: str, taken: set[str] | None = None, seed
 
 
 def device_from_ack(info: DiscoveryInfo, nif: netif.NetInterface, port: int = GVCP_PORT,
-                    taken: set[str] | None = None) -> GigEDevice:
+                    taken: set[str] | None = None, *, unicast_reply: bool = False) -> GigEDevice:
     """Build a GigEDevice from a decoded acknowledge and the interface it arrived on."""
     known_mask = bool(nif.mask)
     reachable = known_mask and _in_net(info.ip, nif.ip, nif.mask) and info.ip not in ("0.0.0.0", nif.ip)
     if nif.kind == "loopback" or nif.ip.startswith("127."):
         reachable = info.ip.startswith("127.")
+    on_subnet = reachable
+    reachable = reachable or unicast_reply
     notes: list[str] = []
+    if unicast_reply and not on_subnet:
+        notes.append("The camera answered unicast across a route; test the image stream separately.")
     link_local = info.ip.startswith("169.254.")
     if link_local:
         if (info.ip_config(True) or {}).get("persistent"):
@@ -159,11 +163,12 @@ def _interfaces(interfaces: list[str] | None) -> list[netif.NetInterface]:
     return [netif.resolve(spec) for spec in interfaces]
 
 
-def _open_socket(ip: str, broadcast: bool) -> socket.socket:
+def _open_socket(ip: str, broadcast: bool, interface: str = "") -> socket.socket:
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         if broadcast:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        netif.bind_interface(s, interface)
         s.bind((ip, 0))
         s.setblocking(False)
     except OSError:
@@ -173,123 +178,119 @@ def _open_socket(ip: str, broadcast: bool) -> socket.socket:
 
 
 def discover(timeout_s: float = 0.8, interfaces: list[str] | None = None, *, port: int = GVCP_PORT,
-             errors: list[str] | None = None) -> list[GigEDevice]:
-    """Find GigE Vision devices on every IPv4 interface (or the given interface addresses/names).
+             errors: list[str] | None = None, addresses: list[str] | None = None) -> list[GigEDevice]:
+    """Find devices by broadcast and optionally by known IPv4 addresses, under one receive deadline."""
+    nifs = _interfaces(interfaces)
+    requests = [(nif, None) for nif in nifs]
+    for ip in dict.fromkeys(addresses or ()):
+        requests.extend((nif, ip) for nif in _unicast_interfaces(ip, nifs, allow_route=interfaces is None))
+    return _collect(requests, timeout_s, port, errors)
 
-    Returns one entry per MAC (the reachable sighting wins when a camera answers on several interfaces), sorted by
-    reachability and IP. Socket problems on one interface are appended to errors (when given) and never raise.
-    """
-    sockets: dict[socket.socket, tuple[netif.NetInterface, int]] = {}
-    for nif in _interfaces(interfaces):
-        try:
-            s = _open_socket(nif.ip, broadcast=nif.kind != "loopback")
-        except OSError as exc:
-            if errors is not None:
-                errors.append(f"{nif.describe()}: cannot open a socket ({exc})")
-            continue
-        req_id = (int(time.monotonic_ns() // 1000) + len(sockets)) % 0xFFFE + 1
-        packet = encode_command(Cmd.DISCOVERY, req_id, b"", flags=FLAG_ACK_REQUIRED | FLAG_BROADCAST_ACK)
-        sent = False
-        for target in _targets(nif):
-            try:
-                s.sendto(packet, (target, port))
-                sent = True
-            except OSError as exc:
-                if errors is not None:
-                    errors.append(f"{nif.describe()}: discovery to {target} failed ({exc})")
-        if sent:
-            sockets[s] = (nif, req_id)
-        else:
-            s.close()
-    acks: list[tuple[DiscoveryInfo, netif.NetInterface]] = []
-    deadline = time.perf_counter() + max(0.05, float(timeout_s))
+
+def _collect(requests: list[tuple[netif.NetInterface, str | None]], timeout_s: float, port: int,
+             errors: list[str] | None = None, *, first_reply: bool = False) -> list[GigEDevice]:
+    sockets: dict[socket.socket, tuple[netif.NetInterface, str | None, int, bytes]] = {}
+    found: dict[str, GigEDevice] = {}
     try:
+        for nif, address in requests:
+            s = None
+            try:
+                broadcast = address is None and nif.kind != "loopback"
+                s = _open_socket(nif.ip, broadcast=broadcast, interface=nif.name)
+                req_id = (int(time.monotonic_ns() // 1000) + len(sockets)) % 0xFFFE + 1
+                flags = FLAG_ACK_REQUIRED if address else FLAG_ACK_REQUIRED | FLAG_BROADCAST_ACK
+                packet = encode_command(Cmd.DISCOVERY, req_id, b"", flags=flags)
+                sockets[s] = (nif, address, req_id, packet)
+                for target in [address] if address else _targets(nif):
+                    try:
+                        s.sendto(packet, (target, port))
+                    except OSError as exc:
+                        if errors is not None:
+                            errors.append(f"{nif.describe()}: send to {target} failed ({exc})")
+            except OSError as exc:
+                if s is not None:
+                    s.close()
+                if errors is not None:
+                    errors.append(f"{nif.describe()}: cannot open a socket ({exc})")
+        timeout_s = max(0.05, float(timeout_s))
+        deadline = time.monotonic() + timeout_s
+        interval = max(0.05, timeout_s / 3)
+        next_retry = time.monotonic() + interval
+        has_unicast = any(address is not None for _, address in requests)
         while sockets:
-            remaining = deadline - time.perf_counter()
-            if remaining <= 0:
+            now = time.monotonic()
+            if now >= deadline:
                 break
-            ready, _, _ = select.select(list(sockets), [], [], min(remaining, 0.1))
+            if has_unicast and now >= next_retry:
+                for sock, (_, address, _, packet) in sockets.items():
+                    if address:
+                        try:
+                            sock.sendto(packet, (address, port))
+                        except OSError:
+                            pass  # transient route failure; bounded by the original deadline
+                next_retry = now + interval
+            wait_until = min(deadline, next_retry) if has_unicast else deadline
+            ready, _, _ = select.select(list(sockets), [], [], max(0.0, wait_until - now))
             for s in ready:
-                nif, req_id = sockets[s]
-                while True:
-                    try:
-                        data, _addr = s.recvfrom(2048)
-                    except (BlockingIOError, ConnectionResetError):
-                        break
-                    except OSError:
-                        break
-                    try:
-                        ack = decode_ack(data)
-                        if ack.answer != Cmd.DISCOVERY_ACK or ack.status != 0 or ack.ack_id != req_id:
-                            continue
-                        acks.append((parse_discovery_ack(ack.payload), nif))
-                    except ValueError:
+                nif, address, req_id, _ = sockets[s]
+                try:
+                    data, peer = s.recvfrom(2048)
+                    ack = decode_ack(data)
+                    if ack.answer != Cmd.DISCOVERY_ACK or ack.status != 0 or ack.ack_id != req_id:
                         continue
+                    info = parse_discovery_ack(ack.payload)
+                    if address and (peer[0] != address or info.ip != address):
+                        continue
+                except (OSError, ValueError):
+                    continue
+                dev = device_from_ack(info, nif, port, unicast_reply=address is not None)
+                if first_reply:
+                    return [dev]
+                old = found.get(dev.mac)
+                if old is None or (dev.reachable and not old.reachable):
+                    found[dev.mac] = dev
     finally:
         for s in sockets:
             s.close()
-    taken = {info.ip for info, _ in acks}
-    by_mac: dict[str, GigEDevice] = {}
-    for info, nif in acks:
-        dev = device_from_ack(info, nif, port, taken)
-        old = by_mac.get(dev.mac)
-        if old is None or (dev.reachable and not old.reachable):
-            by_mac[dev.mac] = dev
-    return sorted(by_mac.values(), key=lambda d: (not d.reachable, tuple(int(p) for p in d.ip.split(".")), d.mac))
+
+    taken = {d.ip for d in found.values()}
+    for dev in found.values():
+        if dev.suggested_ip in taken:
+            seed = int(dev.mac.split(":")[-1], 16) if dev.mac else 0
+            dev.suggested_ip = suggest_ip(dev.interface_ip, dev.interface_mask, taken, seed)
+    return sorted(found.values(), key=lambda d: (not d.reachable, int(ipaddress.IPv4Address(d.ip)), d.mac))
 
 
-def _interface_for(ip: str) -> netif.NetInterface:
-    if ip.startswith("127."):
-        return netif.loopback()
-    for nif in netif.ipv4_interfaces():
-        if _in_net(ip, nif.ip, nif.mask):
-            return nif
+def _unicast_interfaces(ip: str, nifs: list[netif.NetInterface], *,
+                        allow_route: bool) -> list[netif.NetInterface]:
+    address = ipaddress.IPv4Address(ip)
+    if address.is_loopback:
+        if allow_route:
+            return [netif.loopback()]
+        return [n for n in nifs if n.kind == "loopback"]
+    if address.is_unspecified or address.is_multicast or ip == "255.255.255.255":
+        return []
+    local = [n for n in nifs if _in_net(ip, n.ip, n.mask)]
+    if local or not allow_route:
+        return local
     src = netif.route_source(ip)
-    if src:
-        for nif in netif.all_interfaces():
-            if nif.ip == src:
-                return nif
-        return netif.NetInterface(src, "(routed)", src, "")
-    return netif.NetInterface("", "(no route)", "0.0.0.0", "")
+    if not src:
+        return []
+    for nif in nifs:
+        if nif.ip == src:
+            return [nif]
+    return [netif.NetInterface(src, "(routed)", src, "")]
 
 
-def discover_ip(ip: str, timeout_s: float = 0.8, *, port: int = GVCP_PORT) -> GigEDevice | None:
-    """Unicast DISCOVERY_CMD to one address (cameras behind a router, or a quick presence check)."""
-    ipaddress.IPv4Address(ip)
-    nif = _interface_for(ip)
-    s = _open_socket(nif.ip if nif.ip else "0.0.0.0", broadcast=False)
-    try:
-        req_id = int(time.monotonic_ns() // 1000) % 0xFFFE + 1
-        packet = encode_command(Cmd.DISCOVERY, req_id, b"", flags=FLAG_ACK_REQUIRED)
-        deadline = time.perf_counter() + max(0.05, float(timeout_s))
-        next_send = 0.0
-        while True:
-            now = time.perf_counter()
-            if now >= deadline:
-                return None
-            if now >= next_send:
-                try:
-                    s.sendto(packet, (ip, port))
-                except OSError:
-                    return None
-                next_send = now + max(0.05, float(timeout_s) / 3)
-            ready, _, _ = select.select([s], [], [], max(0.0, min(deadline, next_send) - time.perf_counter()))
-            if not ready:
-                continue
-            try:
-                data, _ = s.recvfrom(2048)
-                ack = decode_ack(data)
-            except (BlockingIOError, ConnectionResetError, ValueError):
-                continue
-            except OSError:
-                return None
-            if ack.answer == Cmd.DISCOVERY_ACK and ack.status == 0 and ack.ack_id == req_id:
-                info = parse_discovery_ack(ack.payload)
-                if nif.ip and not nif.mask and info.subnet:
-                    nif = netif.NetInterface(nif.name, nif.description, nif.ip, info.subnet, kind=nif.kind)
-                return device_from_ack(info, nif, port)
-    finally:
-        s.close()
+def discover_ip(ip: str, timeout_s: float = 0.8, *, port: int = GVCP_PORT,
+                interface_ip: str | None = None) -> GigEDevice | None:
+    """Read-only unicast discovery; try matching local links in parallel under one deadline."""
+    if interface_ip:
+        candidates = [netif.resolve(interface_ip)]
+    else:
+        candidates = _unicast_interfaces(ip, netif.ipv4_interfaces(), allow_route=True)
+    results = _collect([(nif, ip) for nif in candidates], timeout_s, port, first_reply=True)
+    return results[0] if results else None
 
 
 def validate_ip_settings(ip: str, subnet: str, gateway: str = "0.0.0.0") -> None:
@@ -322,7 +323,7 @@ def force_ip(mac: str, ip: str, subnet: str, gateway: str = "0.0.0.0", interface
     sockets: dict[socket.socket, list[str]] = {}
     for nif in nifs:
         try:
-            sockets[_open_socket(nif.ip, broadcast=nif.kind != "loopback")] = _targets(nif)
+            sockets[_open_socket(nif.ip, broadcast=nif.kind != "loopback", interface=nif.name)] = _targets(nif)
         except OSError:
             continue
     if not sockets:

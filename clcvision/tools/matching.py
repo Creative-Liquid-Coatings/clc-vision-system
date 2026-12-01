@@ -53,6 +53,57 @@ class Match:
     score: float          # NCC in [-1, 1]
 
 
+class KeypointModel:
+    """Masked, rotation-invariant pattern with a single robust similarity fit for the part pose."""
+
+    _resize = 0.6
+    _min_matches = 12
+
+    def __init__(self, template: np.ndarray, mask: np.ndarray | None, ref: tuple[float, float]) -> None:
+        self.ref = np.asarray(ref, np.float64)
+        self.size = (template.shape[1], template.shape[0])
+        self.points, self.descriptors = self._features(template, mask)
+
+    @classmethod
+    def _features(cls, image: np.ndarray, mask: np.ndarray | None = None):
+        small = cv2.resize(image, None, fx=cls._resize, fy=cls._resize, interpolation=cv2.INTER_AREA)
+        support = None if mask is None else cv2.resize(mask, small.shape[::-1], interpolation=cv2.INTER_NEAREST)
+        keypoints, descriptors = cv2.SIFT_create(nfeatures=1800, contrastThreshold=0.02).detectAndCompute(small, support)
+        points = (np.asarray([kp.pt for kp in keypoints], dtype=np.float32).reshape(-1, 2) + 0.5) / cls._resize - 0.5
+        return points, descriptors
+
+    def find(self, image: np.ndarray) -> tuple[Match, float] | None:
+        if self.descriptors is None or len(self.points) < self._min_matches:
+            return None
+        observed, descriptors = self._features(image)
+        if descriptors is None or len(observed) < 2:
+            return None
+        pairs = cv2.BFMatcher(cv2.NORM_L2).knnMatch(self.descriptors, descriptors, k=2)
+        by_target = {}
+        for near, far in pairs:
+            old = by_target.get(near.trainIdx)
+            if near.distance < 0.7 * far.distance and (old is None or near.distance < old.distance):
+                by_target[near.trainIdx] = near
+        good = list(by_target.values())
+        if len(good) < self._min_matches:
+            return None
+        src = self.points[[m.queryIdx for m in good]]
+        dst = observed[[m.trainIdx for m in good]]
+        transform, inliers = cv2.estimateAffinePartial2D(src, dst, method=cv2.RANSAC, ransacReprojThreshold=4.0)
+        if transform is None or inliers is None:
+            return None
+        kept = inliers.ravel().astype(bool)
+        if kept.sum() < self._min_matches or np.any(np.ptp(src[kept], axis=0) < 0.15 * np.asarray(self.size)):
+            return None   # a small patch of repeated texture cannot establish the pose of the entire part
+        linear = transform[:, :2]
+        scale = float(np.hypot(linear[0, 0], linear[1, 0]))
+        if not 0.94 <= scale <= 1.06:
+            return None
+        x, y = linear @ self.ref + transform[:, 2]
+        angle = math.degrees(math.atan2(linear[1, 0], linear[0, 0]))
+        return Match(float(x), float(y), angle, float(kept.mean())), scale
+
+
 @dataclass(frozen=True)
 class _Rotated:
     templ: np.ndarray

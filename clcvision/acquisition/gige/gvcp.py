@@ -23,6 +23,8 @@ import time
 from dataclasses import dataclass, field
 from enum import IntEnum
 
+from . import netif
+
 GVCP_PORT = 3956
 GVCP_KEY = 0x42
 FLAG_ACK_REQUIRED = 0x01
@@ -370,7 +372,7 @@ class GvcpClient:
     """Control-channel client for one device (thread-safe; one outstanding command at a time)."""
 
     def __init__(self, device_ip: str, port: int = GVCP_PORT, *, local_ip: str = "0.0.0.0",
-                 timeout_s: float = 0.5, retries: int = 3) -> None:
+                 timeout_s: float = 0.5, retries: int = 3, interface: str = "") -> None:
         self.device_ip = str(device_ip)
         self.port = int(port)
         self.timeout_s = float(timeout_s)
@@ -381,6 +383,7 @@ class GvcpClient:
         self._req_id = int(time.monotonic_ns() // 1000) % 0xFFFE + 1
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
+            netif.bind_interface(self._sock, interface)
             self._sock.bind((local_ip, 0))
             self._sock.connect((self.device_ip, self.port))   # only this device's answers reach us
         except OSError:

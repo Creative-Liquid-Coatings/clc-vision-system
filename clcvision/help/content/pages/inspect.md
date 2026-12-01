@@ -46,7 +46,7 @@ tip: Which known part this is (codes, label text, colour, outline, feature count
 tip: Compares the part with its engineering drawing: missing or extra features, outline deviation in mm, OK / NG. Opens the Drawings page.
 
 ### Make program
-tip: Builds a draft program with a check for each feature you accept. Opens in Studio; never activated automatically.
+tip: Builds a draft program with a check for each feature you accept. Opens in Studio; never activated automatically. No drawing is needed. For a handed part, leave the orientation view check on: show the whole part and at least three clear mounting holes that do not form a mirrored pattern. If the view is ambiguous, retake and analyse the picture before teaching. Check moved good parts and the opposite hand separately in Studio.
 
 ### Sensitivity
 tip: Higher finds fainter holes, clips and marks, but also more false ones. Start at 0.5.
@@ -59,4 +59,4 @@ tip: Pixels per millimetre of this picture. With a scale every size is in mm; wi
 2. Click round the part to draw the area (double-click closes it).
 3. **Look for**: tick what matters, press **Analyse**.
 4. With a PTZ camera: **Deep inspect** for detail, **Zoom in and read** for small labels.
-5. **Identify**, compare with the **Drawing**, then **Make program**.
+5. **Make program** from the image. **Identify** and **Drawing** are optional aids.
