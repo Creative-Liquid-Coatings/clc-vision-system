@@ -2,19 +2,21 @@
 
 Why: GigE Vision discovery must be sent on every IPv4 interface (cameras usually sit on a dedicated NIC with a
 169.254 link-local or a static address), and the subnet of each interface decides whether a camera is reachable.
-On Windows the adapters come from GetAdaptersAddresses (read-only); on macOS from ifconfig.
-Other systems fall back to hostname lookup. Adapters that are up but have no IPv4 address
+On Windows the adapters come from GetAdaptersAddresses (read-only), on macOS from ifconfig,
+and on Linux from iproute2. Other systems fall back to hostname lookup. Adapters that are up but have no IPv4 address
 are reported with a reason, so the camera page can say "Ethernet 4 has no IPv4 address".
 """
 from __future__ import annotations
 
 import ctypes
 import ipaddress
+import json
 import re
 import socket
 import subprocess
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 IF_TYPE_LOOPBACK = 24
 IF_TYPE_TUNNEL = 131
@@ -186,6 +188,55 @@ def _parse_darwin_interfaces(text: str) -> list[NetInterface]:
     return out
 
 
+def _linux_interfaces() -> list[NetInterface]:
+    """Read every IPv4 adapter, including a dedicated 169.254 camera NIC.
+
+    Hostname lookup cannot enumerate a second NIC: it normally returns only the
+    management address, leaving a directly connected GigE camera invisible.
+    """
+    result = subprocess.run(["ip", "-j", "-4", "address", "show"], capture_output=True, text=True,
+                            check=True, timeout=2.0)
+    return _parse_linux_interfaces(json.loads(result.stdout))
+
+
+def _parse_linux_interfaces(rows: list[dict], sys_root: Path = Path("/sys")) -> list[NetInterface]:
+    out: list[NetInterface] = []
+    for row in rows:
+        name = str(row.get("ifname") or "")
+        if not name:
+            continue
+        flags = set(row.get("flags") or ())
+        base = sys_root / "class" / "net" / name
+        if "LOOPBACK" in flags:
+            kind = "loopback"
+        elif name.startswith(("veth", "docker", "br-", "virbr", "tun", "tap", "wg")) or "POINTOPOINT" in flags:
+            kind = "tunnel"
+        elif (base / "wireless").exists() or name.startswith(("wl", "wlan")):
+            kind = "wifi"
+        elif "BROADCAST" in flags:
+            kind = "ethernet"
+        else:
+            kind = "other"
+        up = "UP" in flags and str(row.get("operstate") or "").upper() not in ("DOWN", "LOWERLAYERDOWN")
+        try:
+            mac = (base / "address").read_text().strip()
+        except OSError:
+            mac = ""
+        try:
+            speed = int((base / "speed").read_text().strip()) * 1_000_000
+        except (OSError, ValueError):
+            speed = 0
+        common = {"name": name, "description": name, "mac": mac, "up": up, "kind": kind,
+                  "mtu": int(row.get("mtu") or 0), "speed_bps": speed if 0 < speed < (1 << 62) else 0}
+        addresses = [item for item in row.get("addr_info") or () if item.get("family") == "inet"
+                     and item.get("local")]
+        for item in addresses or [None]:
+            ip = str(item.get("local") or "") if item else ""
+            prefix = int(item.get("prefixlen") or 0) if item else 0
+            out.append(NetInterface(ip=ip, mask=_prefix_mask(prefix) if ip else "", **common))
+    return out
+
+
 def bind_interface(sock: socket.socket, name: str) -> None:
     """On macOS, scope traffic to the selected adapter even when multiple NICs share a subnet."""
     if sys.platform == "darwin" and re.fullmatch(r"en\d+", name):
@@ -202,6 +253,11 @@ def all_interfaces() -> list[NetInterface]:
     if sys.platform == "darwin":
         try:
             return _darwin_interfaces()
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+    if sys.platform.startswith("linux"):
+        try:
+            return _linux_interfaces()
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     return _fallback_interfaces()
