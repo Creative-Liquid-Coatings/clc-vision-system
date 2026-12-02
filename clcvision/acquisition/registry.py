@@ -90,6 +90,9 @@ def _build_uvc(settings: Any) -> CameraDriver:
     if sys.platform == "darwin":
         from .uvc_macos import MacUVCDriver
         return MacUVCDriver()
+    if sys.platform.startswith("linux"):
+        from .uvc_linux import LinuxUVCDriver
+        return LinuxUVCDriver()
     from .uvc import UVCDriver
     return UVCDriver()
 
