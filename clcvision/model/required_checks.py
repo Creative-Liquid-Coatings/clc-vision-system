@@ -20,6 +20,7 @@ class RequiredCheck(BaseModel):
     fixture: str | None
     minimums: dict[str, FiniteFloat]
     fixed_params: dict[str, Any] = Field(default_factory=dict)
+    isolated_ng_required: bool = True  # image-quality gates ERROR rather than judging a part NG
 
     def preserves(self, previous: RequiredCheck) -> bool:
         """A later plan may pin additional inputs, but cannot change an established requirement."""
@@ -43,6 +44,9 @@ def config_errors(program: Program) -> dict[str, str]:
         return {"_required_checks": "The required-check plan is malformed."}
     errors = {}
     for tool_id, requirement in requirements.items():
+        if not requirement.isolated_ng_required and requirement.type != "quality.image":
+            errors[tool_id] = "Only image-quality gates may omit an isolated NG part example."
+            continue
         matches = [t for t in program.tools if t.id == tool_id]
         if len(matches) != 1:
             errors[tool_id] = f"Required check '{tool_id}' must exist exactly once."

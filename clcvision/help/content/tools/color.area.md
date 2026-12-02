@@ -16,6 +16,11 @@ Counts the pixels whose colour is within a colour distance (ΔE00) of a referenc
 tip: The reference colour as L*, a*, b*; set by Teach from a good part, not typed by hand.
 - Teach on the station's own camera and light: colours measured elsewhere do not match.
 
+### paint_code
+tip: Use a paint code taught in this program's paint catalogue as the reference instead of a separate reference.
+- For overspray, draw the window only over a surface that should be free of this paint. The tool refuses nominal display swatches and untaught paints.
+- Set an upper area limit from clean and oversprayed examples. Teach the catalogue first; with paint_code set, Teach updates the area limits without learning the forbidden surface as the paint colour.
+
 ### max_de
 tip: Colour radius: how far (ΔE00) a pixel may be from the reference and still count.
 - Typical: 3-8. About 2 is a just-visible difference to a trained eye.

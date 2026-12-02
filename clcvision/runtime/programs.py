@@ -241,7 +241,8 @@ class ProgramServiceImpl:
         items = [self._regress_one(program, entry, expected, orientation)
                  for group, expected in ((ok_set, TotalStatus.OK), (ng_set, TotalStatus.NG)) for entry in group]
         covered = {i["isolated_reject"] for i in items if i["pass"] and i.get("isolated_reject")}
-        missing_rejects = sorted(set(requirements) - covered - {orientation})
+        missing_rejects = sorted({key for key, check in requirements.items() if check.isolated_ng_required}
+                                 - covered - {orientation})
         orientation_gaps = self._orientation_gaps(program, orientation, items) if orientation else []
         passed = sum(1 for i in items if i["pass"])
         ok = passed == len(items) and not missing_rejects and not orientation_gaps

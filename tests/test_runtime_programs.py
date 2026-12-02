@@ -182,6 +182,30 @@ def test_required_clips_cannot_be_removed_or_weakened_on_save(svc, change):
     assert programs.get(7, 1).tool("clip").gating
 
 
+def test_required_image_quality_is_protected_without_demanding_an_ng_part(svc):
+    programs, _, _ = svc
+    p = required_clip_plan(make_program(regression={"ok": ["ok1"], "ng": ["ng1"]}))
+    p.tools.append(ToolSpec(id="image_quality", type="quality.image", fixture=None))
+    p.resources["required_checks"]["image_quality"] = {
+        "type": "quality.image", "camera_role": "main", "fixture": None,
+        "minimums": {}, "isolated_ng_required": False,
+    }
+    original = programs._engine.execute
+
+    def with_quality(*args, **kwargs):
+        result = original(*args, **kwargs)
+        result.tools.append(ToolResult("image_quality", ToolStatus.OK))
+        return result
+
+    programs._engine.execute = with_quality
+    programs.save_draft(p, "alice")
+    report = programs.verify(7, 1, "alice")
+    assert report["ok"] and not report["missing_required_rejects"]
+    p.tools = [t for t in p.tools if t.id != "image_quality"]
+    with pytest.raises(ServiceError, match="Required check"):
+        programs.save_draft(p, "alice")
+
+
 def test_required_label_can_pin_additional_parameters_but_cannot_be_bypassed(svc):
     programs, _, _ = svc
     draft = make_program()

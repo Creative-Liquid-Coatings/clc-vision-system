@@ -124,7 +124,8 @@ class ColorId(BaseTool):
 class ColorArea(BaseTool):
     """color.area - pixels whose colour lies within a ΔE00 radius of a reference L*a*b*.
 
-    Params: reference [L, a, b] (teach sets it from OK parts); max_de (radius, default 5).
+    Params: reference [L, a, b] (teach sets it from OK parts), or paint_code to use
+    a taught entry in the program's paint catalogue; max_de (radius, default 5).
     Values: area_px, area_pct (of the ROI), area_mm2. Teach derives area_pct limits.
     Reasons: 1-3 area out of limits -> paint missing / overspray / masking error (check the part);
     92 mono frame; 94 reference not taught; 90/91/93 common errors.
@@ -137,6 +138,8 @@ class ColorArea(BaseTool):
     PARAMS = (
         ParamSpec("reference", "float_list", None, "Reference colour [L*, a*, b*] (set by teach)", length=3,
                   minimum=-200.0, maximum=200.0, nullable=True),
+        ParamSpec("paint_code", "str", None, "Use a paint taught in this program's catalogue as the matching colour",
+                  nullable=True),
         ParamSpec("max_de", "float", 5.0, "Colour radius", "dE00", minimum=0.1),
     )
     VALUES = (
@@ -149,10 +152,22 @@ class ColorArea(BaseTool):
     def evaluate(self, ctx: ToolContext, img: FrameImage, params: dict[str, Any], out: ResultBuilder) -> None:
         region = self.region(ctx, img, out)
         bgr = img.bgr(region.box)
-        if params["reference"] is None:
+        if params["paint_code"]:
+            from .paint import tool_catalogue
+
+            entry = next((item for item in tool_catalogue(ctx.resources) if item.matches(params["paint_code"])), None)
+            if entry is None or entry.kind != "paint" or not entry.taught:
+                raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT,
+                                  f"paint {params['paint_code']} must be taught on this camera before checking area")
+            references = entry.refs
+        elif params["reference"] is not None:
+            references = [params["reference"]]
+        else:
             raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, "reference colour not set - teach the tool")
         inside = region.mask > 0
-        de = ciede2000(bgr_to_lab(bgr[inside]), np.asarray(params["reference"], np.float64)[None, :])
+        pixels = bgr_to_lab(bgr[inside])
+        de = np.minimum.reduce([ciede2000(pixels, np.asarray(ref, np.float64)[None, :])
+                                for ref in references])
         count = int(np.count_nonzero(de <= params["max_de"]))
         out.set("area_px", count)
         out.set("area_pct", 100.0 * count / region.pixels)

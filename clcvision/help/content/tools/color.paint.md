@@ -58,6 +58,10 @@ tip: Optional white or grey reference patch [cx, cy, w, h] in part millimetres, 
 ### white_lab
 tip: The taught L*a*b* of the white reference patch; set by Teach.
 
+### require_taught
+tip: Require this station's camera to have taught the identified paint before the part can pass.
+- Use this for production checks, including pieces without a paint code on their label. The original nine swatches are only for display.
+
 ### label_tool
 tip: An earlier Code reader or Text reader whose text holds the paint code.
 - Example: the tool that reads the label "RH MIDNIGHT ...".

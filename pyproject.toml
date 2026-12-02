@@ -24,3 +24,6 @@ dev = ["pytest>=8", "httpx>=0.27"]
 testpaths = ["tests"]
 pythonpath = ["."]
 addopts = "-q"
+
+[tool.setuptools.packages.find]
+include = ["clcvision*"]

@@ -557,6 +557,8 @@ class ColorPaint(BaseTool):
                   minimum=-200.0, maximum=200.0, nullable=True),
         ParamSpec("require_label_match", "bool", False, "In must_be mode, require a successful paint-code read, a "
                   "taught paint reference, and the full minimum number of agreeing spots."),
+        ParamSpec("require_taught", "bool", False, "Require the identified paint to be taught from this station's "
+                  "camera, even when the part has no paint code on its label."),
         ParamSpec("label_tool", "str", None, "Earlier code.read / text.read whose text holds the paint code",
                   nullable=True),
         ParamSpec("label_regex", "str", None, "Regex with one group for the paint code in the label text (empty = "
@@ -694,7 +696,7 @@ class ColorPaint(BaseTool):
             raise ToolFailure(ToolStatus.NG, reason, why)
         if required and not label_code:
             raise ToolFailure(ToolStatus.ERROR, R_LABEL_UNVERIFIED, "no successful label read identified a paint code")
-        if required and not best.entry.taught:
+        if (required or params["require_taught"]) and not best.entry.taught:
             raise ToolFailure(ToolStatus.ERROR, R_NOT_TAUGHT, f"{best.entry.name} is a nominal swatch, not a taught paint")
         if label_code is not None and best.entry.code.upper() != label_code:
             raise ToolFailure(ToolStatus.NG, R_LABEL, f"label says {label_code}, part looks {best.entry.name} "

@@ -1,0 +1,943 @@
+{
+  "number": 704,
+  "revision": 1,
+  "name": "Rivian three-part - Forest Green (5AW)",
+  "part_numbers": [],
+  "variants": {},
+  "cameras": [
+    {
+      "role": "main",
+      "imaging_class": "new station camera - assign serial",
+      "features": {},
+      "strobe": {},
+      "nominal_mm_per_px": null,
+      "aim": null
+    }
+  ],
+  "tools": [
+    {
+      "id": "image_quality",
+      "type": "quality.image",
+      "name": "Image sharpness and exposure",
+      "camera_role": "main",
+      "fixture": null,
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {},
+      "limits": {
+        "mean": {
+          "lo": 5.0,
+          "hi": 250.0,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "IMAGE_QUALITY",
+      "impl_version": "1"
+    },
+    {
+      "id": "lh_locate",
+      "type": "locate.pattern",
+      "name": "Left hand: present, correct and seated",
+      "camera_role": "main",
+      "fixture": null,
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "search_area": "image",
+        "angle_range_deg": 15.0
+      },
+      "limits": {},
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "LH_LOCATE",
+      "impl_version": "1"
+    },
+    {
+      "id": "lh_clip_1",
+      "type": "compare.template",
+      "name": "Left hand: clip 1 present and correct",
+      "camera_role": "main",
+      "fixture": "lh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {},
+      "limits": {
+        "defect_area_px": {
+          "lo": null,
+          "hi": 0.0,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "LH_CLIP_1",
+      "impl_version": "1"
+    },
+    {
+      "id": "lh_clip_2",
+      "type": "compare.template",
+      "name": "Left hand: clip 2 present and correct",
+      "camera_role": "main",
+      "fixture": "lh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {},
+      "limits": {
+        "defect_area_px": {
+          "lo": null,
+          "hi": 0.0,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "LH_CLIP_2",
+      "impl_version": "1"
+    },
+    {
+      "id": "lh_code",
+      "type": "code.read",
+      "name": "Left hand: label code and serial",
+      "camera_role": "main",
+      "fixture": "lh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "formats": [
+          "DataMatrix",
+          "QRCode",
+          "Code128"
+        ],
+        "presence": "required",
+        "search": "roi",
+        "expected_regex": null
+      },
+      "limits": {
+        "count": {
+          "lo": 1.0,
+          "hi": null,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "LH_CODE",
+      "impl_version": "1"
+    },
+    {
+      "id": "lh_paint",
+      "type": "color.paint",
+      "name": "Left hand: Forest Green (5AW)",
+      "camera_role": "main",
+      "fixture": "lh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "expected": "5AW",
+        "check": "must_be",
+        "require_taught": true,
+        "min_spots": 2
+      },
+      "limits": {},
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "LH_PAINT",
+      "impl_version": "1"
+    },
+    {
+      "id": "lh_label",
+      "type": "label.read",
+      "name": "Left hand: label text and hand",
+      "camera_role": "main",
+      "fixture": "lh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "expected": [
+          "hand=LH"
+        ],
+        "unreadable": "ng",
+        "read_code": true,
+        "formats": [
+          "DataMatrix",
+          "QRCode",
+          "Code128"
+        ],
+        "part_tool": "",
+        "colour_tool": "lh_paint"
+      },
+      "limits": {},
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "LH_LABEL",
+      "impl_version": "1"
+    },
+    {
+      "id": "lh_overspray",
+      "type": "color.area",
+      "name": "Left hand: overspray beyond paint boundary",
+      "camera_role": "main",
+      "fixture": "lh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "paint_code": "5AW",
+        "max_de": 5.0
+      },
+      "limits": {
+        "area_pct": {
+          "lo": null,
+          "hi": 0.0,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "LH_OVERSPRAY",
+      "impl_version": "1"
+    },
+    {
+      "id": "rh_locate",
+      "type": "locate.pattern",
+      "name": "Right hand: present, correct and seated",
+      "camera_role": "main",
+      "fixture": null,
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "search_area": "image",
+        "angle_range_deg": 15.0
+      },
+      "limits": {},
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "RH_LOCATE",
+      "impl_version": "1"
+    },
+    {
+      "id": "rh_clip_1",
+      "type": "compare.template",
+      "name": "Right hand: clip 1 present and correct",
+      "camera_role": "main",
+      "fixture": "rh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {},
+      "limits": {
+        "defect_area_px": {
+          "lo": null,
+          "hi": 0.0,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "RH_CLIP_1",
+      "impl_version": "1"
+    },
+    {
+      "id": "rh_clip_2",
+      "type": "compare.template",
+      "name": "Right hand: clip 2 present and correct",
+      "camera_role": "main",
+      "fixture": "rh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {},
+      "limits": {
+        "defect_area_px": {
+          "lo": null,
+          "hi": 0.0,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "RH_CLIP_2",
+      "impl_version": "1"
+    },
+    {
+      "id": "rh_code",
+      "type": "code.read",
+      "name": "Right hand: label code and serial",
+      "camera_role": "main",
+      "fixture": "rh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "formats": [
+          "DataMatrix",
+          "QRCode",
+          "Code128"
+        ],
+        "presence": "required",
+        "search": "roi",
+        "expected_regex": null
+      },
+      "limits": {
+        "count": {
+          "lo": 1.0,
+          "hi": null,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "RH_CODE",
+      "impl_version": "1"
+    },
+    {
+      "id": "rh_paint",
+      "type": "color.paint",
+      "name": "Right hand: Forest Green (5AW)",
+      "camera_role": "main",
+      "fixture": "rh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "expected": "5AW",
+        "check": "must_be",
+        "require_taught": true,
+        "min_spots": 2
+      },
+      "limits": {},
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "RH_PAINT",
+      "impl_version": "1"
+    },
+    {
+      "id": "rh_label",
+      "type": "label.read",
+      "name": "Right hand: label text and hand",
+      "camera_role": "main",
+      "fixture": "rh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "expected": [
+          "hand=RH"
+        ],
+        "unreadable": "ng",
+        "read_code": true,
+        "formats": [
+          "DataMatrix",
+          "QRCode",
+          "Code128"
+        ],
+        "part_tool": "",
+        "colour_tool": "rh_paint"
+      },
+      "limits": {},
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "RH_LABEL",
+      "impl_version": "1"
+    },
+    {
+      "id": "rh_overspray",
+      "type": "color.area",
+      "name": "Right hand: overspray beyond paint boundary",
+      "camera_role": "main",
+      "fixture": "rh_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "paint_code": "5AW",
+        "max_de": 5.0
+      },
+      "limits": {
+        "area_pct": {
+          "lo": null,
+          "hi": 0.0,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "RH_OVERSPRAY",
+      "impl_version": "1"
+    },
+    {
+      "id": "center_locate",
+      "type": "locate.pattern",
+      "name": "Center: present, correct and seated",
+      "camera_role": "main",
+      "fixture": null,
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "search_area": "image",
+        "angle_range_deg": 15.0
+      },
+      "limits": {},
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "CENTER_LOCATE",
+      "impl_version": "1"
+    },
+    {
+      "id": "center_paint",
+      "type": "color.paint",
+      "name": "Center: Forest Green (5AW)",
+      "camera_role": "main",
+      "fixture": "center_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "expected": "5AW",
+        "check": "must_be",
+        "require_taught": true,
+        "min_spots": 2
+      },
+      "limits": {},
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "CENTER_PAINT",
+      "impl_version": "1"
+    },
+    {
+      "id": "center_overspray",
+      "type": "color.area",
+      "name": "Center: overspray beyond paint boundary",
+      "camera_role": "main",
+      "fixture": "center_locate",
+      "roi": {
+        "shape": "rect",
+        "cx": 0.0,
+        "cy": 0.0,
+        "w": 0.0,
+        "h": 0.0,
+        "angle_deg": 0.0,
+        "r": 0.0,
+        "points": []
+      },
+      "params": {
+        "paint_code": "5AW",
+        "max_de": 5.0
+      },
+      "limits": {
+        "area_pct": {
+          "lo": null,
+          "hi": 0.0,
+          "unit": ""
+        }
+      },
+      "gating": true,
+      "enabled": true,
+      "reasons": [],
+      "cp_char": "CENTER_OVERSPRAY",
+      "impl_version": "1"
+    }
+  ],
+  "expressions": {},
+  "challenge_parts": [],
+  "max_cycle_ms": 20000,
+  "resources": {
+    "paints": {
+      "version": 1,
+      "entries": [
+        {
+          "name": "Midnight",
+          "code": "1AW",
+          "kind": "paint",
+          "refs": [
+            [
+              8.624,
+              -0.406,
+              -1.729
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#17191b",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        },
+        {
+          "name": "Glacier White",
+          "code": "2AW",
+          "kind": "paint",
+          "refs": [
+            [
+              94.971,
+              -1.037,
+              1.81
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#f0f1ed",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        },
+        {
+          "name": "High Gloss Black",
+          "code": "2AS",
+          "kind": "paint",
+          "refs": [
+            [
+              1.607,
+              -0.122,
+              -0.471
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#050607",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        },
+        {
+          "name": "Forest Green",
+          "code": "5AW",
+          "kind": "paint",
+          "refs": [
+            [
+              35.421,
+              -12.725,
+              26.155
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#4d5828",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        },
+        {
+          "name": "Esker Silver",
+          "code": "A7E",
+          "kind": "paint",
+          "refs": [
+            [
+              69.425,
+              -1.105,
+              1.933
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#a9aaa6",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        },
+        {
+          "name": "Launch Green",
+          "code": "9AW",
+          "kind": "paint",
+          "refs": [
+            [
+              66.731,
+              -19.53,
+              56.05
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#9eaa35",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        },
+        {
+          "name": "Half Dome",
+          "code": "A9E",
+          "kind": "paint",
+          "refs": [
+            [
+              48.647,
+              0.567,
+              3.309
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#77736e",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        },
+        {
+          "name": "Catalina Blue",
+          "code": "L8E",
+          "kind": "paint",
+          "refs": [
+            [
+              53.075,
+              -8.133,
+              -36.466
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#2586bd",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        },
+        {
+          "name": "Borealis Purple",
+          "code": "V9G",
+          "kind": "paint",
+          "refs": [
+            [
+              38.357,
+              17.03,
+              -20.132
+            ]
+          ],
+          "tolerance": 10.0,
+          "display_hex": "#66527b",
+          "taught": false,
+          "n": 0,
+          "source": "nominal swatch from the original station's catalogue - teach on this camera before use"
+        }
+      ]
+    },
+    "required_checks": {
+      "image_quality": {
+        "type": "quality.image",
+        "camera_role": "main",
+        "fixture": null,
+        "minimums": {
+          "mean": 5.0
+        },
+        "fixed_params": {},
+        "isolated_ng_required": false
+      },
+      "lh_locate": {
+        "type": "locate.pattern",
+        "camera_role": "main",
+        "fixture": null,
+        "minimums": {},
+        "fixed_params": {}
+      },
+      "lh_clip_1": {
+        "type": "compare.template",
+        "camera_role": "main",
+        "fixture": "lh_locate",
+        "minimums": {},
+        "fixed_params": {}
+      },
+      "lh_clip_2": {
+        "type": "compare.template",
+        "camera_role": "main",
+        "fixture": "lh_locate",
+        "minimums": {},
+        "fixed_params": {}
+      },
+      "lh_code": {
+        "type": "code.read",
+        "camera_role": "main",
+        "fixture": "lh_locate",
+        "minimums": {
+          "count": 1.0
+        },
+        "fixed_params": {
+          "formats": [
+            "DataMatrix",
+            "QRCode",
+            "Code128"
+          ],
+          "presence": "required"
+        }
+      },
+      "lh_paint": {
+        "type": "color.paint",
+        "camera_role": "main",
+        "fixture": "lh_locate",
+        "minimums": {},
+        "fixed_params": {
+          "expected": "5AW",
+          "check": "must_be",
+          "require_taught": true
+        }
+      },
+      "lh_label": {
+        "type": "label.read",
+        "camera_role": "main",
+        "fixture": "lh_locate",
+        "minimums": {},
+        "fixed_params": {
+          "unreadable": "ng",
+          "read_code": true,
+          "colour_tool": "lh_paint"
+        }
+      },
+      "lh_overspray": {
+        "type": "color.area",
+        "camera_role": "main",
+        "fixture": "lh_locate",
+        "minimums": {},
+        "fixed_params": {
+          "paint_code": "5AW"
+        }
+      },
+      "rh_locate": {
+        "type": "locate.pattern",
+        "camera_role": "main",
+        "fixture": null,
+        "minimums": {},
+        "fixed_params": {}
+      },
+      "rh_clip_1": {
+        "type": "compare.template",
+        "camera_role": "main",
+        "fixture": "rh_locate",
+        "minimums": {},
+        "fixed_params": {}
+      },
+      "rh_clip_2": {
+        "type": "compare.template",
+        "camera_role": "main",
+        "fixture": "rh_locate",
+        "minimums": {},
+        "fixed_params": {}
+      },
+      "rh_code": {
+        "type": "code.read",
+        "camera_role": "main",
+        "fixture": "rh_locate",
+        "minimums": {
+          "count": 1.0
+        },
+        "fixed_params": {
+          "formats": [
+            "DataMatrix",
+            "QRCode",
+            "Code128"
+          ],
+          "presence": "required"
+        }
+      },
+      "rh_paint": {
+        "type": "color.paint",
+        "camera_role": "main",
+        "fixture": "rh_locate",
+        "minimums": {},
+        "fixed_params": {
+          "expected": "5AW",
+          "check": "must_be",
+          "require_taught": true
+        }
+      },
+      "rh_label": {
+        "type": "label.read",
+        "camera_role": "main",
+        "fixture": "rh_locate",
+        "minimums": {},
+        "fixed_params": {
+          "unreadable": "ng",
+          "read_code": true,
+          "colour_tool": "rh_paint"
+        }
+      },
+      "rh_overspray": {
+        "type": "color.area",
+        "camera_role": "main",
+        "fixture": "rh_locate",
+        "minimums": {},
+        "fixed_params": {
+          "paint_code": "5AW"
+        }
+      },
+      "center_locate": {
+        "type": "locate.pattern",
+        "camera_role": "main",
+        "fixture": null,
+        "minimums": {},
+        "fixed_params": {}
+      },
+      "center_paint": {
+        "type": "color.paint",
+        "camera_role": "main",
+        "fixture": "center_locate",
+        "minimums": {},
+        "fixed_params": {
+          "expected": "5AW",
+          "check": "must_be",
+          "require_taught": true
+        }
+      },
+      "center_overspray": {
+        "type": "color.area",
+        "camera_role": "main",
+        "fixture": "center_locate",
+        "minimums": {},
+        "fixed_params": {
+          "paint_code": "5AW"
+        }
+      }
+    },
+    "regression": {
+      "ok": [],
+      "ng": []
+    },
+    "commissioning": {
+      "status": "awaiting new PC, camera, reference parts and labeled defect examples",
+      "part_numbers_confirmed": false,
+      "roi_taught": false,
+      "paint_catalogue_taught": false,
+      "label_formats_confirmed": false
+    }
+  },
+  "state": "draft",
+  "author": "CLC Vision setup",
+  "approved_by": null,
+  "approved_at": null,
+  "notes": "UNCOMMISSIONED DRAFT. One cycle checks LH, RH and center pieces. Draw every ROI on the new camera image, teach all nine paints on that camera, confirm part numbers and label format, then teach each locator, clip and forbidden overspray zone. Each required check needs its own isolated NG image; image quality needs separate blur/dark testing. Verify, obtain independent Quality approval, then activate. Never use nominal display swatches as camera references.",
+  "revision_note": ""
+}

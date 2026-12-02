@@ -1,0 +1,69 @@
+{
+  "name": "Rivian nine-color three-part station",
+  "state": "draft",
+  "programs": [
+    {
+      "number": 701,
+      "code": "1AW",
+      "name": "Rivian three-part - Midnight (1AW)",
+      "sha256": "a1a37cab6117ee018b516d51e5b79307d96c1c49c0018801a36871e9bf33b182",
+      "checks": 18
+    },
+    {
+      "number": 702,
+      "code": "2AW",
+      "name": "Rivian three-part - Glacier White (2AW)",
+      "sha256": "18a86f76c9c39e107af72dbc3b80d8f8dbf3b76bbcf0241be88da3eef2869584",
+      "checks": 18
+    },
+    {
+      "number": 703,
+      "code": "2AS",
+      "name": "Rivian three-part - High Gloss Black (2AS)",
+      "sha256": "338e3123dda7d22eee4e439819479f9ed2174fbf42d262c48f92d075d6c32dbd",
+      "checks": 18
+    },
+    {
+      "number": 704,
+      "code": "5AW",
+      "name": "Rivian three-part - Forest Green (5AW)",
+      "sha256": "402ba05cd05fabb06c7ad0362f035ca493fcbfb41cb857c732017fc8041f00b6",
+      "checks": 18
+    },
+    {
+      "number": 705,
+      "code": "A7E",
+      "name": "Rivian three-part - Esker Silver (A7E)",
+      "sha256": "81392421d4cda96801b3bff746e6e7413dd6b9851a4cceb836faaca86c1597a8",
+      "checks": 18
+    },
+    {
+      "number": 706,
+      "code": "9AW",
+      "name": "Rivian three-part - Launch Green (9AW)",
+      "sha256": "f0f337006c5376c4fa69ec1460e942df29a0cbaa47cc9a1d4958615c14adcabf",
+      "checks": 18
+    },
+    {
+      "number": 707,
+      "code": "A9E",
+      "name": "Rivian three-part - Half Dome (A9E)",
+      "sha256": "3d58b2b9179d7d1411be44ba744552d60f311db64f64e5690b301330112f021e",
+      "checks": 18
+    },
+    {
+      "number": 708,
+      "code": "L8E",
+      "name": "Rivian three-part - Catalina Blue (L8E)",
+      "sha256": "4e89ba7b2961d8e8023830a4697d09c2fbe6a5a6eec599655bdcb49dd6a641ed",
+      "checks": 18
+    },
+    {
+      "number": 709,
+      "code": "V9G",
+      "name": "Rivian three-part - Borealis Purple (V9G)",
+      "sha256": "76ac5160521066d922ccddb303c88ff7ed81a18aabfac5b2594619009351bcfb",
+      "checks": 18
+    }
+  ]
+}

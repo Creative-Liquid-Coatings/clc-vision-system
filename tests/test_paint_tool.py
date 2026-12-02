@@ -90,6 +90,14 @@ def test_must_be_expected_by_name_or_code():
     assert wrong.status == ToolStatus.NG and wrong.reason == P.R_WRONG and "Forest Green" in wrong.message
 
 
+def test_require_taught_rejects_nominal_reference_even_without_label():
+    nominal = catalogue()
+    nominal["entries"][0]["taught"] = False
+    assert run(scene(), resources={"paints": nominal}, expected="A9E").status == ToolStatus.OK
+    result = run(scene(), resources={"paints": nominal}, expected="A9E", require_taught=True)
+    assert result.status == ToolStatus.ERROR and result.reason == 94
+
+
 def test_report_mode_never_fails_on_the_paint():
     res = run(scene(FOREST), expected="Half Dome", check="report")
     assert res.status == ToolStatus.OK and res.values["paint"] == "Forest Green"

@@ -164,7 +164,7 @@ def teach_color_id(session: TeachSession) -> TeachOutcome:
 def teach_color_area(session: TeachSession) -> TeachOutcome:
     spec = session.spec
     params = parse_params(spec.params, ColorArea.PARAMS)
-    if params["reference"] is None:
+    if params["reference"] is None and not params["paint_code"]:
         mean = _ok_lab(session, 5.0).mean(axis=0)
         spec = spec.model_copy(update={"params": {**spec.params, "reference": [round(float(v), 4) for v in mean]}})
     new_spec, values = teach_limits(session, spec)
